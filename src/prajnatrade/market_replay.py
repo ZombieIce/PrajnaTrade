@@ -9,6 +9,8 @@ from itertools import combinations
 from prajnatrade.asset_class import ETF, asset_class
 from prajnatrade.data_replay import DIVIDEND_QUERY, Evidence, evidence_instant
 from prajnatrade.market_provider import (
+    BAOSTOCK,
+    EXCHANGE_RECORDS,
     MARKET_EVIDENCE_KINDS,
     TENCENT,
     decode_market_response,
@@ -366,6 +368,168 @@ def _quote_availability(source: Observation, day: str) -> str:
     if not _stamp(earliest) <= _stamp(available) <= _stamp(archive):
         raise ValueError("invalid_daily_quote_availability")
     return available
+
+
+def _date_only_price(source: dict, payload: dict) -> bool:
+    # The two native date-only formats may not silently drop an explicit
+    # publication or revision field from a future provider response.
+    if source.get("provider") == BAOSTOCK:
+        return set(payload) <= {"error_code", "error_msg", "fields", "rows"} and set(payload.get("fields", ())) <= {
+            "date", "code", "open", "high", "low", "close", "volume", "preclose", "adjustflag", "tradestatus", "isST",
+            "amount", "turn", "pctChg", "peTTM", "pbMRQ", "psTTM", "pcfNcfTTM",
+        }
+    if source.get("provider") == TENCENT:
+        q = source["request"]
+        code = stock_code(q["exchange"], q["symbol"])
+        return (set(payload) <= {"code", "msg", "data"}
+                and set(payload.get("data", {}).get(code, {})) <= {"day"}
+                and all(len(row) == 6 for row in payload.get("data", {}).get(code, {}).get("day", ())))
+    return False
+
+
+def personal_daily_close_assumption(row: dict, evidence: dict[str, dict], date_only_ids: set[str]) -> str | None:
+    """Return a research-only close clock for a date-only, later archived quote.
+
+    BaoStock and Tencent decoders do not supply per-row publication clocks.
+    An explicitly timed source, a conflicting quote or a known different
+    archive time must not be promoted by this assumption. The caller retains
+    the real source clock and never republishes this research view as evidence.
+    """
+    if row.get("trading_status") != "trading" or row.get("close") is None or any(
+        row.get(key) is not None for key in ("status_conflict", "close_conflict", "open_conflict", "halt")
+    ):
+        return None
+    source_id = (row.get("open_source") or {}).get("evidence_id")
+    source = evidence.get(source_id)
+    if source is None:
+        return None
+    day, symbol = row["date"], row["symbol"]
+    candidates = [
+        evidence[identifier] for identifier in row["evidence_ids"]
+        if evidence[identifier]["kind"] == "price_archive"
+        and evidence[identifier].get("request", {}).get("symbol") == symbol
+        and evidence[identifier]["request"]["start"] <= day <= evidence[identifier]["request"]["end"]
+    ]
+    if source not in candidates or any(
+        item["id"] not in date_only_ids
+        or set(item["request"]) - {"exchange", "symbol", "start", "end", "availability_policy"}
+        or item["request"].get("availability_policy") is not None
+        or _stamp(item["available_at"]) != _stamp(item["collected_at"])
+        for item in candidates
+    ):
+        return None
+    archive = source["available_at"]
+    if row.get("close_available_at") != archive:
+        return None
+    close = day + "T15:00:00+08:00"
+    # A same-session collection can be known late, not merely a backfill.
+    return close if _stamp(archive).astimezone(_stamp(close).tzinfo).date() > date.fromisoformat(day) else None
+
+
+def personal_date_only_price_sources(evidence: dict[str, dict], payloads: dict[str, dict]) -> set[str]:
+    """Classify only source bodies already verified by the pinned build reader."""
+    return {identifier for identifier, source in evidence.items()
+            if source["kind"] == "price_archive" and identifier in payloads
+            and _date_only_price(source, payloads[identifier])}
+
+
+def personal_suspension_bridge(row: dict, evidence: dict[str, dict], status_rows: dict) -> str | None:
+    """Bridge a verified historical no-trade session only in retrospective derivation.
+
+    The original market-status clock is not changed, and the result does not
+    authorize a signal, mark, or trade on the suspended day itself.
+    """
+    if (row.get("trading_status") != "suspended" or not halt_covers_session(row.get("halt"), row["date"])
+            or any(row.get(field) is not None for field in _OHLC)
+            or row.get("volume") not in (None, 0) or row.get("status_conflict") is not None):
+        return None
+    identifier = row.get("status_evidence_id")
+    source = evidence.get(identifier)
+    observed = status_rows.get((identifier, row["date"]))
+    if (source is None or source.get("provider") != EXCHANGE_RECORDS or observed is None
+            or observed != {"date": row["date"], "status": "suspended"}
+            or _stamp(source["available_at"]) != _stamp(source["collected_at"])
+            or row.get("available_at") != source["available_at"]):
+        return None
+    same_day = [evidence[item] for item in row["evidence_ids"]
+                if evidence[item]["kind"] == "trading_status" and (item, row["date"]) in status_rows]
+    if source not in same_day or any(
+        item.get("provider") != EXCHANGE_RECORDS
+        or set(item["request"]) - {"exchange", "symbol", "start", "end"}
+        or status_rows[item["id"], row["date"]] != observed
+        or _stamp(item["available_at"]) != _stamp(item["collected_at"])
+        for item in same_day
+    ):
+        return None
+    close = row["date"] + "T15:00:00+08:00"
+    return close if _stamp(source["available_at"]).astimezone(_stamp(close).tzinfo).date() > date.fromisoformat(row["date"]) else None
+
+
+def personal_reference_release_at(row: dict, evidence: dict, status_rows: dict) -> str | None:
+    """An explicitly timestamped, reconciled reference, not a daily price's receipt."""
+    if row.get("price_limits") is None:
+        return None
+    reference = row.get("ex_right_reference") or row.get("previous_close")
+    if reference is None:
+        return None
+    timestamps = []
+    for identifier in row["evidence_ids"]:
+        source = evidence[identifier]
+        observed = status_rows.get((identifier, row["date"])) or {}
+        try:
+            release = observed.get("available_at")
+            if (source["kind"] == "trading_status" and release is not None
+                    and _numeric(observed.get("price_reference"), "price_reference") == _numeric(reference, "price_reference")
+                    and _stamp(release) <= _stamp(source["available_at"])):
+                timestamps.append(release)
+        except (ValueError, InvalidOperation):
+            continue
+    return min(timestamps, key=_stamp) if timestamps else None
+
+
+def personal_risk_warning_marks(manifest: dict, rows: list[dict], sources: dict, payloads: dict, date_only_ids: set) -> dict:
+    """Reconcile restricted-session price evidence independently of trading rules.
+
+    A verified risk-warning quote can mark a retained holding, but cannot
+    restore the raw row, ordinary price band, candidate or order eligibility.
+    """
+    restricted = {(gap["symbol"], gap["date"]) for gap in manifest["quality"]["gaps"]
+                  if gap["reason"] == "outside_ordinary_main_board"}
+    targets = {(row["symbol"], row["date"]): row for row in rows if (row["symbol"], row["date"]) in restricted}
+    if not targets:
+        return {}
+    selected = {symbol for symbol, _ in targets}
+    securities = {row["symbol"]: row["exchange"] for row in manifest["stock_pool"]["securities"] if row["symbol"] in selected}
+    _, observed, _ = _source_observations(securities, [Evidence(sources[key], payload) for key, payload in payloads.items()
+        if sources[key].get("request", {}).get("symbol") in selected])
+    result = {}
+    for (symbol, day), raw in targets.items():
+        entries = observed.get((symbol, day), [])
+        try:
+            if set(entry.id for entry in entries) - set(raw["evidence_ids"]):
+                continue
+            if _consensus(entries, "risk_warning") is not True:
+                continue
+            status = _status(entries, day)[0]
+            candidates = _quote_candidates(entries)
+            if status not in (None, "trading") or (status is None and not any(
+                entry.row.get("status") == "trading" for entry, _ in candidates
+            )):
+                continue
+            source, quote = _choose_quote(candidates, status)
+            actual = _quote_availability(source, day)
+            availability = max((_quote_availability(entry, day) for entry, _ in candidates), key=_stamp)
+            selection = {**raw, "trading_status": "trading", "close": float(quote["close"]),
+                         "close_available_at": actual, "open_source": {"source": source.item.metadata["source"], "evidence_id": source.id}}
+            assumed = personal_daily_close_assumption(selection, sources, date_only_ids)
+            result[symbol, day] = {"personal_selection_reason": "risk_warning_ordinary_rule_unsupported",
+                "personal_valuation_close": float(quote["close"]),
+                "personal_valuation_available_at": assumed or availability,
+                "personal_valuation_source_available_at": actual,
+                "personal_valuation_source": selection["open_source"]}
+        except (ValueError, InvalidOperation):
+            continue
+    return result
 
 
 def _open_conflict(candidates: list[tuple[Observation, dict]]) -> dict:

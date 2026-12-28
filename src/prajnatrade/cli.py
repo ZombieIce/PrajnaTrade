@@ -484,6 +484,10 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
             replay_action.add_argument(
                 "--signal-cutoff", help="Shanghai time for research coverage (default: 15:30)",
             )
+            replay_action.add_argument(
+                "--personal-history", action="store_true",
+                help="also report personal retrospective stock coverage, never strict historical proof",
+            )
 
     snapshots = commands.add_parser("snapshot", help="seal and inspect shared snapshots")
     snapshot_commands = snapshots.add_subparsers(dest="snapshot_command", required=True)
@@ -1337,7 +1341,7 @@ def _main(argv: Sequence[str] | None, *, agent_only: bool) -> int:
                 elif args.data_command == "verify":
                     result = local_data.verify(
                         args.data_root, args.build_id, warmup_sessions=args.warmup_sessions,
-                        signal_cutoff=args.signal_cutoff,
+                        signal_cutoff=args.signal_cutoff, personal_history=args.personal_history,
                     )
                 elif args.data_command == "export-shadow-feed":
                     result = local_data.export_shadow_feed(

@@ -18,6 +18,7 @@ from prajnatrade.trading_status import (
     halt_conflicts_with_trade,
 )
 from prajnatrade.valuation import (
+    availability_timestamp,
     available_by,
     classify_no_trade_for_valuation,
     close_available,
@@ -110,10 +111,13 @@ def _check_symbol_observation(
     drv: Mapping[str, Any] | None,
     cutoff: datetime,
     data_kind: str,
+    *, personal_history: bool = False, daily_stock_selection: bool = False,
 ) -> str | None:
     """Return None when ``(day, symbol)`` has a timely trusted close & derived observation, else a reason."""
     if raw is None:
         return "missing_bar"
+    if daily_stock_selection and raw.get("personal_feature_gap"):
+        return raw["personal_feature_gap"][0]
     if (
         raw.get("open_conflict") is not None
         or raw.get("close_conflict") is not None
@@ -128,20 +132,20 @@ def _check_symbol_observation(
         return f"non_trading_status:{status}"
     if not valid_price(raw.get("close")):
         return "partial_halt_missing_close" if status == "partial_halt" else "missing_close"
-    if not close_available(raw, cutoff, data_kind):
+    if not close_available(raw, cutoff, data_kind, personal_history=personal_history):
         ts_field = (
             "close_available_at"
             if data_kind == "real" or raw.get("close_available_at") is not None
             else "available_at"
         )
-        available_at = parse_instant(raw.get(ts_field))
+        available_at = parse_instant(availability_timestamp(raw, ts_field, personal_history=personal_history))
         if available_at is not None and available_at > cutoff:
             return "close_after_cutoff"
         return "missing_close_availability"
     if drv is None or not valid_price(drv.get("value")):
         return "missing_derived_value"
-    if not available_by(drv, cutoff):
-        available_at = parse_instant(drv.get("available_at"))
+    if not available_by(drv, cutoff, personal_history=personal_history):
+        available_at = parse_instant(availability_timestamp(drv, "available_at", personal_history=personal_history))
         if available_at is not None and available_at > cutoff:
             return "derived_after_cutoff"
         return "missing_derived_availability"
@@ -153,6 +157,7 @@ def _observation_source(
     drv: Mapping[str, Any],
     *,
     data_kind: str,
+    personal_history: bool = False,
 ) -> dict[str, Any]:
     raw_ts = None
     trading_status = None
@@ -176,6 +181,10 @@ def _observation_source(
         **({"open_source_evidence_id": open_source_id} if open_source_id else {}),
         "derived_available_at": drv.get("available_at"),
         "derived_availability_evidence": drv.get("availability_evidence"),
+        **({"personal_close_available_at": raw.get("personal_close_available_at") if raw else None,
+            "personal_derived_available_at": drv.get("personal_available_at"),
+            "personal_history_assumption": (raw or {}).get("personal_history_assumption") or drv.get("personal_history_assumption")}
+           if personal_history else {}),
     }
 
 
@@ -233,6 +242,9 @@ def select_common_observations(
     data_kind: str = "synthetic",
     schema_version: int | None = None,
     symbols: Sequence[str] = ETF_SYMBOLS,
+    personal_history: bool = False,
+    raw_scope_start: str | None = None,
+    daily_stock_selection: bool = False,
 ) -> dict[str, Any]:
     """Select common valid close observations up to ``decision_date`` at ``decision_cutoff``."""
     cutoff = decision_cutoff(decision_date, policy)
@@ -271,7 +283,8 @@ def select_common_observations(
                 }
             )
             continue
-        reason = _check_symbol_observation(decision_date, raw, drv, cutoff, data_kind)
+        reason = _check_symbol_observation(decision_date, raw, drv, cutoff, data_kind, personal_history=personal_history,
+                                           daily_stock_selection=daily_stock_selection)
         if reason is not None:
             pause_symbols.append(symbol)
             pause_reasons.append({"symbol": symbol, "reason": reason})
@@ -302,8 +315,7 @@ def select_common_observations(
             "requirements": [],
         }
 
-    raw_bar_dates = {day for (day, _) in raw_bars}
-    earliest_raw_date = min(raw_bar_dates) if raw_bar_dates else None
+    earliest_raw_date = raw_scope_start or min((day for day, _ in raw_bars), default=None)
 
     panel: list[tuple[str, dict[str, float], dict[str, dict[str, Any]], list[str]]] = []
     valid_indices: list[int] = []
@@ -320,10 +332,11 @@ def select_common_observations(
         for symbol in symbols:
             raw = raw_bars.get((day, symbol))
             drv = derived.get((day, symbol))
-            if has_raw_scope or day in raw_bar_dates:
-                reason = _check_symbol_observation(day, raw, drv, cutoff, data_kind)
+            if has_raw_scope:
+                reason = _check_symbol_observation(day, raw, drv, cutoff, data_kind, personal_history=personal_history,
+                                           daily_stock_selection=daily_stock_selection)
             else:
-                if drv is None or not valid_price(drv.get("value")) or not available_by(drv, cutoff):
+                if drv is None or not valid_price(drv.get("value")) or not available_by(drv, cutoff, personal_history=personal_history):
                     reason = "missing_prior_derived"
                 else:
                     reason = None
@@ -332,7 +345,7 @@ def select_common_observations(
             else:
                 assert drv is not None
                 values[symbol] = float(drv["value"])
-                sources[symbol] = _observation_source(raw, drv, data_kind=data_kind)
+                sources[symbol] = _observation_source(raw, drv, data_kind=data_kind, personal_history=personal_history)
         if not failed:
             valid_indices.append(len(panel))
         panel.append((day, values, sources, sorted(failed)))
@@ -394,6 +407,54 @@ def select_common_observations(
         "latest_values": latest_values,
         "requirements": results,
     }
+
+
+def select_daily_stock_observations(
+    sessions, raw_bars, derived, decision_date, policy, history_requirements, *,
+    data_kind, schema_version, symbols, raw_scope_start,
+):
+    """Select each declared member on D without requiring a complete cross-section."""
+    cutoff = decision_cutoff(decision_date, policy)
+    eligible, excluded, values, sources, per_symbol, latest = [], {}, {}, {}, {}, {}
+    no_trade = []
+    windows = {req["id"]: set() for req in history_requirements}
+    for symbol in symbols:
+        raw = raw_bars.get((decision_date, symbol)) or {}
+        if raw.get("trading_status") == "suspended":
+            confirmed, reason = classify_no_trade_for_valuation(
+                raw, cutoff, data_kind=data_kind, schema_version=schema_version, personal_history=True,
+            )
+            excluded[symbol] = "suspended" if confirmed else reason or "unknown_suspension_status"
+            if confirmed:
+                no_trade.append({"symbol": symbol, "reason": "observed_suspension",
+                                 "evidence_available_at": raw.get("available_at"),
+                                 "personal_suspension_bridge_at": raw.get("personal_suspension_bridge_at")})
+            continue
+        result = select_common_observations(
+            sessions, raw_bars, derived, decision_date, policy, history_requirements,
+            data_kind=data_kind, schema_version=schema_version, symbols=(symbol,),
+            personal_history=True, raw_scope_start=raw_scope_start, daily_stock_selection=True,
+        )
+        if not result["ready"] or symbol not in result["latest_values"]:
+            reasons = (result.get("signal_pause") or {}).get("reasons", [])
+            excluded[symbol] = raw.get("personal_selection_reason") or (
+                reasons[0]["reason"] if reasons else "insufficient_history")
+            continue
+        eligible.append(symbol)
+        per_symbol[symbol] = result["windows"]
+        latest.update(result["latest_values"])
+        for key, days in result["windows"].items():
+            windows[key].update(days)
+        for day, observation in result["observation_values"].items():
+            values.setdefault(day, {}).update(observation)
+            sources.setdefault(day, {}).update(result["observation_sources"][day])
+    return {"decision_date": decision_date, "signal_cutoff": cutoff.isoformat(),
+            "ready": bool(eligible), "signal_status": "ready" if eligible else "no_eligible_stock",
+            "signal_pause": None, "confirmed_no_trade": no_trade,
+            "eligible_symbols": eligible, "excluded_symbols": excluded,
+            "windows_by_symbol": per_symbol, "observation_dates": sorted(values),
+            "observation_sources": sources, "observation_values": values, "latest_values": latest,
+            "windows": {key: sorted(days) for key, days in windows.items()}, "requirements": []}
 
 
 STRATEGY_PURPOSES = ("monthly", "risk_control", "rebalance", "initial")

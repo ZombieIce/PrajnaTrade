@@ -58,6 +58,81 @@ returned session. Use `close_available_at` for dates with a different
 verified time. The retrospective actual open also depends on the price
 source, including when opening trading resumes after a halt.
 
+## Personal historical stock research
+
+For an already authorized, locally archived stock build, the same read-only
+verification entry may additionally report the personal research view:
+
+```bash
+prajnatrade data verify --data-root "$data_root" --build-id "$build_id" --personal-history
+```
+
+`stock_research_coverage` is unchanged: it uses the original availability
+and receipt evidence. `personal_stock_research_coverage` is a separate
+retrospective use of verified daily prices. It can treat a known dated daily
+close from a native date-only response collected on a later date as usable
+after that session closes when no original publication time is supplied.
+The original receipt and availability fields are not changed. Explicitly
+late releases, conflicts, missing prices, unsupported trading rules and
+later corrections retain their original restrictions. This is an assumption
+about historical research, not proof of availability at the time or of
+an executable opening quote. ETF research retains its existing clock and path.
+
+A verified, date-only whole-session suspension collected later can bridge
+the personal derived series from its last prior valid close. No price or
+trade is inferred on the suspended day, no actual status timestamp is
+changed, and a known late notice or conflict remains a gap. Corporate-action
+and dividend event evidence still uses its original timing and existing
+accounting. The report counts price assumptions and suspension bridges
+separately. A common range is the intersection for the selected fixed list,
+not historical membership or independent proof of an index's composition.
+
+`personal_stock_research_coverage.daily_stock_scope` reports each original
+calendar date independently: proven candidate members, exclusion reasons,
+retrospective open-price evidence, close-mark evidence and confirmed no-trade
+sessions. These counts are not orders or tested portfolio NAVs. The original
+all-member common ranges remain a separate diagnostic, not a limit on a
+variable-membership strategy. A known risk-warning trading row with reconciled
+positive-volume unadjusted prices may have separate mark-only evidence even
+when the ordinary trading rules are unsupported; it still cannot be selected
+or matched using those unsupported rules.
+
+For local Python research, `prajnatrade.stock_personal_history.replay_personal_stock_history`
+accepts the same pinned Data root/build, selected symbols, session start/end,
+warmup and existing strategy callable. It uses the existing after-close
+observation selection, stock lot matching and valuation loop; only the
+selected interval and symbols are passed to the strategy and account loop.
+Default `selection="daily"` exposes eligible members and per-symbol history
+windows to the strategy, with the full held book retained. Strategies that
+require all names on common observation dates explicitly use `selection="common"`.
+Targets omitted due to a daily restriction are not liquidation instructions.
+Each order is validated again at the next open, retaining restricted positions
+and cash; independent cash-amount orders may continue when the total equity
+basis is unknown. A held confirmed suspension can carry an evidenced previous
+close only with reconciled actions, not invent a trading price. At 09:30 only
+an original no-trade notice already available by that cutoff can qualify a
+prior close as a frozen opening valuation; a historical after-close bridge,
+late status or risk-warning daily quote cannot size an opening weight order.
+A risk-warning close mark never restores trading eligibility. A personal
+research decision receives a separate valuation of the same book at the
+strategy cutoff, not the end-of-day valuation. A later issuer dispute or
+newly known unexplained right has a gap at its own evidence clock, not an
+earlier decision. A clearly timestamped price-reference release later than
+09:30 cannot qualify that day's opening price band in either personal selection; that member's matching
+is unfilled, without assigning a substitute band or changing other independent
+cash orders. The separate end-of-day gap cutoff is 23:59:59, not the
+after-close strategy decision cutoff.
+For mixed orders, unknown-equity weight targets are explicitly unfilled while
+valid independent cash amounts may complete; that subset cannot certify the
+full basket. Unknown held valuations remain NAV gaps. There is no next-session trade constructed for the final date.
+An engineering replay is not a formal strategy experiment. The returned
+result is marked personal history, does not provide a sealed Snapshot or
+formal Discovery receipt, and cannot qualify Validation or Shadow. The
+legacy build reader still verifies all original archive/table hashes on
+opening; narrowing the research window reduces consumption, not the
+physical reads required for this legacy integrity check. No source download,
+re-cleaning, registration or data copy is performed by this read path.
+
 ## Reading the report
 
 `quality.price_band_decisions` records the dated exchange rule, price tick,

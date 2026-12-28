@@ -1,8 +1,8 @@
 """Operator qualification of stock research sessions from a verified local build."""
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, time
 
 from prajnatrade.asset_class import ETF, asset_class
 from prajnatrade.data_replay import dividend_gaps
@@ -12,7 +12,16 @@ from prajnatrade.decision_window import (
     normalize_decision_policy,
 )
 from prajnatrade.market_replay import verified_session_ranges
-from prajnatrade.valuation import available_by, close_available, parse_instant, valid_price
+from prajnatrade.stock_dividends import dividend_cutoff
+from prajnatrade.valuation import (
+    availability_timestamp,
+    available_by,
+    classify_no_trade_for_valuation,
+    close_available,
+    instant_by,
+    parse_instant,
+    valid_price,
+)
 
 # A replay gap can be broader or narrower than the inability to get a fill.
 _RESEARCH_IMPACTS = {
@@ -44,27 +53,28 @@ def _session_key(row: dict) -> tuple[str, str]:
     return row["date"], row["symbol"]
 
 
-def _close_gap(raw: dict, cutoff: datetime, data_kind: str) -> str | None:
+def _close_gap(raw: dict, cutoff: datetime, data_kind: str, *, personal_history: bool) -> str | None:
     if raw["trading_status"] == "suspended":
         return "confirmed_suspension"
     if not valid_price(raw.get("close")):
         return "missing_close"
-    if close_available(raw, cutoff, data_kind):
+    if close_available(raw, cutoff, data_kind, personal_history=personal_history):
         return None
-    available_at = parse_instant(raw.get("close_available_at") or raw["available_at"])
+    available_at = parse_instant(availability_timestamp(raw, "close_available_at", personal_history=personal_history)
+                                 or raw["available_at"])
     return "close_after_cutoff" if available_at is not None and available_at > cutoff else "missing_close_availability"
 
 
-def _feature_gap(derived: dict, cutoff: datetime) -> str | None:
+def _feature_gap(derived: dict, cutoff: datetime, *, personal_history: bool) -> str | None:
     if not valid_price(derived.get("value")):
         return "missing_derived_value"
-    if available_by(derived, cutoff):
+    if available_by(derived, cutoff, personal_history=personal_history):
         return None
-    available_at = parse_instant(derived.get("available_at"))
+    available_at = parse_instant(availability_timestamp(derived, "available_at", personal_history=personal_history))
     return "derived_after_cutoff" if available_at is not None and available_at > cutoff else "missing_derived_availability"
 
 
-def _observation_gaps(manifest: dict, rows: dict, policy: dict, gaps: list[dict]) -> list[dict]:
+def _observation_gaps(manifest: dict, rows: dict, policy: dict, gaps: list[dict], *, personal_history: bool) -> list[dict]:
     derived = {_session_key(row): row for row in rows["derived"]}
     market_gaps = {_session_key(gap) for gap in gaps if "execution" in gap["impacts"]}
     effective_actions = {_session_key(row) for row in rows["corporate_actions"]}
@@ -81,8 +91,8 @@ def _observation_gaps(manifest: dict, rows: dict, policy: dict, gaps: list[dict]
         if (day, symbol) in market_gaps:
             continue
         drv = derived[(day, symbol)]
-        close_gap = _close_gap(raw, cutoffs[day], data_kind)
-        reason = close_gap or _feature_gap(drv, cutoffs[day])
+        close_gap = _close_gap(raw, cutoffs[day], data_kind, personal_history=personal_history)
+        reason = close_gap or _feature_gap(drv, cutoffs[day], personal_history=personal_history)
         if reason is not None:
             impacts = ["feature", "valuation"] if close_gap else ["feature"]
             evidence = raw if close_gap else drv
@@ -90,6 +100,9 @@ def _observation_gaps(manifest: dict, rows: dict, policy: dict, gaps: list[dict]
                 "date": day, "symbol": symbol, "reason": reason, "impacts": impacts,
                 "evidence_ids": evidence["evidence_ids"],
                 "available_at": evidence.get("close_available_at") or evidence["available_at"],
+                **({"personal_available_at": availability_timestamp(
+                    evidence, "close_available_at" if close_gap else "available_at", personal_history=True,
+                )} if personal_history else {}),
             })
         if raw.get("ex_right_reference") not in (None, raw.get("previous_close")) and (day, symbol) not in effective_actions:
             missing.append({
@@ -97,6 +110,45 @@ def _observation_gaps(manifest: dict, rows: dict, policy: dict, gaps: list[dict]
                 "impacts": ["cash", "feature", "valuation"], "evidence_ids": raw["evidence_ids"],
             })
     return missing
+
+
+def personal_feature_gap_reasons(manifest: dict, rows: dict, policy: dict) -> dict:
+    """Preserve evidence clocks and keep opening, decision and day-end gaps separate."""
+    from prajnatrade.trading_status import CN_TZ
+
+    sessions = sorted(row["date"] for row in rows["calendar"])
+    by_key = {_session_key(row): row for row in rows["raw_bars"]}
+    reasons = defaultdict(lambda: defaultdict(set))
+    for phase, end_of_day in (("personal_feature_gap", False), ("personal_close_feature_gap", True)):
+        cash = dividend_gaps(rows["dividend_facts"], sessions, policy, end_of_day=end_of_day)
+        gaps = _market_and_cash_gaps(manifest, cash)
+        gaps.extend(_observation_gaps(manifest, rows, policy, gaps, personal_history=True))
+        for gap in gaps:
+            if "feature" not in gap["impacts"]:
+                continue
+            row = by_key.get((gap["date"], gap["symbol"])) or {}
+            if gap.get("event_id") is not None:
+                release = parse_instant(gap.get("available_at"))
+            elif gap["reason"] == "unexplained_ex_right_reference":
+                release = parse_instant(row.get("personal_reference_release_at") or
+                    availability_timestamp(row, "close_available_at", personal_history=True))
+            else:
+                continue
+            # No later evidence may freeze an earlier decision or opening.
+            if release is None:
+                continue
+            index = bisect_left(sessions, max(gap["date"], release.astimezone(CN_TZ).date().isoformat()))
+            if index < len(sessions) and release > dividend_cutoff(sessions[index], policy, end_of_day=end_of_day):
+                index += 1
+            if index == len(sessions):
+                continue
+            day = sessions[index]
+            key = day, gap["symbol"]
+            reasons[key][phase].add(gap["reason"])
+            open_cutoff = datetime.combine(datetime.fromisoformat(day).date(), time(9, 30), tzinfo=CN_TZ)
+            if release <= open_cutoff:
+                reasons[key]["personal_open_feature_gap"].add(gap["reason"])
+    return {key: {phase: sorted(values) for phase, values in phases.items()} for key, phases in reasons.items()}
 
 
 def _interval(sessions: list[str], start: int, end: int) -> dict:
@@ -135,8 +187,55 @@ def _scoring_ranges(
     return scoring
 
 
+def _daily_personal_scope(manifest, rows, gaps, verified, warmup_sessions):
+    """Count each date's independent evidence, not the all-member intersection or a NAV."""
+    from prajnatrade.trading_status import CN_TZ
+
+    symbols = sorted(verified)
+    by_key = {(row["date"], row["symbol"]): row for row in rows["raw_bars"]}
+    reasons = defaultdict(list)
+    for gap in gaps:
+        reasons[gap["date"], gap["symbol"]].append(gap["reason"])
+    seen = dict.fromkeys(symbols, 0)
+    daily = []
+    for day in sorted(row["date"] for row in rows["calendar"]):
+        cutoff = datetime.combine(datetime.fromisoformat(day).date(), time(23, 59, 59), tzinfo=CN_TZ)
+        candidates, execution, marks, no_trade, excluded = [], [], [], [], {}
+        for symbol in symbols:
+            row = by_key.get((day, symbol), {})
+            if day in verified[symbol]:
+                if seen[symbol] >= warmup_sessions:
+                    candidates.append(symbol)
+                else:
+                    excluded[symbol] = ["insufficient_prior_history"]
+                seen[symbol] += 1
+            else:
+                excluded[symbol] = sorted(set(reasons[day, symbol])) or ["missing_qualified_observation"]
+            if (row.get("trading_status") in ("trading", "partial_halt") and valid_price(row.get("open"))
+                    and valid_price(row.get("volume")) and not row.get("personal_open_reference_late")):
+                execution.append(symbol)
+            if ((row.get("trading_status") in ("trading", "partial_halt") and valid_price(row.get("close"))
+                 and close_available(row, cutoff, manifest["data_kind"], personal_history=True))
+                    or (valid_price(row.get("personal_valuation_close"))
+                        and instant_by(row.get("personal_valuation_available_at"), cutoff))):
+                marks.append(symbol)
+            confirmed, _ = classify_no_trade_for_valuation(row, cutoff, data_kind=manifest["data_kind"],
+                                                            personal_history=True)
+            if confirmed:
+                no_trade.append(symbol)
+        daily.append({"date": day, "candidate_count": len(candidates), "candidate_symbols": candidates,
+                      "excluded_symbols": excluded, "execution_evidence_count": len(execution),
+                      "close_mark_evidence_count": len(marks), "confirmed_no_trade_count": len(no_trade),
+                      "risk_warning_mark_only_symbols": [symbol for symbol in marks
+                         if by_key[day, symbol].get("personal_selection_reason") == "risk_warning_ordinary_rule_unsupported"]})
+    return {"calendar_sessions": len(daily), "sessions_with_candidates": sum(bool(row["candidate_count"]) for row in daily),
+            "sessions_without_candidates": sum(not row["candidate_count"] for row in daily),
+            "daily": daily, "portfolio_nav_verified": False,
+            "scope": "independent_daily_conservative_coverage_not_orders_or_portfolio_nav"}
+
+
 def research_coverage(
-    manifest: dict, rows: dict, warmup_sessions: int, signal_cutoff: str | None,
+    manifest: dict, rows: dict, warmup_sessions: int, signal_cutoff: str | None, *, personal_history: bool = False,
 ) -> dict:
     """Report conservative common coverage under a fixed after-close cutoff."""
     if type(warmup_sessions) is not int or warmup_sessions < 0:
@@ -147,7 +246,7 @@ def research_coverage(
         security_class="ETF" if asset_class(manifest["stock_pool"]) == ETF else "A_share",
     )
     gaps = _market_and_cash_gaps(manifest, historical_dividends)
-    gaps.extend(_observation_gaps(manifest, rows, policy, gaps))
+    gaps.extend(_observation_gaps(manifest, rows, policy, gaps, personal_history=personal_history))
     sources = {
         item["id"]: {field: item[field] for field in ("id", "kind", "source")}
         for item in manifest["evidence"]
@@ -175,4 +274,6 @@ def research_coverage(
         "common_research_ranges": common,
         "common_scoring_ranges": _scoring_ranges(sessions, common, per_symbol, warmup_sessions),
         "gaps": gaps,
+        **({"daily_stock_scope": _daily_personal_scope(manifest, rows, gaps, verified, warmup_sessions)}
+           if personal_history else {}),
     }
