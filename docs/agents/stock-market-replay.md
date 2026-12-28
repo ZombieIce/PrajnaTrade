@@ -118,7 +118,7 @@ research decision receives a separate valuation of the same book at the
 strategy cutoff, not the end-of-day valuation. A later issuer dispute or
 newly known unexplained right has a gap at its own evidence clock, not an
 earlier decision. A clearly timestamped price-reference release later than
-09:30 cannot qualify that day's opening price band; that member's matching
+09:30 cannot qualify that day's opening price band in either personal selection; that member's matching
 is unfilled, without assigning a substitute band or changing other independent
 cash orders. The separate end-of-day gap cutoff is 23:59:59, not the
 after-close strategy decision cutoff.

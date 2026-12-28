@@ -652,8 +652,8 @@ def run_partition_strategy(
                     if is_executable_open(
                         row, open_cutoff, data_kind=data_kind,
                         execution_rule_version=execution_rule_version,
-                    ) and not (daily_stock_selection and (row.get("personal_open_feature_gap") or row.get("personal_open_reference_late")
-                                                      or unresolved_actions[symbol]))
+                    ) and not (personal_history and row.get("personal_open_reference_late"))
+                    and not (daily_stock_selection and (row.get("personal_open_feature_gap") or unresolved_actions[symbol]))
                     else None
                 )
                 for symbol in symbols
@@ -699,6 +699,7 @@ def run_partition_strategy(
                     if income_enabled else None,
                     order_scope=signal.get("order_scope") if daily_stock_selection else None,
                     opening_marks=opening_marks if daily_stock_selection else None,
+                    personal_history=personal_history,
                 )
             elif execution_rule_version == ACTUAL_OPEN_RULES:
                 # Every required symbol matches on its own: one missing open no

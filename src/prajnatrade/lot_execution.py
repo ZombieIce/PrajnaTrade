@@ -393,6 +393,7 @@ def match_open_lot_day(
     purpose_orders: Mapping[str, Mapping[str, Any]] | None = None,
     sale_withholding: Callable[[dict, Sequence[dict]], float] | None = None,
     order_scope: Sequence[str] | None = None,
+    personal_history: bool = False,
     opening_marks: Mapping[str, float] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], float, dict[str, float], dict[str, float]]:
     """Match target weights or amount instructions at actual open with whole-lot rounding.
@@ -448,7 +449,7 @@ def match_open_lot_day(
         symbol: ((raw_bars.get((day, symbol)) or {})["personal_open_feature_gap"][0]
                  if order_scope is not None and (raw_bars.get((day, symbol)) or {}).get("personal_open_feature_gap")
                  else "opening_price_reference_after_cutoff"
-                 if order_scope is not None and (raw_bars.get((day, symbol)) or {}).get("personal_open_reference_late")
+                 if personal_history and (raw_bars.get((day, symbol)) or {}).get("personal_open_reference_late")
                  else classify_unfilled_reason(raw_bars.get((day, symbol))))
         for symbol in required
         if open_prices.get(symbol) is None

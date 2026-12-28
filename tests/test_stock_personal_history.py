@@ -401,7 +401,7 @@ def test_opening_sizing_ignores_after_close_status_and_risk_price_evidence(tmp_p
 def test_late_rights_and_dividend_disputes_do_not_change_earlier_open(tmp_path):
     from prajnatrade.stock_personal_history import replay_personal_stock_history
 
-    def run(folder, **fixture):
+    def run(folder, *, selection="daily", **fixture):
         build, days, symbols = _mixed_build(folder, restrictions=False, **fixture)
         normal, affected, other = symbols
 
@@ -414,7 +414,7 @@ def test_late_rights_and_dividend_disputes_do_not_change_earlier_open(tmp_path):
             return None
 
         result = replay_personal_stock_history(folder / "data", build, strategy,
-            symbols=symbols, start=days[0], end=days[-1])
+            symbols=symbols, start=days[0], end=days[-1], selection=selection)
         return result, days, affected
 
     normal, days, _ = run(tmp_path / "normal")
@@ -446,8 +446,14 @@ def test_late_rights_and_dividend_disputes_do_not_change_earlier_open(tmp_path):
     same_early, _, _ = run(tmp_path / "early-same-ref", unexplained_ex=True, explicit_ex_time="T08:30:00+08:00",
                             ex_reference=10)
     assert economics(same_early, d2) == economics(normal, d2)
+    common_late, _, _ = run(tmp_path / "common-late-ref", selection="common",
+                             unexplained_ex=True, explicit_ex_time="T15:31:00+08:00", ex_reference=10)
+    common_early, _, _ = run(tmp_path / "common-early-ref", selection="common",
+                              unexplained_ex=True, explicit_ex_time="T08:30:00+08:00", ex_reference=10)
+    assert any(f["symbol"] == affected for f in economics(common_early, d2))
+    assert not any(f["symbol"] == affected for f in economics(common_late, d2))
     assert all(f["symbol"] != affected for f in economics(same_late, d2))
-    for result in (late, other_late, band_a, band_b, same_late):
+    for result in (late, other_late, band_a, band_b, same_late, common_late):
         attempt = next(row for row in result["order_attempts"] if row["date"] == d2)
         assert {"symbol": affected, "reason": "opening_price_reference_after_cutoff"} in [
             {key: item[key] for key in ("symbol", "reason")} for item in attempt["unfilled"]]
