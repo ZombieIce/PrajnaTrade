@@ -159,6 +159,12 @@ def _check_inventory(meta):
         raise ETFHandoffError("Inconsistent native ETF counts")
 
 
+def _check_acquisition_links(data, request_id, version):
+    linked = {r for group in ACQUISITION_BINDINGS if (r := acquisition_link(data, group, request_id)) is not None}
+    if linked != {version}:
+        raise ETFHandoffError("ETF acquisition does not match the native plan, grant and version")
+
+
 def _preflight(roots, version, selection, *, direct_binding=False, header_pin=None):
     meta = (read_daily_version_header(roots.data, version, pin=header_pin) if header_pin is not None
             else read_daily_version_header(roots.data, version))
@@ -191,12 +197,8 @@ def _preflight(roots, version, selection, *, direct_binding=False, header_pin=No
         raise ETFHandoffError("ETF acquisition does not match the native plan, grant and version")
     if direct_binding:
         # The narrow Build route must not fall back to scanning unrelated receipts.
-        linked = {r for group in ACQUISITION_BINDINGS
-                  if (r := acquisition_link(roots.data, group, bound["request_id"])) is not None}
-        binding_matches = linked == {version}
-    else:
-        binding_matches = acquired_version_id(roots.data, bound["request_id"]) == version
-    if not binding_matches:
+        _check_acquisition_links(roots.data, bound["request_id"], version)
+    elif acquired_version_id(roots.data, bound["request_id"]) != version:
         raise ETFHandoffError("ETF acquisition does not match the native plan, grant and version")
     if parent is not None:
         _preflight(roots, verify_precision_parent(roots.data, meta), selection, direct_binding=direct_binding)
@@ -772,7 +774,7 @@ def _overlaps(left, right):
     return left["start"] <= right["end"] and right["start"] <= left["end"]
 
 
-def _derive_date_view(roots, selected, sources, owner, before_read, *, allow_previous=False):
+def _derive_date_view(roots, selected, sources, owner, before_read, *, allow_previous=False, original_out=None):
     """Verify prior custody metadata only. Never check current raw package integrity here."""
     parents = _date_view_parents(sources)
     if (selected["data_kind"], selected["archive_reference"]) != ("real", PERSONAL_ARCHIVE):
@@ -784,6 +786,8 @@ def _derive_date_view(roots, selected, sources, owner, before_read, *, allow_pre
     for key in parents:
         checkpoint()
         original, headers, receipts = _date_view_parent(roots, key, checkpoint)
+        if original_out is not None:
+            original_out[key] = original, headers, receipts
         parent_plan = original["plan"]
         refs = {r["version_id"]: r for r in parent_plan["field_references"]}
         summaries = {r["version_id"]: r for r in original["field_evidence"]}
@@ -862,13 +866,42 @@ def _derive_date_view(roots, selected, sources, owner, before_read, *, allow_pre
     return report, {p.version: members[p.version][0] for p in pins}, {p.version: members[p.version][1] for p in pins}
 
 
-def _read_date_view_headers(roots, stored, before_read):
+def recheck_original_headers(roots, version, stored, headers, before_read):
+    """Check current objects against authenticated IDs, without rebuilding the parent plan."""
+    before_read()
+    lake = market_lake(roots.data)
+    read_market_object(lake, "pack_receipts", version)
+    plan = stored["plan"]
+    for key in plan["versions"]:
+        before_read()
+        binding = headers[key]["acquisition"]
+        if binding.get("precision_replay_of") is not None:
+            _preflight(roots, key, plan, direct_binding=True)
+            continue
+        read_market_object(lake, "daily_versions", key)
+        _check_acquisition_links(roots.data, binding["request_id"], key)
+    _closed_days(roots, plan, before_read)
+    evidence_receipts(roots.data, plan, headers, before_read)
+
+
+def read_independent_headers(roots, version, parent, before_read):
+    """Return the original already authenticated by the exact one-parent date view."""
+    before_read()
+    stored = read_pack_receipt(roots.data, version)
+    if stored["plan"].get("date_view", {}).get("parents") != [parent]:
+        raise ETFHandoffError("Independent ETF history requires the exact direct parent")
+    originals = {}
+    child = _read_date_view_headers(roots, stored, before_read, original_out=originals)
+    return child, originals[parent]
+
+
+def _read_date_view_headers(roots, stored, before_read, *, original_out=None):
     plan = stored["plan"]
     view = plan["date_view"]
     selected = _selection(plan["etf_symbols"], **plan["interval"], expected_data_kind=plan["data_kind"],
                                   archive_reference=plan["archive_reference"])
     report, headers, receipts = _derive_date_view(roots, selected, view["parents"], view["owner"], before_read,
-                                                 allow_previous=True)
+                                                 allow_previous=True, original_out=original_out)
     if digest(report) != digest(stored):
         raise ETFHandoffError("ETF date view no longer matches its exact approved custody")
     return report, headers, receipts

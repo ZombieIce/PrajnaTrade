@@ -163,8 +163,21 @@ reference after comparing the original authorized observations to the
 committed files. Never replace conflicting or damaged objects.
 
 Preview and run report `data_layout` as `daily_partitions`, `member_file`
-or `frozen_columns`. When an independent price selection starts earlier than
-the committed columns, the plan reports `daily_partitions+frozen_columns` or
+or `frozen_columns`. Once the original archive or the verified direct parent
+has an active migration commitment, its member indexes supply the entire
+authorized window. The price preview binds the original version and indexes.
+A narrower selection keeps that binding and its own cut. Missing or damaged
+members cannot trigger a fallback to Development columns or daily partitions.
+Explicit maintenance can still verify an earlier Development commitment.
+
+For a migrated independent price view, the same locked command uses the
+authenticated parent headers collected while deriving the child. Layout and
+projection still check the current parent registration, freeze, Build, version
+and evidence objects, acquisition links, rights and deadlines. No command
+inherits an earlier permission decision.
+
+For archives without that migration, when an independent price selection
+starts earlier than the committed columns, the plan reports `daily_partitions+frozen_columns` or
 `member_file+frozen_columns` in chronological order. A changed layout
 invalidates the preview. Without
 a binding or independent commitment, complete legacy archives retain their
