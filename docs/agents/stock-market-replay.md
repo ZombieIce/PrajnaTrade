@@ -109,9 +109,12 @@ Targets omitted due to a daily restriction are not liquidation instructions.
 Each order is validated again at the next open, retaining restricted positions
 and cash; independent cash-amount orders may continue when the total equity
 basis is unknown. A held confirmed suspension can carry an evidenced previous
-close only with reconciled actions, not invent a trading price. A risk-warning
-mark never restores trading eligibility. Unknown held valuations remain NAV
-gaps. There is no next-session trade constructed for the final date.
+close only with reconciled actions, not invent a trading price. At 09:30 only
+an original no-trade notice already available by that cutoff can qualify a
+prior close as a frozen opening valuation; a historical after-close bridge,
+late status or risk-warning daily quote cannot size an opening weight order.
+A risk-warning close mark never restores trading eligibility. Unknown held
+valuations remain NAV gaps. There is no next-session trade constructed for the final date.
 An engineering replay is not a formal strategy experiment. The returned
 result is marked personal history, does not provide a sealed Snapshot or
 formal Discovery receipt, and cannot qualify Validation or Shadow. The

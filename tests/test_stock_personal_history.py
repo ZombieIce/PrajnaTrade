@@ -140,7 +140,8 @@ def test_historical_suspension_bridge_only_recovers_following_sessions(tmp_path)
             ]
 
 
-def _mixed_build(tmp_path, *, restrictions=True, missing_held=False, empty_day=False, unexplained_ex=False):
+def _mixed_build(tmp_path, *, restrictions=True, missing_held=False, empty_day=False, unexplained_ex=False,
+                 explicit_halt_time=None, risk_restricted=True, risk_close="10"):
     days = ["2024-07-08", "2024-07-09", "2024-07-10", "2024-07-11", "2024-07-12", "2024-07-15"]
     add, query, manifest = request(tmp_path / "incoming", days)
     manifest["data_kind"] = "real"
@@ -153,19 +154,21 @@ def _mixed_build(tmp_path, *, restrictions=True, missing_held=False, empty_day=F
         missing = {days[2], days[3]} if missing_held and symbol == symbols[1] else set()
         if empty_day:
             suspended.add(days[2])
-        risk = {days[2], days[3]} if restrictions and symbol == symbols[2] else set()
+        risk = {days[2], days[3]} if restrictions and risk_restricted and symbol == symbols[2] else set()
         ex = {days[2]} if unexplained_ex and symbol == symbols[1] else set()
         add(f"profile-{symbol}", "security_profile", "exchange-records-v1", {
             "board": "main_board", "listing_date": "2003-01-02", "listing_type": "ipo",
         }, q)
         add(f"status-{symbol}", "trading_status", "exchange-records-v1", {"records": [
-            {"date": day, "status": "suspended"} if day in suspended else
+            ({"date": day, "status": "suspended", **({"available_at": day + explicit_halt_time} if explicit_halt_time else {})}
+             if day in suspended else
             {"date": day, "status": "trading", "risk_warning": day in risk,
-             "price_reference": 9.8 if day in ex else 10, "previous_close": 10} for day in days
+             "price_reference": 9.8 if day in ex else 10, "previous_close": 10}) for day in days
         ]}, q, available="2026-07-21T10:00:00+08:00")
         add(f"quotes-{symbol}", "price_archive", "baostock-day-v1", {
             "error_code": "0", "fields": fields, "rows": [
-                [day, f"sh.{symbol}", "10", "10", "10", "10", "10000", "9.8" if day in ex else "10", "3", "1", "1" if day in risk else "0"]
+                [day, f"sh.{symbol}", "10", risk_close if day in risk else "10", "10", risk_close if day in risk else "10",
+                 "10000", "9.8" if day in ex else "10", "3", "1", "1" if day in risk else "0"]
                 for day in days if day not in suspended | missing
             ],
         }, q, available="2026-07-21T10:00:00+08:00")
@@ -187,9 +190,10 @@ def test_daily_stock_pool_keeps_held_restrictions_and_other_orders(tmp_path):
         if day == days[0]:
             return {normal: .2, suspended: .2, risk: .2, "CASH": .4}
         if day == days[1]:
-            return {normal: .4, suspended: .25, risk: .25, "CASH": .1}
+            return {"weights": {normal: .4, suspended: .25, risk: .25, "CASH": .1},
+                    "fixed_amounts": {normal: 5000}}
         if day == days[2]:
-            return {normal: .55, "CASH": .45}
+            return {"weights": {normal: .55, "CASH": .45}, "fixed_amounts": {normal: 5000}}
         if day == days[3]:
             return {normal: .6, "CASH": .4}
         return None
@@ -319,3 +323,48 @@ def test_unexplained_rights_do_not_authorize_trade_or_held_nav(tmp_path):
     assert unresolved not in {f["symbol"] for f in result["fills"] if f["date"] == days[2]}
     attempt = next(x for x in result["order_attempts"] if x["date"] == days[2])
     assert any(u["symbol"] == unresolved and u["reason"] == "unexplained_ex_right_reference" for u in attempt["unfilled"])
+
+
+def test_opening_sizing_ignores_after_close_status_and_risk_price_evidence(tmp_path):
+    from prajnatrade.stock_personal_history import replay_personal_stock_history
+
+    def run(folder, *, fixed, **config):
+        build, days, symbols = _mixed_build(folder, **config)
+        normal, held_halt, held_risk = symbols
+
+        def strategy(history, state):
+            if state["signal_date"] == days[0]:
+                return {normal: .2, held_halt: .2, held_risk: .2, "CASH": .4}
+            if state["signal_date"] == days[1]:
+                target = {normal: .4, held_halt: .25, held_risk: .25, "CASH": .1}
+                return {"weights": target, "fixed_amounts": {normal: 5000}} if fixed else target
+            return None
+
+        result = replay_personal_stock_history(folder / "data", build, strategy,
+            symbols=symbols, start=days[0], end=days[-1])
+        attempt = next(row for row in result["order_attempts"] if row["date"] == days[2])
+        fills = [row for row in result["fills"] if row["date"] == days[2]]
+        return result, attempt, fills, normal, held_halt
+
+    for fixed in (False, True):
+        left, la, lf, normal, _ = run(tmp_path / f"date-only-{fixed}", fixed=fixed)
+        right, ra, rf, _, _ = run(tmp_path / f"after-close-{fixed}", fixed=fixed,
+                              explicit_halt_time="T15:31:00+08:00", risk_close="10.10")
+        assert la["valuation_only_opening_marks"] == ra["valuation_only_opening_marks"] == {}
+        assert left["signals"][1]["target_weights"] == right["signals"][1]["target_weights"]
+        assert lf == rf and left["equity_curve"][2]["cash"] == right["equity_curve"][2]["cash"]
+        assert left["equity_curve"][2]["nav"] != right["equity_curve"][2]["nav"]  # close-only mark can legitimately differ
+        if fixed:
+            assert {fill["symbol"] for fill in lf} == {normal}
+        else:
+            assert not lf
+            assert any(row["symbol"] == normal and row["reason"] == "equity_basis_unknown" for row in la["unfilled"])
+
+    # A real, already available opening notice (distinct from the date-only
+    # bridge) allows use of the prior reliable close for a known frozen holding.
+    a, attempt, fills, normal, held_halt = run(tmp_path / "known-at-open", fixed=False,
+        explicit_halt_time="T08:30:00+08:00", risk_restricted=False)
+    assert attempt["valuation_only_opening_marks"] == {held_halt: 10.0}
+    assert normal in {fill["symbol"] for fill in fills}
+    assert held_halt not in {fill["symbol"] for fill in fills}
+    assert a["equity_curve"][2]["holdings"][held_halt]["valuation_basis"] == "carried_forward_prior_close"

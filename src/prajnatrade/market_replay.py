@@ -501,7 +501,7 @@ def personal_risk_warning_marks(manifest: dict, rows: list[dict], sources: dict,
                          "close_available_at": actual, "open_source": {"source": source.item.metadata["source"], "evidence_id": source.id}}
             assumed = personal_daily_close_assumption(selection, sources, date_only_ids)
             result[symbol, day] = {"personal_selection_reason": "risk_warning_ordinary_rule_unsupported",
-                "personal_valuation_open": float(quote["open"]), "personal_valuation_close": float(quote["close"]),
+                "personal_valuation_close": float(quote["close"]),
                 "personal_valuation_available_at": assumed or availability,
                 "personal_valuation_source_available_at": actual,
                 "personal_valuation_source": selection["open_source"]}

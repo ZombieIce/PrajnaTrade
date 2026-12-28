@@ -109,7 +109,6 @@ from prajnatrade.valuation import (
     CarryState,
     classify_no_trade_for_valuation,
     close_available,
-    instant_by,
     value_carry_forward_session,
 )
 
@@ -662,13 +661,12 @@ def run_partition_strategy(
                         if row and row.get("personal_feature_gap"):
                             continue
                         anchor = carry_states[symbol].anchor
-                        if (row and _valid_price(row.get("personal_valuation_open")) and not unresolved_actions[symbol]
-                                and instant_by(row.get("personal_valuation_available_at"), open_cutoff.replace(hour=23, minute=59, second=59))):
-                            opening_marks[symbol] = float(row["personal_valuation_open"])
-                            continue
+                        # A retrospective close/status bridge is valid for the
+                        # close ledger, not for sizing other orders at the open.
+                        # Only a no-trade notice already available by 09:30 may
+                        # carry the prior independently verified position basis.
                         confirmed, _ = classify_no_trade_for_valuation(
-                            row, open_cutoff.replace(hour=23, minute=59, second=59), data_kind=data_kind,
-                            schema_version=resolved_schema_version, personal_history=True,
+                            row, open_cutoff, data_kind=data_kind, schema_version=resolved_schema_version,
                         )
                         if (confirmed and anchor is not None and not unresolved_actions[symbol]
                                 and not applied_actions_today[symbol]):
