@@ -297,6 +297,7 @@ def value_carry_forward_session(
     data_kind: str = "synthetic",
     schema_version: int | None = None,
     personal_history: bool = False,
+    valuation_cutoff: datetime | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Value holdings under ``carry-forward-suspended-v1`` (ADR 0003).
 
@@ -311,7 +312,7 @@ def value_carry_forward_session(
     allow_partial_halt = data_kind == "real" or (
         schema_version is not None and schema_version >= 3
     )
-    close_cutoff = datetime.combine(
+    close_cutoff = valuation_cutoff or datetime.combine(
         datetime.fromisoformat(day).date(), time(23, 59, 59), tzinfo=CN_TZ
     )
     symbols = ETF_SYMBOLS if set(shares) == set(ETF_SYMBOLS) else tuple(shares)
@@ -348,14 +349,6 @@ def value_carry_forward_session(
         if restricted_mark:
             raw_close = row["personal_valuation_close"]
             has_trusted_close = True
-
-        if personal_history and row and row.get("personal_feature_gap") and quantity > EPSILON:
-            valid = False
-            state.break_chain()
-            reason = row["personal_feature_gap"][0]
-            gaps.append(valuation_gap(day, symbol, reason, status=status, row=row))
-            holdings[symbol] = missing_holding(quantity, reason)
-            continue
 
         if quantity <= EPSILON:
             state.reset()

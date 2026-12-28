@@ -113,8 +113,14 @@ close only with reconciled actions, not invent a trading price. At 09:30 only
 an original no-trade notice already available by that cutoff can qualify a
 prior close as a frozen opening valuation; a historical after-close bridge,
 late status or risk-warning daily quote cannot size an opening weight order.
-A risk-warning close mark never restores trading eligibility. Unknown held
-valuations remain NAV gaps. There is no next-session trade constructed for the final date.
+A risk-warning close mark never restores trading eligibility. A personal
+research decision receives a separate valuation of the same book at the
+strategy cutoff, not the end-of-day valuation. A later issuer dispute or
+newly known unexplained right cannot cancel an earlier execution; its evidence
+clock determines which opening, decision or end-of-day gap can be marked.
+For mixed orders, unknown-equity weight targets are explicitly unfilled while
+valid independent cash amounts may complete; that subset cannot certify the
+full basket. Unknown held valuations remain NAV gaps. There is no next-session trade constructed for the final date.
 An engineering replay is not a formal strategy experiment. The returned
 result is marked personal history, does not provide a sealed Snapshot or
 formal Discovery receipt, and cannot qualify Validation or Shadow. The

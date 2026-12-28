@@ -141,7 +141,8 @@ def test_historical_suspension_bridge_only_recovers_following_sessions(tmp_path)
 
 
 def _mixed_build(tmp_path, *, restrictions=True, missing_held=False, empty_day=False, unexplained_ex=False,
-                 explicit_halt_time=None, risk_restricted=True, risk_close="10"):
+                 explicit_halt_time=None, risk_restricted=True, risk_close="10", explicit_ex_time=None,
+                 risk_quote_time=None, late_dividend_time=None):
     days = ["2024-07-08", "2024-07-09", "2024-07-10", "2024-07-11", "2024-07-12", "2024-07-15"]
     add, query, manifest = request(tmp_path / "incoming", days)
     manifest["data_kind"] = "real"
@@ -163,15 +164,40 @@ def _mixed_build(tmp_path, *, restrictions=True, missing_held=False, empty_day=F
             ({"date": day, "status": "suspended", **({"available_at": day + explicit_halt_time} if explicit_halt_time else {})}
              if day in suspended else
             {"date": day, "status": "trading", "risk_warning": day in risk,
-             "price_reference": 9.8 if day in ex else 10, "previous_close": 10}) for day in days
+             "price_reference": 9.8 if day in ex else 10, "previous_close": 10,
+             **({"available_at": day + explicit_ex_time} if day in ex and explicit_ex_time else {})}) for day in days
         ]}, q, available="2026-07-21T10:00:00+08:00")
-        add(f"quotes-{symbol}", "price_archive", "baostock-day-v1", {
-            "error_code": "0", "fields": fields, "rows": [
-                [day, f"sh.{symbol}", "10", risk_close if day in risk else "10", "10", risk_close if day in risk else "10",
-                 "10000", "9.8" if day in ex else "10", "3", "1", "1" if day in risk else "0"]
-                for day in days if day not in suspended | missing
-            ],
-        }, q, available="2026-07-21T10:00:00+08:00")
+        if risk_quote_time and symbol == symbols[2]:
+            add(f"quotes-{symbol}", "price_archive", "exchange-records-v1", {
+                "price_basis": "unadjusted", "volume_unit": "shares", "records": [
+                    {"date": day, "open": 10, "high": float(risk_close) if day in risk else 10,
+                     "low": 10, "close": float(risk_close) if day in risk else 10, "volume": 10000,
+                     "close_available_at": day + (risk_quote_time if day in risk else "T15:00:00+08:00")}
+                    for day in days if day not in suspended | missing
+                ],
+            }, q, available="2026-07-21T10:00:00+08:00")
+        else:
+            add(f"quotes-{symbol}", "price_archive", "baostock-day-v1", {
+                "error_code": "0", "fields": fields, "rows": [
+                    [day, f"sh.{symbol}", "10", risk_close if day in risk else "10", "10", risk_close if day in risk else "10",
+                     "10000", "9.8" if day in ex else "10", "3", "1", "1" if day in risk else "0"]
+                    for day in days if day not in suspended | missing
+                ],
+            }, q, available="2026-07-21T10:00:00+08:00")
+    if late_dividend_time:
+        terms = {"symbol": symbols[1], "event_id": "test-dividend", "stage": "implementation",
+                 "security_class": "A_share", "currency": "CNY", "amount_unit": "per_share", "amount": 1,
+                 "record_date": days[1], "ex_date": days[2], "pay_date": days[3],
+                 "implementation_reference": "test-issuer"}
+        for label, body, role, stamp in (
+            ("implementation", terms, "issuer_announcement", days[0] + "T14:30:00+08:00"),
+            ("correction", {"symbol": symbols[1], "event_id": "test-dividend", "stage": "correction",
+                            "implementation_reference": "test-issuer", "cash_per_share_cny": 2},
+             "vendor", days[3] + late_dividend_time),
+        ):
+            path = write_json(tmp_path / "incoming" / f"{label}.json", body)
+            manifest["evidence"].append({"path": path.name, "kind": "dividend_announcement", "source": f"fixture:{label}",
+                                         "source_role": role, "available_at": stamp, "collected_at": "2026-07-21T10:00:00+08:00"})
     source = write_json(tmp_path / "incoming" / "sync.json", manifest)
     build = ok(cli("data", "sync", "--data-root", str(tmp_path / "data"), "--input", str(source)))["build_id"]
     return build, days, symbols
@@ -302,7 +328,8 @@ def test_no_eligible_stock_day_keeps_calendar_and_does_not_call_strategy(tmp_pat
 def test_unexplained_rights_do_not_authorize_trade_or_held_nav(tmp_path):
     from prajnatrade.stock_personal_history import replay_personal_stock_history
 
-    build, days, symbols = _mixed_build(tmp_path, restrictions=False, unexplained_ex=True)
+    build, days, symbols = _mixed_build(tmp_path, restrictions=False, unexplained_ex=True,
+                                         explicit_ex_time="T08:30:00+08:00")
     normal, unresolved, other = symbols
 
     def strategy(history, state):
@@ -368,3 +395,102 @@ def test_opening_sizing_ignores_after_close_status_and_risk_price_evidence(tmp_p
     assert normal in {fill["symbol"] for fill in fills}
     assert held_halt not in {fill["symbol"] for fill in fills}
     assert a["equity_curve"][2]["holdings"][held_halt]["valuation_basis"] == "carried_forward_prior_close"
+
+
+def test_late_rights_and_dividend_disputes_do_not_change_earlier_open(tmp_path):
+    from prajnatrade.stock_personal_history import replay_personal_stock_history
+
+    def run(folder, **fixture):
+        build, days, symbols = _mixed_build(folder, restrictions=False, **fixture)
+        normal, affected, other = symbols
+
+        def strategy(history, state):
+            if state["signal_date"] == days[0]:
+                return {normal: .2, affected: .2, other: .2, "CASH": .4}
+            if state["signal_date"] in (days[1], days[2]):
+                return {"weights": {normal: .4, affected: .3, other: .1, "CASH": .2},
+                        "fixed_amounts": {normal: 3000, affected: 2000}}
+            return None
+
+        result = replay_personal_stock_history(folder / "data", build, strategy,
+            symbols=symbols, start=days[0], end=days[-1])
+        return result, days, affected
+
+    normal, days, _ = run(tmp_path / "normal")
+    late, _, affected = run(tmp_path / "late-rights", unexplained_ex=True, explicit_ex_time="T15:31:00+08:00")
+    d2 = days[2]
+    # The price reference became known after the signal cutoff, not at open.
+    def economics(report, day):
+        return [{key: value for key, value in fill.items() if key != "open_evidence"}
+                for fill in report["fills"] if fill["date"] == day]
+
+    assert economics(normal, d2) == economics(late, d2)
+    assert late["equity_curve"][2]["nav"] is None
+    assert late["equity_curve"][2]["decision_valuation"]["nav"] == normal["equity_curve"][2]["decision_valuation"]["nav"]
+    assert late["equity_curve"][2]["holdings"][affected]["market_value"] is None
+
+    before, days, affected = run(tmp_path / "late-event-a", late_dividend_time="T15:31:00+08:00")
+    after, _, _ = run(tmp_path / "late-event-b", late_dividend_time="T16:00:00+08:00")
+    intraday, _, _ = run(tmp_path / "intraday-event", late_dividend_time="T10:00:00+08:00")
+    d3 = days[3]
+    assert economics(intraday, d3) == economics(before, d3)
+    assert intraday["equity_curve"][3]["decision_valuation"]["nav"] is None
+    assert before["equity_curve"][3]["decision_valuation"]["nav"] is not None
+    assert [f for f in before["fills"] if f["date"] == d3] == [f for f in after["fills"] if f["date"] == d3]
+    assert before["equity_curve"][3]["cash"] == after["equity_curve"][3]["cash"]
+    assert before["equity_curve"][3]["decision_valuation"] == after["equity_curve"][3]["decision_valuation"]
+    assert before["equity_curve"][3]["nav"] is None and after["equity_curve"][3]["nav"] is None
+    assert before["equity_curve"][3]["holdings"][affected]["market_value"] is None
+
+
+def test_late_close_mark_does_not_leak_into_daily_decision_equity(tmp_path):
+    from prajnatrade.stock_personal_history import replay_personal_stock_history
+
+    def run(folder, close):
+        build, days, symbols = _mixed_build(folder, risk_quote_time="T15:31:00+08:00", risk_close=close)
+        normal, held_halt, held_risk = symbols
+        decisions = []
+
+        def strategy(history, state):
+            decisions.append((state["signal_date"], state["equity"], state["prior_close_weights"]))
+            if state["signal_date"] == days[0]:
+                return {normal: .2, held_halt: .2, held_risk: .2, "CASH": .4}
+            if state["signal_date"] == days[2]:
+                assert state["equity"] is None and state["prior_close_weights"] is None
+                return {"weights": {normal: .4, "CASH": .6}, "fixed_amounts": {normal: 5000}}
+            return None
+
+        result = replay_personal_stock_history(folder / "data", build, strategy,
+            symbols=symbols, start=days[0], end=days[-1])
+        return result, days, decisions
+
+    before, days, states_before = run(tmp_path / "before", "10")
+    after, _, states_after = run(tmp_path / "after", "10.10")
+    assert states_before[2] == states_after[2] == (days[2], None, None)
+    assert before["equity_curve"][2]["nav"] != after["equity_curve"][2]["nav"]
+    assert [f for f in before["fills"] if f["date"] == days[3]] == [f for f in after["fills"] if f["date"] == days[3]]
+
+
+def test_mixed_weight_and_independent_amount_does_not_report_complete_when_nav_unknown(tmp_path):
+    from prajnatrade.stock_personal_history import replay_personal_stock_history
+
+    build, days, symbols = _mixed_build(tmp_path, restrictions=False, missing_held=True)
+    normal, missing, other = symbols
+
+    def strategy(history, state):
+        if state["signal_date"] == days[0]:
+            return {normal: .2, missing: .2, other: .2, "CASH": .4}
+        if state["signal_date"] == days[2]:
+            assert state["equity"] is None
+            return {"weights": {normal: .4, "CASH": .6}, "fixed_amounts": {other: 5000}}
+        return None
+
+    result = replay_personal_stock_history(tmp_path / "data", build, strategy,
+        symbols=symbols, start=days[0], end=days[-1])
+    signal = next(s for s in result["signals"] if s["date"] == days[2])
+    attempt = next(a for a in result["order_attempts"] if a["date"] == days[3])
+    assert normal in signal["weight_blocked_symbols"]
+    assert any(row["symbol"] == normal and row["reason"] == "weight_basis_unknown" for row in attempt["unfilled"])
+    assert not attempt["batch_complete"] and not attempt["basket_complete"]
+    assert not any(anchor["signal_date"] == days[2] for anchor in result["rebalance_anchors"])
+    assert {f["symbol"] for f in result["fills"] if f["date"] == days[3]} == {other}

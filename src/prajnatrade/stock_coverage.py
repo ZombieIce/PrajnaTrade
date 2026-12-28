@@ -1,6 +1,6 @@
 """Operator qualification of stock research sessions from a verified local build."""
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from datetime import datetime, time
 
@@ -112,20 +112,43 @@ def _observation_gaps(manifest: dict, rows: dict, policy: dict, gaps: list[dict]
 
 
 def personal_feature_gap_reasons(manifest: dict, rows: dict, policy: dict) -> dict:
-    """Semantic feature gaps outside ordinary timestamp/price readiness.
+    """Preserve evidence clocks and keep opening, decision and day-end gaps separate."""
+    from prajnatrade.trading_status import CN_TZ
 
-    Dated observation availability is still checked at the actual decision
-    cutoff, so this never makes a known late observation permanently late.
-    """
-    cash = dividend_gaps(rows["dividend_facts"], [row["date"] for row in rows["calendar"]], policy)
-    gaps = _market_and_cash_gaps(manifest, cash)
-    gaps.extend(_observation_gaps(manifest, rows, policy, gaps, personal_history=True))
-    reasons = defaultdict(set)
-    for gap in gaps:
-        if ("feature" in gap["impacts"] and (gap.get("event_id") is not None
-                or gap["reason"] == "unexplained_ex_right_reference")):
-            reasons[gap["date"], gap["symbol"]].add(gap["reason"])
-    return {key: sorted(values) for key, values in reasons.items()}
+    sessions = sorted(row["date"] for row in rows["calendar"])
+    by_key = {_session_key(row): row for row in rows["raw_bars"]}
+    reasons = defaultdict(lambda: defaultdict(set))
+    eod_policy = {**policy, "signal_cutoff": "23:59"}
+    for phase, phase_policy in (("personal_feature_gap", policy), ("personal_close_feature_gap", eod_policy)):
+        cash = dividend_gaps(rows["dividend_facts"], sessions, phase_policy)
+        gaps = _market_and_cash_gaps(manifest, cash)
+        gaps.extend(_observation_gaps(manifest, rows, phase_policy, gaps, personal_history=True))
+        for gap in gaps:
+            if "feature" not in gap["impacts"]:
+                continue
+            row = by_key.get((gap["date"], gap["symbol"])) or {}
+            if gap.get("event_id") is not None:
+                release = parse_instant(gap.get("available_at"))
+            elif gap["reason"] == "unexplained_ex_right_reference":
+                release = parse_instant(row.get("personal_reference_release_at") or
+                    availability_timestamp(row, "close_available_at", personal_history=True))
+            else:
+                continue
+            # No later evidence may freeze an earlier decision or opening.
+            if release is None:
+                continue
+            index = bisect_left(sessions, max(gap["date"], release.astimezone(CN_TZ).date().isoformat()))
+            if index < len(sessions) and release > decision_cutoff(sessions[index], phase_policy):
+                index += 1
+            if index == len(sessions):
+                continue
+            day = sessions[index]
+            key = day, gap["symbol"]
+            reasons[key][phase].add(gap["reason"])
+            open_cutoff = datetime.combine(datetime.fromisoformat(day).date(), time(9, 30), tzinfo=CN_TZ)
+            if release <= open_cutoff:
+                reasons[key]["personal_open_feature_gap"].add(gap["reason"])
+    return {key: {phase: sorted(values) for phase, values in phases.items()} for key, phases in reasons.items()}
 
 
 def _interval(sessions: list[str], start: int, end: int) -> dict:

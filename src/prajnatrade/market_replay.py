@@ -465,6 +465,26 @@ def personal_suspension_bridge(row: dict, evidence: dict[str, dict], status_rows
     return close if _stamp(source["available_at"]).astimezone(_stamp(close).tzinfo).date() > date.fromisoformat(row["date"]) else None
 
 
+def personal_reference_release_at(row: dict, evidence: dict, status_rows: dict) -> str | None:
+    """An explicitly timestamped, reconciled reference, not a daily price's receipt."""
+    reference = row.get("ex_right_reference")
+    if reference is None:
+        return None
+    timestamps = []
+    for identifier in row["evidence_ids"]:
+        source = evidence[identifier]
+        observed = status_rows.get((identifier, row["date"])) or {}
+        try:
+            release = observed.get("available_at")
+            if (source["kind"] == "trading_status" and release is not None
+                    and _numeric(observed.get("price_reference"), "price_reference") == _numeric(reference, "price_reference")
+                    and _stamp(release) <= _stamp(source["available_at"])):
+                timestamps.append(release)
+        except (ValueError, InvalidOperation):
+            continue
+    return min(timestamps, key=_stamp) if timestamps else None
+
+
 def personal_risk_warning_marks(manifest: dict, rows: list[dict], sources: dict, payloads: dict, date_only_ids: set) -> dict:
     """Reconcile restricted-session price evidence independently of trading rules.
 

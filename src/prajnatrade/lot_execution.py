@@ -445,8 +445,8 @@ def match_open_lot_day(
         if equity_prices[symbol] is None:
             equity_prices[symbol] = price
     unfilled_reasons: dict[str, str] = {
-        symbol: ((raw_bars.get((day, symbol)) or {})["personal_feature_gap"][0]
-                 if order_scope is not None and (raw_bars.get((day, symbol)) or {}).get("personal_feature_gap")
+        symbol: ((raw_bars.get((day, symbol)) or {})["personal_open_feature_gap"][0]
+                 if order_scope is not None and (raw_bars.get((day, symbol)) or {}).get("personal_open_feature_gap")
                  else classify_unfilled_reason(raw_bars.get((day, symbol))))
         for symbol in required
         if open_prices.get(symbol) is None
@@ -826,6 +826,12 @@ def match_open_lot_day(
         for symbol in signal.get("blocked_target_symbols", []):
             if symbol in ordered_symbols and symbol not in order_scope:
                 unfilled.append({"symbol": symbol, "reason": "excluded_at_decision",
+                                 "target_executable_lots": None, "actual_filled_lots": 0.0,
+                                 "shortfall_lots": None})
+    if order_scope is not None:
+        for symbol in signal.get("weight_blocked_symbols", []):
+            if symbol in ordered_symbols and symbol not in order_scope:
+                unfilled.append({"symbol": symbol, "reason": "weight_basis_unknown",
                                  "target_executable_lots": None, "actual_filled_lots": 0.0,
                                  "shortfall_lots": None})
     batch_complete = not unfilled

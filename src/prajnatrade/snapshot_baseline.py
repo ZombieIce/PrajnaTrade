@@ -251,6 +251,17 @@ def first_ready_open(
     return None
 
 
+def _record_personal_economic_gaps(day, symbols, raw_bars, shares, unresolved_actions, phase):
+    for symbol in symbols:
+        if shares[symbol] <= _EPSILON:
+            continue
+        row = raw_bars.get((day, symbol)) or {}
+        for reason in row.get(phase, []):
+            issue = {"date": day, "reason": reason}
+            if issue not in unresolved_actions[symbol]:
+                unresolved_actions[symbol].append(issue)
+
+
 def run_partition_strategy(
     data: dict[str, list[dict]],
     snapshot_id: str,
@@ -625,11 +636,7 @@ def run_partition_strategy(
         if stock_lots is not None:
             stock_lots.adjust_for_share_actions(before_actions, shares)
         if daily_stock_selection:
-            for symbol in symbols:
-                row = raw_bars.get((day, symbol)) or {}
-                if shares[symbol] > _EPSILON and row.get("personal_feature_gap"):
-                    for reason in row["personal_feature_gap"]:
-                        unresolved_actions[symbol].append({"date": day, "reason": reason})
+            _record_personal_economic_gaps(day, symbols, raw_bars, shares, unresolved_actions, "personal_open_feature_gap")
         day_fee = 0.0
         day_fills = []
         positive_order = pending is not None and _opens_position(pending[0], symbols)
@@ -645,7 +652,7 @@ def run_partition_strategy(
                     if is_executable_open(
                         row, open_cutoff, data_kind=data_kind,
                         execution_rule_version=execution_rule_version,
-                    ) and not (daily_stock_selection and (row.get("personal_feature_gap") or unresolved_actions[symbol]))
+                    ) and not (daily_stock_selection and (row.get("personal_open_feature_gap") or unresolved_actions[symbol]))
                     else None
                 )
                 for symbol in symbols
@@ -658,7 +665,7 @@ def run_partition_strategy(
                         if shares[symbol] <= _EPSILON or open_prices.get(symbol) is not None:
                             continue
                         row = raw_bars.get((day, symbol))
-                        if row and row.get("personal_feature_gap"):
+                        if row and row.get("personal_open_feature_gap"):
                             continue
                         anchor = carry_states[symbol].anchor
                         # A retrospective close/status bridge is valid for the
@@ -817,6 +824,18 @@ def run_partition_strategy(
         invested_sessions += invested
         if ready and not invested and not positive_order:
             ready_cash_sessions.append(day)
+        if daily_stock_selection:
+            _record_personal_economic_gaps(day, symbols, raw_bars, shares, unresolved_actions, "personal_feature_gap")
+            decision_unresolved = deepcopy(unresolved_actions)
+            # The actual day-end ledger may later see other price/status/event
+            # facts. Consume a separate mark of the same book at the actual
+            # strategy decision cutoff, without mutating either carry chain.
+            decision_nav_point, decision_valuation_gaps = value_carry_forward_session(
+                day, raw_bars, shares, cash, receivables, decision_unresolved, deepcopy(carry_states),
+                applied_actions_today, data_kind=data_kind, schema_version=resolved_schema_version,
+                personal_history=True, valuation_cutoff=dividend_cutoff(day, decision_policy),
+            )
+            _record_personal_economic_gaps(day, symbols, raw_bars, shares, unresolved_actions, "personal_close_feature_gap")
         if valuation_policy_version == CARRY_FORWARD_SUSPENDED_VALUATION:
             nav_point, gaps = value_carry_forward_session(
                 day,
@@ -854,6 +873,11 @@ def run_partition_strategy(
                 opening_equity, account_flows, investment,
             )
             nav_point.update(external_cash_flows=account_flows, investment=investment)
+        if daily_stock_selection:
+            nav_point["decision_valuation"] = {"cutoff": dividend_cutoff(day, decision_policy).isoformat(),
+                "nav": decision_nav_point["nav"], "gaps": decision_valuation_gaps}
+        else:
+            decision_nav_point, decision_unresolved = nav_point, unresolved_actions
         equity_curve.append(nav_point)
         valuation_gaps.extend(gaps)
 
@@ -889,8 +913,9 @@ def run_partition_strategy(
             daily_context = ({"eligible_symbols": obs_result["eligible_symbols"],
                               "excluded_symbols": obs_result["excluded_symbols"],
                               "windows_by_symbol": obs_result["windows_by_symbol"],
-                              "account_blocked_symbols": {symbol: deepcopy(unresolved_actions[symbol]) for symbol in symbols
-                                                          if unresolved_actions[symbol]}} if daily_stock_selection else {})
+                              "account_blocked_symbols": {symbol: deepcopy(decision_unresolved[symbol]) for symbol in symbols
+                                                          if decision_unresolved[symbol]},
+                              "decision_equity": decision_nav_point["nav"]} if daily_stock_selection else {})
             if day_index == 0:
                 first_scored_open = {
                     "decision_date": day,
@@ -975,7 +1000,7 @@ def run_partition_strategy(
             ]
             receivable_total = math.fsum(item["amount"] for item in receivables)
             prior_close_weights = compute_prior_close_weights(
-                nav_point, shares, cash, receivable_total, symbols=symbols,
+                decision_nav_point, shares, cash, receivable_total, symbols=symbols,
             )
             deferral_ctx = (
                 active_deferral
@@ -991,7 +1016,7 @@ def run_partition_strategy(
                 sessions=history_sessions,
                 cash=cash,
                 shares=shares,
-                equity=nav_point["nav"],
+                equity=decision_nav_point["nav"],
                 prior_close_weights=prior_close_weights,
                 rebalance_anchor_date=rebalance_anchor_date,
                 previous_order_attempted=previous_order_attempted,
@@ -1042,15 +1067,21 @@ def run_partition_strategy(
             normalized = parsed_output["weights"]
             order_scope = None
             blocked_targets = []
+            weight_blocked = []
             if daily_stock_selection:
-                order_scope = [symbol for symbol in obs_result["eligible_symbols"] if not unresolved_actions[symbol]]
+                order_scope = [symbol for symbol in obs_result["eligible_symbols"] if not decision_unresolved[symbol]]
                 eligible = set(order_scope)
                 blocked_targets = sorted(symbol for symbol in symbols if symbol not in eligible and (
                     normalized.get(symbol, 0.0) > _EPSILON or symbol in (parsed_output.get("fixed_amounts") or {})
                     or symbol in (parsed_output.get("purpose_orders") or {})))
-                if nav_point["nav"] is None:
+                if decision_nav_point["nav"] is None:
                     independent = set(parsed_output.get("purpose_orders") or parsed_output.get("fixed_amounts") or {})
+                    if not parsed_output.get("purpose_orders"):
+                        weight_blocked = sorted(symbol for symbol in order_scope if symbol not in independent and (
+                            normalized.get(symbol, 0.0) > _EPSILON or shares[symbol] > _EPSILON))
                     order_scope = [symbol for symbol in order_scope if symbol in independent]
+                    if weight_blocked and order_scope:
+                        signal_gaps.append({"date": day, "reason": "weight_basis_unknown", "symbols": weight_blocked})
                     if not order_scope:
                         signal_gaps.append({"date": day, "reason": "weight_basis_unknown",
                                             "symbols": list(obs_result["eligible_symbols"])})
@@ -1090,7 +1121,8 @@ def run_partition_strategy(
                 "signal_cutoff": obs_result["signal_cutoff"],
                 "signal_status": "generated",
                 "signal_pause": None,
-                **({**daily_context, "order_scope": order_scope, "blocked_target_symbols": blocked_targets}
+                **({**daily_context, "order_scope": order_scope, "blocked_target_symbols": blocked_targets,
+                    "weight_blocked_symbols": weight_blocked}
                    if daily_stock_selection else {}),
             }
             signals.append(signal)

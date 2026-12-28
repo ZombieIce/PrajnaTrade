@@ -5,6 +5,7 @@ from prajnatrade.data_replay import cash_events_from_facts, derive_stock_series
 from prajnatrade.market_replay import (
     personal_daily_close_assumption,
     personal_date_only_price_sources,
+    personal_reference_release_at,
     personal_risk_warning_marks,
     personal_suspension_bridge,
 )
@@ -53,6 +54,8 @@ def personal_history_rows(manifest: dict, rows: dict, market_evidence: dict) -> 
         # The original archival fields remain intact in the returned view.
         derived_inputs.append({**row, "available_at": close, "close_available_at": close})
         assumed += 1
+    bars = [{**row, "personal_history_assumption": PERSONAL_HISTORY, "personal_reference_release_at": release}
+            if (release := personal_reference_release_at(row, sources, status_rows)) else row for row in bars]
     _, ex_terms = cash_events_from_facts(rows["dividend_facts"])
     shares = [row for row in rows["corporate_actions"] if row["type"] == "share_adjustment"]
     replayed = derive_stock_series(derived_inputs, ex_terms, shares)
@@ -132,7 +135,7 @@ def replay_personal_stock_history(
     if selection == "daily":
         semantic_gaps = personal_feature_gap_reasons(manifest, research, policy)
         data["raw_bars"] = [{**row, "personal_history_assumption": PERSONAL_HISTORY,
-                             "personal_feature_gap": semantic_gaps[row["date"], row["symbol"]]}
+                             **semantic_gaps[row["date"], row["symbol"]]}
                             if (row["date"], row["symbol"]) in semantic_gaps else row for row in data["raw_bars"]]
     requirements = [{"id": "strategy_lookback", "observations": signal_window_sessions,
                      "mode": "valid_observations"}]
