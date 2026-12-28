@@ -147,6 +147,7 @@ def main(argv=None):
     research.register("action", None, SingleSourceOption)
     research.add_argument("--workspace")
     research.add_argument("--factor", required=True)
+    research.add_argument("--dataset", help="Choose a frozen ETF dataset or study by name")
     research.add_argument("--scope", choices=("builtin", "workspace"))
     research.add_argument("--version")
     research.add_argument("--parameters-list")

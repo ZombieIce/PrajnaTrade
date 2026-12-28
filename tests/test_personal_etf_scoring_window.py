@@ -9,6 +9,21 @@ from test_workspace_setup import platform as platform
 from prajna_core import discovery
 
 
+@pytest.mark.parametrize("selection", [
+    ["--symbols", "511260"],
+    ["--research-grant", "study"],
+    ["--dataset", "basket", "--dividends", "reviewed"],
+    ["--dataset", "basket", "--dividends", "research", "--income-version", "version"],
+    ["--dataset", "basket", "--validation-evidence"],
+    ["--dataset", "basket", "--validation-original-run", "old"],
+])
+def test_other_etf_runs_require_preview_before_workspace_access(selection, capsys):
+    with pytest.raises(SystemExit) as error:
+        discovery.main(["etf", "run", *selection, "--strategy", "demo", "--run", "sample"])
+    assert error.value.code == 2
+    assert "--preview-id" in capsys.readouterr().err
+
+
 def test_explicit_scoring_requires_both_endpoints_and_a_named_dataset(tmp_path, capsys):
     from test_v2_factor_fixed import record_workspace
 
@@ -67,6 +82,12 @@ def test_explicit_window_selects_only_its_frozen_dates_and_preserves_default_pre
         assert all(row["sessions"] == 9 for row in subset["coverage"].values())
         assert subset["dataset_id"] == full["dataset_id"] and subset["preview_id"] != full["preview_id"]
         assert preview() == full
+        run = ["etf", "--workspace", str(ws), "run", "--dataset", "example", "--strategy", "demo",
+               "--template", "fixed", "--run", "refused"]
+        for wrong in ("", "wrong", full["preview_id"]):
+            assert discovery.main([*run, *span, "--preview-id", wrong]) == 2
+            assert "Preview" in json.loads(capsys.readouterr().out)["error"]
+        assert not (ws / "PrajnaStrategies" / "demo").exists()
         risk = ["etf", "--workspace", str(ws), "preview", "--dataset", "example", "--strategy", "risk",
                          "--template", "inverse_volatility", "--parameters", '{"window":120}', *span]
         assert discovery.main(risk) == 2
@@ -77,6 +98,8 @@ def test_explicit_window_selects_only_its_frozen_dates_and_preserves_default_pre
         for bad in (("2024-02-25", "2024-03-01"), ("2024-03-08", "2024-03-11"),
                     ("2024-02-13", "2024-03-01")):
             assert preview("--score-start", bad[0], "--score-end", bad[1], code=2)["status"] == "blocked"
+            assert discovery.main([*run, "--score-start", bad[0], "--score-end", bad[1]]) == 2
+            assert json.loads(capsys.readouterr().out)["status"] == "blocked"
 
 
 def test_cross_basket_restore_uses_scored_window_of_each_signed_receipt(operator, capsys):

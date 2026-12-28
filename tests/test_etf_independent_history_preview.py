@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 from cli_helpers import data_report
-from test_etf_independent import independent
 from test_etf_price_admission import organize_for_reader
 from test_v2_etf_basket_continuity import invented_basket_history
 from test_v2_etf_builds import no_payload
@@ -97,6 +96,45 @@ def _scoped_projection_reads(data, parent_version, symbol, selected_days, compac
         yield read, partitions
 
 
+def _check_live_parent_layout(roots, parent, view, days, monkeypatch):
+    # Admission already checked the independent evidence. The parent Build
+    # is still a live input even when the selected layout has not changed.
+    def repeated_digest(*args):
+        pytest.fail("original child history sorted again during layout lookup")
+
+    assess = etf_personal_dataset._PinnedSource.assess
+
+    def only_child(source, selection):
+        assert source.body["source_version_id"] != parent, "reassessed the same original parent freeze"
+        return assess(source, selection)
+
+    with monkeypatch.context() as unchanged:
+        unchanged.setattr(etf_personal_dataset._PinnedSource, "assess", only_child)
+        unchanged.setattr(etf_personal_dataset, "_independent_evidence_digest", repeated_digest)
+        assert view.portfolio_layout() == "member_file+frozen_columns"
+        _check_earlier_prefix(roots, parent, view, days, monkeypatch)
+    records = etf_personal_dataset.shared_native_cycle_records
+
+    def changed_coverage(lake):
+        return [dict(row, coverage={}) if row.get("version_id") == parent else row for row in records(lake)]
+
+    with monkeypatch.context() as changed, no_payload(monkeypatch):
+        changed.setattr(etf_personal_dataset, "shared_native_cycle_records", changed_coverage)
+        changed.setattr(os, "pread", lambda *args: pytest.fail("read before parent verification"))
+        with pytest.raises(ValueError, match="parent freeze"):
+            view.portfolio_projection()
+    read = etf_personal_dataset.read_build_manifest
+
+    def changed_build(data, key):
+        return dict(read(data, key), source_id="0" * 64)
+
+    with monkeypatch.context() as changed, no_payload(monkeypatch):
+        changed.setattr(etf_personal_dataset, "read_build_manifest", changed_build)
+        changed.setattr(os, "pread", lambda *args: pytest.fail("read before parent verification"))
+        with pytest.raises(ValueError, match="Build"):
+            view.portfolio_projection()
+
+
 def _check_earlier_prefix(roots, parent, view, days, monkeypatch):
     """Check one price column on both sides of the actual frozen file boundary."""
     selection = dict(symbols=["510880"], fields=["etf_close"], start=days[6], end=days[7])
@@ -125,8 +163,10 @@ def _check_earlier_prefix(roots, parent, view, days, monkeypatch):
 def test_independent_history_preview_reuses_only_authorized_metadata(tmp_path, capsys, transfers, platform, monkeypatch, compact):
     workspace = tmp_path / "managed"
     assert initialize(workspace, platform).returncode == 0
-    if compact:
-        independent(monkeypatch)
+    if not compact:
+        from test_v2_etf_history import legacy_daily
+
+        legacy_daily(monkeypatch)
     days = _fixture_days()
     first, end, cut = days[0], days[-1], days[134]
     four = ("510880", "513500", "511010", "518880")
@@ -332,8 +372,7 @@ def test_independent_history_preview_reuses_only_authorized_metadata(tmp_path, c
         target = data_report(workspace, capsys, *options, "--confirm", plan["preview_id"])
         provider = organize_for_reader(roots, five, monkeypatch, "five-register", first, end)
         with etf_personal_dataset.open_price_portfolio(roots, "four-new", preview=False) as view:
-            assert view.portfolio_layout() == "member_file+frozen_columns"
-            _check_earlier_prefix(roots, parent, view, days, monkeypatch)
+            _check_live_parent_layout(roots, parent, view, days, monkeypatch)
 
             def changed_receipt(data, version):
                 other = read_pack_receipt(data, version)

@@ -75,8 +75,9 @@ def _daily_fact(cell, value, capture):
     return {**body, "record_id": digest({"capture": capture, "fact": body})}
 
 
-def personal_field_cells(rows, candidate, capture, isolated=()):
-    """Pin only the price-strategy columns. Missing values cannot acquire a clock."""
+def personal_field_cells(rows, candidate, capture, isolated=(), *, volume=False):
+    """Preserve old price-only evidence. New personal intake can also pin observed volume."""
+    fields = ("etf_open", "etf_close", "suspended") + (("etf_volume",) if volume else ())
     by_table = {t: {(r["symbol"], r["date"]): r for r in rows[t]} for t in ("status", "daily")}
     reasons = {(r["symbol"], r["session"]): r["reason"] for r in isolated}
     facts = []
@@ -86,7 +87,7 @@ def personal_field_cells(rows, candidate, capture, isolated=()):
                     or (security["delisting"] is not None and day >= security["delisting"])):
                 continue
             cutoff = observed_signal_cutoff(day, _CLOCK).isoformat()
-            for field in ("etf_open", "etf_close", "suspended"):
+            for field in fields:
                 table = "status" if field == "suspended" else "daily"
                 row = by_table[table].get((symbol, day))
                 value = row.get(_FIELDS[field]) if row is not None else None

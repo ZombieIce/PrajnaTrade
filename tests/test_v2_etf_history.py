@@ -322,7 +322,7 @@ def test_known_zero_volume_placeholder_is_not_a_price(tmp_path, capsys, transfer
     facts = [f for ref in release["plan"]["field_references"]
              for f in read_pack_receipt(root, ref["receipt_id"])["field_evidence"]["cells"]
              if f["symbol"] == "511260" and f["session"] == START and f["field"] != "suspended"]
-    assert len(facts) == 2
+    assert sorted(f["field"] for f in facts) == ["etf_close", "etf_open", "etf_volume"]
     assert all(f["presence"] == "untraded_placeholder" and f["historical"]["grade"] is None for f in facts)
 
 
@@ -581,7 +581,8 @@ def test_amount_conflict_is_quarantined_not_traded_or_silently_corrected(tmp_pat
     affected = [cell for ref in stored["plan"]["field_references"]
                 for cell in read_pack_receipt(root, ref["receipt_id"])["field_evidence"]["cells"]
                 if cell["symbol"] == "511260" and cell["session"] == START and cell["field"] != "suspended"]
-    assert len(affected) == 2 and all(cell["historical"]["grade"] is None for cell in affected)
+    assert sorted(cell["field"] for cell in affected) == ["etf_close", "etf_open", "etf_volume"]
+    assert all(cell["historical"]["grade"] is None for cell in affected)
     assert all(cell["historical"]["reason"] == "amount_volume_inconsistent" for cell in affected)
     replay = history(tmp_path, capsys, "--offline", "--personal-research", code=3)
     assert replay == {**result, "requests": 0, "transfers": []} and len(transfers) == 3
@@ -772,7 +773,8 @@ def test_verified_closed_prefix_before_every_listing_is_part_of_the_calendar(tmp
     ('2002', False),     # 0.501 yuan above upper bound
 ])
 def test_whole_yuan_precision_is_bounded_in_each_direction(tmp_path, capsys, transfers, amount, admitted):
-    from prajna_core.data.market_versions import read_market_version, read_pack_receipt
+    from prajna_core.data import etf_members
+    from prajna_core.data.market_versions import read_daily_version_header, read_pack_receipt
 
     def precision(packet):
         if table := packet['bars'].get('sh.511260'):
@@ -793,10 +795,11 @@ def test_whole_yuan_precision_is_bounded_in_each_direction(tmp_path, capsys, tra
         root = tmp_path / 'PrajnaData'
         handoff = read_pack_receipt(root, result['etf_handoff_version'])
         for ref in handoff['plan']['field_references']:
-            meta, rows = read_market_version(root, ref['version_id'], use_threads=False, allow_personal_precision=True)
+            meta = read_daily_version_header(root, ref['version_id'])
             if meta['acquisition']['plan']['codes'] != ['sh.511260']:
                 continue
-            raw = next(r for r in rows['daily'] if r['date'] == START)
+            fields = ['open', 'low', 'high', 'close', 'volume', 'amount']
+            raw = etf_members._read_member(root, handoff, '511260', {START: fields}, lambda: None)[START]
             assert (raw['open'], raw['low'], raw['high'], raw['close'], raw['volume'], raw['amount']) == (
                 '2.0005', '2.0005', '2.0005', '2.0005', 1000, amount)
             break
@@ -810,8 +813,8 @@ def test_new_etf_precision_offline_replay_and_old_pin(tmp_path, capsys, transfer
     """Invented captures; a new ETF and strict pre-upgrade quarantine, no external I/O."""
     from test_v2_factor_fixed import record_workspace
 
-    from prajna_core.data import acquisition
-    from prajna_core.data.market_versions import read_market_version, read_pack_receipt
+    from prajna_core.data import acquisition, etf_members
+    from prajna_core.data.market_versions import read_pack_receipt
 
     record_workspace(tmp_path)
     scope = ("--personal-research", "--symbols", "515080")
@@ -848,8 +851,13 @@ def test_new_etf_precision_offline_replay_and_old_pin(tmp_path, capsys, transfer
     assert receipt["precision_parent_receipt"] == old_ref["receipt_id"]
     assert receipt["precision_replay_of"] == old_ref["version_id"]
     assert receipt["capture_sha256"] == read_pack_receipt(root, old_ref["receipt_id"])["capture_sha256"]
-    _, rows = read_market_version(root, new_ref["version_id"], use_threads=False, allow_personal_precision=True)
-    assert [(r["low"], r["amount"]) for r in rows["daily"]] == [("2.00020", "2000.0000"), ("2", "2001.235")]
+    assert receipt["coverage"]["personal_daily"]["development_fields"] == (
+        read_pack_receipt(root, old_ref["receipt_id"])["coverage"]["personal_daily"]["development_fields"]
+    )
+    rows = etf_members._read_member(root, read_pack_receipt(root, new_id), "515080",
+                        {d: ["low", "amount"] for d in (START, END)}, lambda: None)
+    assert [(rows[d]["low"], rows[d]["amount"]) for d in (START, END)] == [
+        ("2.00020", "2000.0000"), ("2", "2001.235")]
     assert history(tmp_path, capsys, "--offline", *scope, "--version", new_id) == new
     assert history(tmp_path, capsys, "--offline", *scope, "--replay-precision", old_id) == new
     assert history(tmp_path, capsys, "--offline", *scope, "--version", old_id, code=3)["quarantined"] == old["quarantined"]
@@ -879,8 +887,26 @@ def test_legacy_precision_receipt_keeps_its_warning_and_identity(tmp_path, capsy
     assert len(transfers) == 3
 
 
-@pytest.mark.parametrize("single", [False, True])
-def test_precision_replay_preserves_exact_old_version_and_source(tmp_path, capsys, transfers, monkeypatch, single):
+def legacy_daily(monkeypatch):
+    """Reproduce the former dated writer only for explicit compatibility fixtures."""
+    from prajna_core.data import acquisition, market_versions
+
+    normalized = acquisition._normalized_input
+    cells = acquisition._personal_cells
+    monkeypatch.setattr(acquisition, "_normalized_input", lambda *a, **kw: normalized(*a, **(kw | {"volume": False})))
+    monkeypatch.setattr(acquisition, "_personal_cells", lambda *a, **kw: cells(*a, **(kw | {"volume": False})))
+    publish = market_versions._publish
+
+    def dated(root, lake, raw, manifest, rows, **kwargs):
+        manifest.pop("etf_storage", None)
+        return publish(root, lake, raw, manifest, rows, **kwargs)
+
+    monkeypatch.setattr(market_versions, "_publish", dated)
+
+
+@pytest.mark.parametrize(("single", "original_member"), [(False, False), (True, False), (True, True)])
+def test_precision_replay_preserves_exact_old_version_and_source(tmp_path, capsys, transfers, monkeypatch,
+                                                                single, original_member, request):
     from prajna_core.data import acquisition
     from prajna_core.data.market_versions import read_pack_receipt
 
@@ -898,10 +924,18 @@ def test_precision_replay_preserves_exact_old_version_and_source(tmp_path, capsy
 
     with monkeypatch.context() as before:
         before.setattr(acquisition, "normalize_sdk", strict)
+        if not original_member:
+            legacy_daily(before)
         first = history(tmp_path, capsys, "--execute", "--personal-research", code=3)
     old = first["etf_handoff_version"]
     root = tmp_path / "PrajnaData"
     old_release = read_pack_receipt(root, old)
+
+    def physical():
+        return {p: (p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ino)
+                for group in ("etf_members", "etf_indexes") for p in (root / "market_data" / group).glob("*/*")}
+
+    retained = physical()
 
     def no_provider(*args, **kwargs):
         pytest.fail("A revision or a pinned read must not call the provider")
@@ -910,11 +944,20 @@ def test_precision_replay_preserves_exact_old_version_and_source(tmp_path, capsy
     old_again = history(tmp_path, capsys, "--offline", "--personal-research", "--version", old, code=3)
     assert old_again == {**first, "requests": 0, "transfers": []}
     args = ("--offline", "--personal-research", "--replay-precision", old)
-    if single:
-        from prajna_core.data import market_versions
+    if not single:
+        legacy_daily(monkeypatch)
+    from prajna_core.data import etf_members, market_versions
 
-        monkeypatch.setattr(market_versions, "WRITE_MEMBER_ONLY", True)
+    encoded = []
+    original = etf_members._encode
+
+    def track(symbol, *values, **options):
+        encoded.append(symbol)
+        return original(symbol, *values, **options)
+
+    monkeypatch.setattr(etf_members, "_encode", track)
     new = history(tmp_path, capsys, *args)
+    assert encoded == ["511260"]
     new_id = new["etf_handoff_version"]
     assert new_id != old and new["requests"] == 0 and new["transfers"] == []
     assert new["coverage_status"] == "complete" and not new["quarantined"]
@@ -929,6 +972,21 @@ def test_precision_replay_preserves_exact_old_version_and_source(tmp_path, capsy
     new_ref, = [ref for ref in new_refs if ref not in old_refs]
     old_source = read_pack_receipt(root, old_ref["receipt_id"])
     new_source = read_pack_receipt(root, new_ref["receipt_id"])
+    for source in (old_source, new_source):
+        fields = {"etf_open", "etf_close", "suspended"}
+        if original_member:
+            fields.add("etf_volume")
+            assert source["coverage"]["personal_daily"]["development_fields"] == sorted(fields)
+        else:
+            assert "development_fields" not in source["coverage"]["personal_daily"]
+        assert {c["field"] for c in source["field_evidence"]["cells"]} == fields
+    after = physical()
+    assert retained.items() <= after.items()
+    for group in ("etf_members", "etf_indexes"):
+        changed = [p for p in after.keys() - retained.keys() if group in p.parts]
+        assert len(changed) == 1
+        request.node.user_properties.append((group + "_new_bytes", after[changed[0]][0]))
+        request.node.user_properties.append((group + "_old_bytes", sum(v[0] for p, v in retained.items() if group in p.parts)))
     if single:
         assert market_versions.member_source(market_versions.read_daily_version_header(root, new_ref["version_id"]))
     assert new_source["precision_replay_of"] == old_ref["version_id"]
@@ -1599,3 +1657,38 @@ def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(
             assert reopened["development"] == frozen["development"]
             assert reopened["validation_overlap_status"] == "unknown"
     assert len(transfers) == 5
+
+
+def test_original_price_and_supplemental_volume_grants_read_the_same_member(tmp_path, capsys, transfers):
+    from test_v2_factor_fixed import record_workspace
+
+    from prajna_core.data.etf_research_cycles import native_etf_discovery
+    from prajna_core.workspace.roots import resolve_workspace
+
+    record_workspace(tmp_path)
+    symbol = "511260"
+    first = history(tmp_path, capsys, "--execute", "--personal-research", "--symbols", symbol)
+
+    def grant(end, *extra):
+        scope = ("--symbols", symbol, "--fields", "etf_close", "suspended", *extra,
+                 "--start", START, "--end", end, "--as-of", END + "T15:31:00+08:00")
+        issue = ("authorize-etf-research", "--etf-handoff-version", first["etf_handoff_version"],
+                 "--research-purpose", "historical_discovery", "--allow-l3", *scope)
+        return data_report(tmp_path, capsys, *issue, "--confirm-source-until-revoked")["grant_id"], scope
+
+    price, scope = grant(END)
+    permission = ("--research-grant", price)
+    build = data_report(tmp_path, capsys, "build-daily", "--cycle-reference", *permission, *scope)
+    cycle = data_report(tmp_path, capsys, "cycle-daily", "--name", "price", "--build", build["build_id"], *permission)
+    volume, _ = grant(START, "etf_volume")
+    with native_etf_discovery(resolve_workspace(tmp_path), "price", cycle["cycle_id"], volume,
+                              allow_real_prices=True, allow_volume_extension=True) as view:
+        result = view.observations()
+        assert all(r["session"] == START for r in result["observations"])
+        row, = [r for r in result["observations"] if r["field"] == "etf_volume"]
+        assert row["value"] > 0 and row["volume_source"]["session"] == START
+    data_report(tmp_path, capsys, "revoke-etf-research", *permission)
+    with pytest.raises(ValueError), native_etf_discovery(
+            resolve_workspace(tmp_path), "price", cycle["cycle_id"], volume,
+            allow_real_prices=True, allow_volume_extension=True):
+        pytest.fail("Revoked original grant")

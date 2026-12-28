@@ -20,8 +20,11 @@ provider batch, physical partition and research window may all differ.
 
 Each consumer establishes its own admissible scope before opening any data.
 The shared reader intersects the version, members, fields, sessions, necessary
-warmup and as-of time with that scope. Use existing indexed member files or
-native daily partitions where supported. Resolve only required columns and
+warmup and as-of time with that scope. New personal ETF history combines source windows into an indexed member
+file for each distinct member content. Append or correction publishes a new
+file for each changed member. Other members retain their verified pins.
+Original captures and signed source metadata remain available. Native daily
+partitions retain their original checks on older sources. Resolve only required columns and
 dates. An unsupported layout or missing fact must identify the affected range.
 Never open protected rows to verify a different window.
 
@@ -38,6 +41,11 @@ between stages. Check current authority, integrity, time and revocation at
 the applicable read and commit boundaries. Existing versions must not require
 a second history publication per account, phase or restart.
 
+For original Minimal ETF versions, Data checks the exact acquisition link,
+receipt and native inventory once per day read. It opens only the two
+requested partitions and projects selected columns after verifying the
+complete object digests. A separately authorized B reference binds those
+objects to independent facts and preserves the existing ledger interface.
 For the daily route see [mode B](../contracts/named-real-forward-data.md#delayed-daily-simulation-mode-b).
 The general observed Build workflow below retains its own contract.
 

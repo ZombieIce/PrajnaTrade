@@ -52,16 +52,17 @@ def study_selection(meta, args, history, required):
     """A research score window and only its authorized preceding history."""
     parent = meta["selection"]
     dev = meta["dev_calendar"]
-    axis = meta["warmup"] + dev
+    from prajna_core.data.etf_scoring_window import development_sessions
     requested = getattr(args, "symbols", None)
     symbols = sorted(requested) if requested is not None else parent["symbols"]
     if not symbols or len(symbols) != len(set(symbols)) or not set(symbols) <= set(parent["symbols"]):
         raise ValueError("Selected ETFs are outside the original authorized Development basket")
     score_start = getattr(args, "score_start", None) or dev[0]
     score_end = getattr(args, "score_end", None) or dev[-1]
-    if score_start not in dev or score_end not in dev or score_start > score_end:
-        raise ValueError("Score window must use ordered sessions within frozen Development")
-    start = axis[max(0, axis.index(score_start) - (history - 1))]
+    if not set(required) <= set(parent["fields"]):
+        raise ValueError("Missing required fields in the current ETF Development selection")
+    prefix, _ = development_sessions(meta["warmup"], dev, score_start, score_end, history - 1)
+    start = prefix[0] if prefix else score_start
     selection = {**parent, "symbols": symbols, "fields": sorted(required), "start": start, "end": score_end}
     return selection, {"start": score_start, "end": score_end}
 
@@ -118,7 +119,7 @@ def evaluation_policy(study, inputs, args):
     return special, rule, evaluation
 
 
-def _binding(roots, args, view, research, expiry, personal):
+def _binding(roots, args, view, research, expiry, personal, *, direct=False):
     from prajna_core.factor import fixed
     from prajna_core.factor.etf_diagnostics import diagnostic_policy
     from prajna_core.factor.registry import resume_study
@@ -139,24 +140,26 @@ def _binding(roots, args, view, research, expiry, personal):
     inputs, history, execution = fixed.calculation_plan(roots, study, None)
     selection = meta["selection"]
     required = set(inputs) | {"etf_close", "suspended"}
-    if required != set(selection["fields"]):
+    if not required <= set(selection["fields"]) or (not direct and required != set(selection["fields"])):
         raise ValueError("ETF factor fields differ from the narrow grant")
     volume_grant = getattr(args, "volume_grant", None)
-    if bool(volume_grant) != ("etf_volume" in inputs):
+    if not direct and bool(volume_grant) != ("etf_volume" in inputs):
         raise ValueError("Volume studies require the independent current stored-volume grant")
     special, rule, evaluation = evaluation_policy(study, inputs, args)
 
     window = {}
-    if (not special or any(getattr(args, k, None) is not None for k in ("symbols", "score_start", "score_end"))):
+    if (direct or not special or any(getattr(args, k, None) is not None for k in ("symbols", "score_start", "score_end"))):
         selection, score = study_selection(meta, args, history, required)
         window = {"score_window": score}
     return {
         **rule, **evaluation, **window,
+        **({"in_sample": True} if meta.get("in_sample") else {}),
         **({"volume_grant": volume_grant} if volume_grant else {}),
-        "schema": "etf-multi-fit-v1", "scope": "fixed_etf_discovery",
+        "schema": "etf-multi-plan-v1" if direct else "etf-multi-fit-v1", "scope": "fixed_etf_discovery",
         "workspace_ref": owner_workspace_reference(roots), "study_id": args.study,
-        "name": args.name, "cycle_id": args.cycle, "research_grant": research,
-        "expires_at": expiry, "selection": selection, "data_kind": meta["data_kind"],
+        "name": args.name, "cycle_id": args.cycle,
+        **({"dataset_id": meta["dataset_id"]} if research is None else {"research_grant": research}),
+        **({} if direct else {"expires_at": expiry}), "selection": selection, "data_kind": meta["data_kind"],
         "factor": factor, "parameters": definition["parameters"], "factor_version": definition["version"],
         "execution_id": execution, "history": history, "frozen_id": meta["frozen_id"],
         "build_id": meta["build_id"], "version_id": meta["version_id"],
@@ -232,7 +235,8 @@ def _calculate_report(binding, study, projection, key):
               "lookback": max(1, binding["history"] - 1) if "evaluation_mode" in binding else binding["parameters"]["days"],
               "diagnostics": binding["diagnostics_policy"], "rule": binding.get("signal_rule"),
               "event_map": event_map or None, "association_only": binding.get("evaluation_mode") == "association"}
-    result = {**binding, "schema": "etf-multi-report-v1", "grant_id": key,
+    identity = "plan_id" if binding["schema"] == "etf-multi-plan-v1" else "grant_id"
+    result = {**binding, "schema": "etf-multi-report-v1", identity: key,
               "status": "computed", "price_basis": "unadjusted", "coverage": coverage,
               "contains_l3_evidence": any(r["grade"] == "L3" for r in projection["observations"]),
               "limitations": ["descriptive_only", "overlapping_windows", "not_executable", "no_costs_or_dividends"],
@@ -276,28 +280,47 @@ def _evaluate_many(roots, args, keys):
             if digest(binding) != key:
                 raise ValueError("ETF multi-fit authorization changed")
             plans.append((binding, definition))
-        combined = {**saved[0]["selection"], "start": min(item["selection"]["start"] for item in saved)}
-        projection = view.observations(**combined)
-        reports, computed = [], []
-        for key, (binding, definition) in zip(keys, plans, strict=True):
-            result, series, policy, cohorts = _calculate_report(binding, definition, _study_projection(projection, binding), key)
-            receipt = fixed.record(roots, "etf_multi_receipts", result, checkpoint=view.checkpoint)
-            reports.append({**result, "receipt_id": receipt})
-            computed.append((series, policy, cohorts))
-        comparison = None
-        if getattr(args, "compare", False):
-            shared = {h: set.intersection(*(cohorts[h] for _, _, cohorts in computed))
-                      for h in reports[0]["windows"]}
-            body = {"schema": "etf-multi-comparison-v1", "workspace_ref": saved[0]["workspace_ref"],
-                    "reports": [r["receipt_id"] for r in reports], "version_id": saved[0]["version_id"],
-                    "frozen_id": saved[0]["frozen_id"], "selection": combined,
-                    "score_window": saved[0].get("score_window"), "decision_ready": False,
-                    "results": {report["receipt_id"]: common_windows(series, required_cohorts=shared, **policy)
-                                for report, (series, policy, _) in zip(reports, computed, strict=True)}}
-            key = fixed.record(roots, "etf_multi_comparisons", body, checkpoint=view.checkpoint)
-            comparison = {**body, "comparison_id": key}
-        view.checkpoint()
-        return reports, comparison
+        return _compute_batch(roots, view, plans, keys, getattr(args, "compare", False))
+
+
+def compute_expressions(roots, view, requests, research, *, personal, compare):
+    """Execute the current resolved expressions without creating durable calculation grants."""
+    plans = [_binding(roots, request, view, research, None, personal, direct=True) for request in requests]
+    if any(plan["execution_id"] != req.execution_id for (plan, _), req in zip(plans, requests, strict=True)):
+        raise ValueError("ETF expression plan changed while preparing the study")
+    keys = [digest(binding) for binding, _ in plans]
+    reports, comparison = _compute_batch(roots, view, plans, keys, compare)
+    return {"status": "computed", "reports": reports, **({"comparison": comparison} if comparison else {})}
+
+
+def _compute_batch(roots, view, plans, keys, compare):
+    from prajna_core.factor import fixed
+
+    saved = [binding for binding, _ in plans]
+    combined = {**saved[0]["selection"], "start": min(item["selection"]["start"] for item in saved)}
+    read = view.portfolio_projection if "dataset_id" in saved[0] else view.observations
+    projection = read(**combined)
+    reports, computed = [], []
+    for key, (binding, definition) in zip(keys, plans, strict=True):
+        result, series, policy, cohorts = _calculate_report(binding, definition, _study_projection(projection, binding), key)
+        receipt = fixed.record(roots, "etf_multi_receipts", result, checkpoint=view.checkpoint)
+        reports.append({**result, "receipt_id": receipt})
+        computed.append((series, policy, cohorts))
+    comparison = None
+    if compare:
+        shared = {h: set.intersection(*(cohorts[h] for _, _, cohorts in computed))
+                  for h in reports[0]["windows"]}
+        body = {"schema": "etf-multi-comparison-v1", "workspace_ref": saved[0]["workspace_ref"],
+                **({"in_sample": True} if saved[0].get("in_sample") else {}),
+                "reports": [r["receipt_id"] for r in reports], "version_id": saved[0]["version_id"],
+                "frozen_id": saved[0]["frozen_id"], "selection": combined,
+                "score_window": saved[0].get("score_window"), "decision_ready": False,
+                "results": {report["receipt_id"]: common_windows(series, required_cohorts=shared, **policy)
+                            for report, (series, policy, _) in zip(reports, computed, strict=True)}}
+        key = fixed.record(roots, "etf_multi_comparisons", body, checkpoint=view.checkpoint)
+        comparison = {**body, "comparison_id": key}
+    view.checkpoint()
+    return reports, comparison
 
 
 def evaluate(roots, args):

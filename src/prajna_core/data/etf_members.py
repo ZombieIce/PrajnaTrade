@@ -61,7 +61,7 @@ def _encode(symbol, days, *, column_layout=False):
         raw = reorder_columns(raw)
         reader = pq.ParquetFile(pa.BufferReader(raw))
         if reader.num_row_groups != len(days) or not reader.read(use_threads=False).equals(table):
-            raise ValueError("Changed synthetic ETF values")
+            raise ValueError("Changed ETF values")
     return raw, _index(symbol, days, raw, table.column_names, column_layout=column_layout)
 
 
@@ -79,7 +79,7 @@ def _index(symbol, days, raw, names, *, column_layout=False):
             if not 4 <= begin < end <= footer:
                 raise ValueError("Unbounded ETF column")
             if column_layout and i and ends[name] != begin:
-                raise ValueError("Noncontiguous synthetic ETF column")
+                raise ValueError("Noncontiguous ETF column")
             ends[name] = end
             columns[name] = [begin, end, _hash(raw[begin:end])]
     index = {"symbol": symbol, "file": _hash(raw), "size": len(raw), "footer": footer,
@@ -89,6 +89,22 @@ def _index(symbol, days, raw, names, *, column_layout=False):
 
 def _file(index):
     return _key("etf_members", index["file"]) + ".parquet"
+
+
+def contiguous_members(data, pins, checkpoint):
+    """Can an explicit layout publication reference these existing members unchanged?"""
+    lake = market_lake(data)
+    for symbol, pin in pins.items():
+        checkpoint()
+        index = json.loads(_checked(lake, "etf_indexes", pin))
+        if index["symbol"] != symbol:
+            raise MarketObjectIntegrityError("Changed ETF member")
+        locations = index["locations"]
+        days = sorted(locations)
+        for left, right in zip(days, days[1:], strict=False):
+            if any(locations[left][name][1] != locations[right][name][0] for name in locations[left]):
+                return False
+    return True
 
 
 def write_frozen_member(lake, symbol, days, checkpoint):
@@ -228,8 +244,13 @@ def _read_member(data, report, symbol, requested, check):
         if initial != path.lstat() or initial.st_size != index["size"] or initial.st_nlink != 1:
             raise MarketObjectIntegrityError("Changed ETF object")
 
+        def current():
+            if os.fstat(fd).st_ctime_ns != initial.st_ctime_ns or not os.path.samestat(initial, path.lstat()):
+                raise MarketObjectIntegrityError("Replaced ETF member")
+
         _disable_readahead(fd)
         check()
+        current()
         footer = os.pread(fd, index["size"] - index["footer"], index["footer"])
         if _hash(footer) != index["footer_hash"]:
             raise MarketObjectIntegrityError("Damaged ETF footer")
@@ -239,14 +260,14 @@ def _read_member(data, report, symbol, requested, check):
             offset, limit = batch[0][0], batch[-1][1]
             if not 4 <= offset < limit <= index["footer"]:
                 raise ValueError("Invalid ETF member range")
+            current()
             raw = os.pread(fd, limit - offset, offset)
             for start, stop, expected in batch:
                 part = raw[start - offset:stop - offset]
                 if len(part) != stop - start or _hash(part) != expected:
                     raise MarketObjectIntegrityError("Damaged ETF member")
                 chunks.parts[start] = part
-        if os.fstat(fd).st_ctime_ns != initial.st_ctime_ns or not os.path.samestat(initial, path.lstat()):
-            raise MarketObjectIntegrityError("Replaced ETF member")
+        current()
     groups = {day: i for i, day in enumerate(sorted(locations))}
     reader = pq.ParquetFile(chunks, metadata=meta, pre_buffer=False)
     batches = defaultdict(list)
@@ -320,7 +341,7 @@ def organize(data, version, members, checkpoint):
         _archive(lake, _key("etf_layout_links", version), key.encode("ascii"))
 
 
-def verify_members(data, pins, members, checkpoint=None):
+def verify_members(data, pins, members, checkpoint=None, *, for_publication=False):
     """Full owner-side check against authenticated ingestion rows, never a Discovery read."""
     lake = market_lake(data)
     if not isinstance(pins, dict) or pins.keys() != members.keys():
@@ -336,7 +357,9 @@ def verify_members(data, pins, members, checkpoint=None):
         if reader.num_row_groups != len(members[symbol]):
             raise ValueError("Invalid ETF row groups")
         actual = reader.read(use_threads=False)
-        if (actual.to_pylist() != list(_records(symbol, members[symbol]))
+        expected = list(_records(symbol, members[symbol]))
+        if (actual.to_pylist() != expected
+                or for_publication and not actual.equals(pa.Table.from_pylist(expected))
                 or _index(symbol, members[symbol], raw, actual.column_names) != index):
             raise ValueError("ETF member differs from retained evidence")
     if checkpoint:

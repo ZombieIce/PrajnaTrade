@@ -47,9 +47,19 @@ def _generation(platform, *, legacy):
             shutil.copyfile(repo_root() / data / name, repo / data / name)
     handoff = data / "etf_handoff.py"
     source = (repo_root() / handoff).read_text()
+    acquisition = data / "acquisition.py"
+    writer = (repo_root() / acquisition).read_text()
     if legacy:
-        # Simulate the older daily-only publisher in this isolated test repository.
-        source = source.replace('        report["member_indexes"] = publish(roots.data, members, column_layout=contiguous)', '')
+        # Reproduce the old three-field, dated-only writer without changing
+        # any runtime authorization or data files in either generation.
+        start = source.index("        from prajna_core.data.etf_layout_component import supported_target",
+                             source.index("def publish_personal_history("))
+        stop = source.index('        report["etf_handoff_version"] = archive_pack_receipt', start)
+        source = source[:start] + source[stop:]
+        assert writer.count("personal_history=private_precision,") == 1
+        writer = writer.replace("personal_history=private_precision,", "personal_history=False,")
+        writer = writer.replace("if predecessor else private_precision and personal_history", "if predecessor else False")
+    (repo / acquisition).write_text(writer)
     (repo / handoff).write_text(source)
     return publish_skills(platform, *(("prajna-validation", "prajna-shadow") if legacy else ()))
 
@@ -125,6 +135,18 @@ acquisition.collect_sdk = invented
     preview = installed_data(*opts)
     freeze = installed_data(*opts, "--confirm", preview["preview_id"])
     assert not list(roots.data.rglob("*.parquet"))
+    from prajna_core.data.market_versions import read_daily_version_header, read_pack_receipt
+
+    published = read_pack_receipt(roots.data, original["etf_handoff_version"])
+    assert "member_indexes" not in published
+    for identity in published["plan"]["versions"]:
+        header = read_daily_version_header(roots.data, identity)
+        assert "etf_storage" not in header
+        assert "development_fields" not in header["acquisition"]["coverage"]["personal_daily"]
+        for part in header["partitions"]:
+            if part["table"] in {"daily", "status"}:
+                pin = part["sha256"]
+                assert (roots.data / "market_data/daily_parquet" / pin[:2] / pin).is_file()
     with open_personal_discovery(roots, "long") as view:
         before = view.portfolio_projection()
     trials = tuple(f"monthly-{i}" for i in range(10))

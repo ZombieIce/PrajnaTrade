@@ -7,11 +7,18 @@ Offline tests explicitly replace those internal absent-by-default adapters.
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime, time
+from itertools import pairwise
 from threading import get_ident
 from zoneinfo import ZoneInfo
 
 from prajna_core.contracts.schema import digest, session, sha256_text, text
-from prajna_core.data.daily_package import package_instant
+from prajna_core.data.daily_package import daily_decimal, package_instant
+from prajna_core.data.etf_delayed_acquired import (
+    ACQUIRED,
+    acquired_pin,
+    check_acquired_reference,
+    project_acquired_day,
+)
 from prajna_core.data.etf_delayed_daily import checked_settled_daily_packet
 from prajna_core.data.etf_delayed_daily_custody import (
     DelayedDailySourceUnavailable,
@@ -113,7 +120,19 @@ def _provider(roots, identity, approval, account_checkpoint):
         if not isinstance(calendar, list) or not calendar or calendar != sorted(set(session(d, 'provider calendar') for d in calendar)):
             raise ValueError('Expected ordered distinct independently provided trading calendar')
         checkpoint()
-        yield binding, meta, read_raw, verify_entry, checkpoint
+
+        def verified(purpose, entry):
+            if entry.get('scope') != ACQUIRED:
+                return verify_entry(purpose, entry)
+            ref = entry.get('acquired')
+            check_acquired_reference(ref, purpose, entry['day'], binding['members'])
+            reader = verify_entry(purpose, deepcopy(entry))
+            if (not callable(reader) or ref['version_id'] != entry['source_version']
+                    or acquired_pin(roots, ref) != entry['packet_pin']):
+                raise ValueError('Independent acquired reference or physical publication differs')
+            return reader
+
+        yield binding, meta, read_raw, verified, checkpoint
 
 
 def _name(binding, *key):
@@ -219,11 +238,38 @@ def authorize_real_delayed_daily_series(roots, identity, approval, *, purpose, d
             return deepcopy(grant)
 
 
+def _read_acquired_delayed_day(roots, *, purpose, day, members, calendar, reference, verify_entry, checkpoint):
+    """Within the current Data lease only. Never accept a plain archive as B evidence."""
+    if purpose not in _PURPOSES or not callable(verify_entry):
+        raise ValueError('Expected independent real delayed Data custody')
+
+    def check():
+        checkpoint()
+        reader = verify_entry(purpose, reference)
+        if not callable(reader):
+            raise ValueError('Missing independent facts reader')
+        # Provider verification and physical checks can cross a cutoff.
+        checkpoint()
+        return reader
+
+    if not isinstance(reference, dict) or not {"acquired", "packet_pin"} <= reference.keys():
+        raise ValueError('Expected independent registered reference')
+    body = project_acquired_day(roots, reference['acquired'], purpose=purpose, day=day, members=members,
+                                calendar=calendar, checkpoint=check, now=_clock(),
+                                pins=reference['packet_pin'])
+    check()
+    return body
+
+
 def _entry(fd, binding, source, purpose, day, verify_entry):
     value = read_observation(fd, _name(binding, 'entry', purpose, day))
     expected = {'scope': 'real_delayed_daily_entry_v1', 'data_kind': 'real', 'purpose': purpose,
                 'source_series_id': source['source_version'], 'day': day}
-    if (not isinstance(value, dict) or set(value) != set(expected) | {'source_version', 'packet_digest', 'receipt_digest',
+    acquired = isinstance(value, dict) and value.get('scope') == ACQUIRED
+    if acquired:
+        expected['scope'] = ACQUIRED
+    extra = {'acquired'} if acquired else set()
+    if (not isinstance(value, dict) or set(value) != set(expected) | extra | {'source_version', 'packet_digest', 'receipt_digest',
             'readback_digest', 'provenance_digest', 'packet_pin', 'source_previous_entry_digest', 'received_at', 'read_at',
             'published_at', 'published_entry_digest'}
             or any(value[k] != v for k, v in expected.items()) or value['published_entry_digest'] != digest({
@@ -237,7 +283,7 @@ def _entry(fd, binding, source, purpose, day, verify_entry):
     if not day < received.date().isoformat() or not received <= read <= published <= _clock():
         raise ValueError('Real delayed daily receipt/readback/publication chronology differs')
     verify_entry(purpose, value)  # independently verified receipt/provenance metadata, before any packet open
-    if list(packet_identity(fd, value['packet_digest'])) != value['packet_pin']:
+    if not acquired and list(packet_identity(fd, value['packet_digest'])) != value['packet_pin']:
         raise ValueError('Real delayed daily physical publication pin differs')
     return value
 
@@ -314,6 +360,24 @@ def publish_real_delayed_daily(roots, identity, approval, *, purpose, account_ch
                         raise ValueError('Missing original native receipt/readback/provenance metadata')
                     for key, value in proofs.items():
                         sha256_text(value, key)
+                    locator = None
+                    if body.get('scope') == ACQUIRED:
+                        ref = deepcopy(body)
+                        check_acquired_reference(ref, purpose, day, binding['members'])
+                        locator = {'scope': ACQUIRED, 'data_kind': 'real', 'purpose': purpose, 'day': day,
+                                   'source_series_id': source['source_version'], 'source_version': ref['version_id'],
+                                   'acquired': ref, 'packet_pin': acquired_pin(roots, ref), **proofs}
+
+                        def publishing():
+                            current()
+                            checkpoint()
+                            if _grant(fd, binding, source, purpose, approval) != grant:
+                                raise ValueError('Real delayed grant changed during publication')
+                            if deadline is not None:
+                                deadline()
+
+                        body = _read_acquired_delayed_day(roots, purpose=purpose, day=day, members=binding['members'],
+                            calendar=calendar, reference=locator, verify_entry=verify_entry, checkpoint=publishing)
                     raw_version = sha256_text(body.get('source_version'), 'raw daily source version')
                     packet = checked_settled_daily_packet(body, day=day, source_version=raw_version, calendar=calendar,
                                                          members=binding['members'], checked_at=_clock())
@@ -324,6 +388,8 @@ def publish_real_delayed_daily(roots, identity, approval, *, purpose, account_ch
                              'source_series_id': source['source_version'], 'day': day, 'source_version': raw_version,
                              'packet_digest': packet_digest, **proofs, 'source_previous_entry_digest': previous,
                              'received_at': body['received_at'], 'read_at': body['read_at'], 'published_at': _clock().isoformat()}
+                    if locator is not None:
+                        entry.update(locator)
                     # Provider custody and raw provenance have been independently
                     # opened before read_raw; check exact received packet again.
                     verify_entry(purpose, entry)
@@ -331,12 +397,16 @@ def publish_real_delayed_daily(roots, identity, approval, *, purpose, account_ch
                     current()
                     if deadline is not None:
                         deadline()
-                    publish_observation(fd, day_object_name(packet_digest), body)
-                    entry['packet_pin'] = list(packet_identity(fd, packet_digest))
+                    if locator is None:
+                        publish_observation(fd, day_object_name(packet_digest), body)
+                        entry['packet_pin'] = list(packet_identity(fd, packet_digest))
                     entry['published_entry_digest'] = digest(entry)
                     checkpoint()
                     if _grant(fd, binding, source, purpose, approval) != grant:
                         raise ValueError('Real delayed grant changed before publication')
+                    if locator is not None:
+                        verify_entry(purpose, entry)
+                        publishing()
                     current()
                     if deadline is not None:
                         deadline()
@@ -347,8 +417,25 @@ def publish_real_delayed_daily(roots, identity, approval, *, purpose, account_ch
             checkpoint()
             current()
             if purpose == HISTORY:
-                return deepcopy(_history_release(fd, binding, source, entries, publish=True, before_publish=deadline))
+                def release_checkpoint():
+                    checkpoint()
+                    current()
+                    if _grant(fd, binding, source, purpose, approval) != grant:
+                        raise ValueError('Real delayed grant changed before history release')
+                    deadline()
+
+                return deepcopy(_history_release(fd, binding, source, entries, publish=True,
+                                                 before_publish=release_checkpoint))
             return deepcopy(entries[0])
+
+
+def _check_history_closes(packets):
+    """Compare already selected unadjusted sessions without reading an earlier price."""
+    for earlier, later in pairwise(packets):
+        for symbol, row in later['rows'].items():
+            close = earlier['rows'][symbol]['close']
+            if close is None or daily_decimal(close, 'close') != daily_decimal(row['previous_close'], 'previous_close'):
+                raise ValueError(f"Independent prior close conflicts with history for {later['previous_day']}")
 
 
 @contextmanager
@@ -392,17 +479,30 @@ def open_real_delayed_series_lease(roots, identity, approval, *, account_checkpo
                 for (purpose, day), entry in seen.items():
                     if _entry(fd, binding, source, purpose, day, verify_entry) != entry:
                         raise ValueError('Published real delayed day changed')
-                current()
+                if seen:
+                    current_check()
+                else:
+                    current()
 
             def read_one(purpose, entry, *, deadline=None):
                 current_check()
                 day = entry['day']
                 if day >= _clock().date().isoformat() or _entry(fd, binding, source, purpose, day, verify_entry) != entry:
                     raise ValueError('Real delayed day outside approved settled scope')
-                pin = tuple(entry['packet_pin'])
                 if deadline is not None:
                     deadline()
-                body = read_pinned_day(fd, entry['packet_digest'], pin)
+                if entry['scope'] == ACQUIRED:
+                    def reading():
+                        current_check()
+                        if deadline is not None:
+                            deadline()
+
+                    body = _read_acquired_delayed_day(roots, purpose=purpose, day=day, members=binding['members'],
+                        calendar=meta['calendar'], reference=entry, verify_entry=verify_entry, checkpoint=reading)
+                    if digest(body) != entry['packet_digest']:
+                        raise ValueError('Acquired projection differs from original delayed publication')
+                else:
+                    body = read_pinned_day(fd, entry['packet_digest'], tuple(entry['packet_pin']))
                 if deadline is not None:
                     deadline()
                 used = _clock()
@@ -431,6 +531,8 @@ def open_real_delayed_series_lease(roots, identity, approval, *, account_checkpo
                 if any(_entry(fd, binding, source, HISTORY, e['day'], verify_entry) != e for e in history):
                     raise ValueError('Independent real delayed seed changed')
                 packets = [read_one(HISTORY, entry, deadline=deadline) for entry in history]
+                if any(entry['scope'] == ACQUIRED for entry in history):
+                    _check_history_closes(packets)
                 deadline()
                 return packets
 

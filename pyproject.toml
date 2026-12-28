@@ -49,5 +49,6 @@ markers = [
 ]
 
 [tool.setuptools.package-data]
+"prajna_core.shadow" = ["board/*.html", "board/*.css", "board/*.js"]
 "prajna_core.data" = ["layout430-macos26-arm64.bin"]
 "prajna_core.factor" = ["etf_multi_board.html"]

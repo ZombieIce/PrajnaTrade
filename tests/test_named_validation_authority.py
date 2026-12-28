@@ -115,3 +115,40 @@ def test_expiry_after_grant_before_transaction_never_records_use(scenario):
     with pytest.raises(ValueError, match="no longer covers"):
         staged(roots, store, authority, bundle)
     assert store.history(authority.candidate_digest)["uses"] == []
+
+
+def test_frozen_facts_reuse_is_exact_scoped_and_never_reuses_a_grant(scenario, monkeypatch):
+    import json
+    import sqlite3
+
+    from prajna_core.governance import observed_store_io as io
+    from prajna_core.governance.named_authority_reader import reserved_named_binding
+
+    roots, store, authority, bundle = scenario
+    grant(roots, store, authority)
+    staged(*scenario)
+    checks = []
+
+    def count(value):
+        checks.append(True)
+        return digest(value)
+
+    monkeypatch.setattr(io, "digest", count)
+    with io.frozen_read_scope():
+        binding = reserved_named_binding(roots, authority)
+        binding["reference"]["validation"].clear()
+        assert reserved_named_binding(roots, authority)["reference"] == bundle["named_reference"]
+        assert len(checks) == 2
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE frozen(candidate_digest, fingerprint, bundle)")
+            db.execute("INSERT INTO frozen VALUES (?,?,?)",
+                       (authority.candidate_digest, digest(bundle), json.dumps({**bundle, "variant": "wrong"})))
+            with pytest.raises(ValueError, match="identity"):
+                io.read_frozen_bundle(db, authority.candidate_digest)
+        revoke_named(store, authority.authorization_id)
+        with pytest.raises(ValueError, match="revoked"):
+            reserved_named_binding(roots, authority)
+    checks.clear()
+    with pytest.raises(ValueError, match="revoked"):
+        reserved_named_binding(roots, authority)
+    assert len(checks) == 2

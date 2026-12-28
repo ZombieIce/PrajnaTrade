@@ -424,6 +424,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             choose.add_argument("--discovery-end", action=root_option)
             choose.add_argument("--holdout-years", type=int, action=root_option)
             choose.add_argument("--discovery-percent", type=int, action=root_option)
+            choose.add_argument("--explore", action="store_true",
+                                help="New family only: use open history in sample, without a new holdout")
             choose.add_argument("--withdraw-source", action="store_true")
             choose.add_argument("--fixture", metavar="RECIPE", action=root_option,
                                 help="Record only the named vendor-independent synthetic ETF fixture")
@@ -712,6 +714,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         if unsupported:
             parser.error("unrecognized arguments: " + " ".join(unsupported))
     if discovery_only and args.command == "etf":
+        if args.action == "run" and args.preview_id is None and not etf_research.named_price_request(args):
+            parser.error("--preview-id is required for this ETF run")
         return etf_research.dispatch(args)
     if args.command == "etf-thresholds":
         from prajna_core.data.etf_threshold import HistoryScopeError, compare
@@ -810,8 +814,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                     raise DatasetIntakeError("Source withdrawal cannot be combined with cut options")
                 report = withdraw_personal_dataset_source(roots, args.name, source_version=args.source_version)
             else:
-                split = {key: value for key in ("discovery_end", "holdout_years", "discovery_percent")
-                         if (value := getattr(args, key)) is not None}
+                split = {"explore": True} if args.explore else {
+                    key: value for key in ("discovery_end", "holdout_years", "discovery_percent")
+                    if (value := getattr(args, key)) is not None
+                }
                 warmup = 120 if args.warmup is None else args.warmup
                 report = prepare_personal_dataset_cut(roots, args.name, confirm=args.confirm,
                                                       source_version=args.source_version, warmup=warmup, split=split)

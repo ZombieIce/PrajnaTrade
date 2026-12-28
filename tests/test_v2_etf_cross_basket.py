@@ -175,3 +175,9 @@ def test_warmup_visibility_requires_a_reconciled_recorded_prefix(recorded, expec
     if expected is None and "warmup" in recorded:
         assert "not verifiable" in html
     assert comp["scored_calendar"] == DAYS[1:]
+
+
+def test_in_sample_baskets_keep_their_disclosure():
+    comparison = compare_baskets([{**r, "in_sample": True} for r in pair()])
+    assert comparison["in_sample"] is True
+    assert "In-sample" in render_cross_baskets(comparison)

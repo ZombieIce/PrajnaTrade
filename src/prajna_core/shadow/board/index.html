@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>策略跟踪 · PrajnaTrade</title>
+<style>__STYLE__</style>
+</head>
+<body>
+<header><div class="wrap bar">
+  <div class="brand"><svg width="31" height="32" viewBox="0 0 32 32" aria-hidden="true"><path fill="#122d49" d="M1 8 15 1l15 7-14 7zM1 12l7 3.5V26l-7-3.5z"/><path fill="#009780" d="m11 17 19-9v7l-12 6v7l-7 3z"/></svg>PrajnaTrade</div>
+  <nav><button id="active" class="on">跟踪看板</button><button id="archived">已归档 <span id="arc-count"></span></button></nav>
+  <span class="spacer"></span><a class="switch-view" id="switch-view" hidden></a><button id="info" class="tag" title="查看数据来源与范围">合成回放</button>
+  <button id="data" class="plain" data-icon="database">数据来源</button>
+</div></header>
+<main class="wrap">
+  <section class="title"><h1 id="heading">策略总览</h1>
+    <div id="clock" class="muted"></div><span class="spacer"></span>
+    <select id="phase" aria-label="选择回放场景">
+      <option value="close">12/25 · 收盘核对</option>
+      <option value="intraday">12/25 · 盘中估值</option>
+      <option value="partial">12/25 · 报价延迟</option>
+      <option value="prior">12/24 · 前日结算</option>
+    </select>
+    <button class="btn" id="publish" hidden></button>
+    <button id="refresh" class="btn" data-icon="refresh">刷新估值</button>
+    <button id="add" class="btn primary" data-icon="plus">添加策略</button>
+  </section>
+  <div class="panel metrics" id="metrics"></div>
+  <section class="panel listing">
+    <div class="tools">
+      <div id="filters" class="filters"></div>
+      <span class="spacer"></span><label id="find"><input type="search" id="query" autocomplete="off" placeholder="搜索策略" aria-label="搜索策略"></label>
+      <select id="sort" aria-label="排序方式"><option value="default">默认排序</option><option value="today">今日收益从高到低</option><option value="gap">偏差绝对值从大到小</option></select>
+    </div>
+    <div class="scroll"><table id="overview">
+      <thead><tr><th>策略名称</th><th>状态</th><th>单位净值</th><th><button data-sort="today">今日盈亏 / 涨跌幅 ↕</button></th><th>跟踪收益</th><th>同期回测</th><th><button data-sort="gap">偏差 (百分点) ↕</button></th><th>调仓提示</th><th>行情时间</th><th></th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table></div>
+  </section>
+  <div id="detail"></div>
+  <footer><span id="notice">本地回放 · 所有策略独立记账 · 未连接券商</span> <span id="persist"></span></footer>
+</main>
+<dialog id="popup"><div class="modal"><div class="between"><h2 id="modal-title"></h2><button id="close" aria-label="关闭" class="plain"></button></div><div id="modal-body"></div></div></dialog>
+<div id="toast" role="status" aria-live="polite"></div>
+<script id="records" type="application/json">__MODEL__</script>
+<script>__MODEL_JS__</script>
+<script>__BOARD_JS__</script>
+</body></html>

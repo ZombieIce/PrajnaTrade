@@ -93,6 +93,11 @@ def test_mock_personal_volume_reuses_partition_without_altering_price_cut(daily_
     build = data("build-daily", "--cycle-reference", "--research-grant", price, *scope(price_fields, END))
     cycle = data(*cycle_args(build["build_id"], price, warmup=0))
     fields = ("etf_close", "etf_volume", "suspended")
+    query = ("--personal-research", "--symbols", "513300", "--score-start", SESSIONS[3],
+             "--score-end", SESSIONS[7], "--execute")
+    volume_query = ("research-etf-multi", "--factor", "etf_price_volume", "--parameters-list", '[{"days":2}]', *query)
+    with no_payload(monkeypatch):
+        assert "volume" in factor(*volume_query, code=2)["error"]
     volume = grant(fields, SESSIONS[8])
     too_wide = grant(fields, END)
     req = request(factor, cycle, days=2, name="etf_price_volume")
@@ -122,6 +127,44 @@ def test_mock_personal_volume_reuses_partition_without_altering_price_cut(daily_
     assert audit["first_complete_window"]["denominator_units"] == 203
     assert audit["first_complete_window"]["expression_ratio"] == 0
     assert factor(*run, "--verify", result["receipt_id"]) == result
+    # Reuse the same original cycle and only its currently allowed fields.
+    from test_v2_native_etf_factor import strategy
+
+    from prajna_core.factor import fixed
+    from prajna_core.workspace.roots import resolve_workspace
+
+    strategy(tmp_path)
+    roots = resolve_workspace(tmp_path)
+    seen.clear()
+    price_report = factor("research-etf-multi", "--factor", "etf_momentum", "--parameters-list",
+                          '[{"days":1},{"days":2}]', "--compare", *query)
+    assert len(seen) == 14 and {d for d, _, _ in seen} == set(SESSIONS[1:8])
+    assert not any("volume" in columns for _, _, columns in seen)
+    seen.clear()
+    report, = factor(*volume_query)["reports"]
+    assert report["history"] == 3  # Two daily returns require three closing prices.
+    assert {d for d, _, _ in seen} == set(SESSIONS[1:8]) and len(seen) == 14
+    assert all(("volume" in columns) == (table == "daily") for _, table, columns in seen)
+    assert report["coverage"]["513300"]["volume_audit"]["volume_present"] == 7
+    for row in [report, *price_report["reports"]]:
+        assert row["cycle_id"] == cycle["cycle_id"] and row["version_id"] == "a" * 64
+        assert "grant_id" not in row and "expires_at" not in row and row["plan_id"]
+        assert factor("read-etf-multi", "--receipt", row["receipt_id"]) == row
+    assert fixed.list_keys(roots, "etf_multi_fits") == []
+    with no_payload(monkeypatch):
+        chosen = factor("reuse-etf-multi", "--receipt", report["receipt_id"], "--for-strategy", "demo_template")
+        assert chosen["execution_id"] == report["execution_id"] and not chosen["decision_authorized"]
+        assert "research_grant" not in chosen and "horizons" not in chosen
+    from prajna_core.data import etf_research_grants as grants
+
+    with monkeypatch.context() as upgraded:
+        previous = grants.owner_workspace_reference(roots)
+        upgraded.setattr(grants, "owner_workspace_reference", lambda roots: "d" * 64)
+        upgraded.setattr(grants, "previous_overlap_owners", lambda roots: None)
+        with no_payload(monkeypatch):
+            factor(*volume_query, code=2)
+        upgraded.setattr(grants, "previous_overlap_owners", lambda roots: {previous})
+        assert factor(*volume_query)["reports"][0]["execution_id"] == report["execution_id"]
     narrow = grant(price_fields, SESSIONS[8])
     with no_payload(monkeypatch):
         multi = factor("authorize-etf-multi-fit", *req, "--research-grant", narrow,
@@ -134,9 +177,12 @@ def test_mock_personal_volume_reuses_partition_without_altering_price_cut(daily_
     assert multi_report["horizons"][0]["assets"]["513300"]["hold_mean"] == result["horizons"][0]["hold_mean"]
     with no_payload(monkeypatch):
         assert factor("read-etf-multi", "--receipt", multi_report["receipt_id"]) == multi_report
+    data("revoke-etf-research", "--research-grant", volume)
+    with no_payload(monkeypatch):
+        assert "volume" in factor(*volume_query, code=2)["error"]
+        factor(*run, code=2)
     second_volume = grant(fields, SESSIONS[8])
     second_fit = authorize(factor, (*req, "--personal-research"), second_volume, end=SESSIONS[8])
-    data("revoke-etf-research", "--research-grant", volume)
     with no_payload(monkeypatch):
         factor(*run, code=2)
     data("revoke-etf-research", "--research-grant", price)

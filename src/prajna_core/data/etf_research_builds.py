@@ -22,7 +22,9 @@ from prajna_core.data.etf_research_grants import (
 from prajna_core.data.market_versions import (
     ETF_RESEARCH_BUILD_SCHEMA,
     archive_build,
+    member_source,
     read_native_etf_partition,
+    read_pack_receipt,
 )
 from prajna_core.data.native_cycle_guard import dedicated_personal_dataset_lake
 from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff, session_cutoff
@@ -139,8 +141,8 @@ def _table(field):
     return "status" if field == "suspended" else "daily"
 
 
-def selected_native_etf_objects(admitted, headers, receipts):
-    """Require authorization for every symbol and decoded column on a physical object."""
+def member_requests(admitted):
+    """Group verified fields for member-index reads only. Daily reads need physical closure."""
     requests = defaultdict(lambda: defaultdict(dict))
     for row in admitted:
         field = row["field"]
@@ -150,7 +152,16 @@ def selected_native_etf_objects(admitted, headers, receipts):
         if column in fields:
             raise ResearchBuildError("Duplicate admitted ETF observation")
         fields[column] = row
+    return requests
 
+
+def selected_native_etf_objects(admitted, headers, receipts):
+    return selected_native_etf_partitions(admitted, headers, receipts)[0]
+
+
+def selected_native_etf_partitions(admitted, headers, receipts):
+    """Bind the exact selected partition ids while verifying physical closure."""
+    requests = member_requests(admitted)
     # Check every object up front. Count/presence are bound by the #355
     # publication and #225 receipt, not a caller assertion or output filter.
     presence = defaultdict(lambda: defaultdict(set))
@@ -160,10 +171,12 @@ def selected_native_etf_objects(admitted, headers, receipts):
             if key in requests:
                 presence[key][fact["symbol"]].add(fact["presence"] != "missing_row")
     partitions = defaultdict(list)
-    for version, header in headers.items():
-        for part in header["partitions"]:
-            if part["table"] in ("daily", "status"):
-                partitions[version, part["date"], part["table"]].append(part)
+    for version in {key[0] for key in requests}:
+        for part in headers[version]["partitions"]:
+            key = version, part["date"], part["table"]
+            if key in requests:
+                partitions[key].append(part)
+    fingerprints = {}
     for (version, day, table), selected in requests.items():
         header = headers[version]
         symbols = presence[version, day, table]
@@ -174,19 +187,36 @@ def selected_native_etf_objects(admitted, headers, receipts):
                 or parts[0]["count"] != len(physical) or physical != set(selected)
                 or len({frozenset(columns) for columns in selected.values()}) != 1):
             raise ResearchBuildError("ETF research request does not authorize the complete native partition")
-    return requests
+        fingerprints[version, day, table] = parts[0]["sha256"]
+    return requests, fingerprints
+
+
+def _native_columns(requests, before_select=None):
+    for key, fields in sorted(requests.items()):
+        if before_select is not None:
+            before_select()
+        symbols = sorted(fields)
+        yield key, fields, symbols, sorted(fields[symbols[0]])
 
 
 def materialize_native_etf_cells(root, requests, checkpoint, kind, *, discovery_cached_header=False,
-                                 volume_refs=None, volume_gaps=None):
+                                 volume_refs=None, volume_gaps=None, validation=False):
     """Materialize a trusted operator's physically closed selection, checking every open."""
     index = {}
     values = []
     read_options = {"discovery_cached_header": True} if discovery_cached_header else {}
-    for (version, day, table), fields in sorted(requests.items()):
-        symbols = sorted(fields)
-        columns = sorted(fields[symbols[0]])
-        extra = (volume_refs or {}).get((version, day, table))
+    if validation:
+        read_options = {"recheck_header": True}
+    if validation and volume_refs is None:
+        # The operator has already proved physical closure. Prepare the entire
+        # in-memory request under one live check, before any object access.
+        # Each prepared item enters at the reader's mandatory header check.
+        checkpoint()
+        plan = tuple(_native_columns(requests))
+    else:
+        plan = _native_columns(requests, checkpoint if validation else None)
+    for (version, day, table), fields, symbols, columns in plan:
+        extra = None if volume_refs is None else volume_refs.get((version, day, table))
         if extra is not None:
             if (kind != "real" or table != "daily" or len(symbols) != 1 or "close" not in columns
                     or "volume" in columns or volume_gaps is None
@@ -233,6 +263,8 @@ def materialize_native_etf_cells(root, requests, checkpoint, kind, *, discovery_
                                    "record_id": digest({"basis": "same_authenticated_daily_partition_v1",
                                                         **extra, "value_sha256": value_hash}),
                                    "volume_source": extra})
+        if validation:
+            checkpoint()
     return values
 
 
@@ -306,13 +338,38 @@ class ETFResearchAccess:
     def eligible_objects(self, admitted):
         return selected_native_etf_objects(admitted, self.headers, self.receipts)
 
-    def materialize(self, objects):
-        self.checkpoint()
+    def materialize(self, objects, *, before_read=None):
+        def check():
+            self.checkpoint()
+            if before_read is not None:
+                before_read()
+
+        check()
+        compact = {v for v in {key[0] for key in objects} if member_source(self.headers[v])}
+        dated = {key: item for key, item in objects.items() if key[0] not in compact}
         values = materialize_native_etf_cells(
-            self.roots.data, objects, self.checkpoint, self.grant["data_kind"],
+            self.roots.data, dated, check, self.grant["data_kind"],
             discovery_cached_header=self.portfolio and self.grant["purpose"] == "historical_discovery",
         )
-        self.checkpoint()
+        if compact:
+            from prajna_core.data.etf_members import materialize
+
+            # The authenticated date view names its exact original handoffs.
+            # A shard can occur in overlapping parents. Read it only once.
+            remaining = {key: item for key, item in objects.items() if key[0] in compact}
+            view = self.stored["plan"].get("date_view")
+            for parent in view["parents"] if view else (None,):
+                check()
+                report = read_pack_receipt(self.roots.data, parent) if parent else self.stored
+                shards = {r["version_id"] for r in report["shards"]}
+                selected = {k: remaining.pop(k) for k in list(remaining) if k[0] in shards}
+                if selected:
+                    values.extend(materialize(self.roots.data, report, selected, check))
+                if not remaining:
+                    break
+            if remaining:
+                raise ResearchBuildError("No original ETF member for selected shard")
+        check()
         return values
 
 

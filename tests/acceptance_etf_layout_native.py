@@ -7,20 +7,18 @@ from unittest.mock import patch
 
 import pytest
 from layout_test_host import native_layout_host
-from test_etf_independent import ARGS, assert_independent, independent
+from test_etf_independent import ARGS, assert_independent
 from test_v2_etf_history import history
 from test_v2_etf_history import transfers as transfers
 
 from prajna_core.data import etf_members as m
 
-
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
 
 @pytest.fixture(autouse=True)
-def native_writer_mode(monkeypatch):
+def native_writer_mode():
     assert native_layout_host(), "Requires the native macOS 26+ arm64 CPython 3.12 test host"
-    monkeypatch.setenv("PRAJNA_TEST_LAYOUT430", "1")
 
 
 def test_column_layout(tmp_path):
@@ -85,7 +83,6 @@ def test_column_layout(tmp_path):
 def test_layout_recovery_without_second_transfer(tmp_path, capsys, transfers, monkeypatch):
     from prajna_core.data import etf_layout_component
 
-    independent(monkeypatch)
 
     def missing():
         raise ValueError("missing layout wheel")

@@ -88,7 +88,12 @@ def test_offline_subset_preserves_its_parent_boundary_and_source(tmp_path, capsy
         assert frozen["status"] == "recorded"
         return frozen
 
-    versions = {name: intake(name, symbols) for name, symbols in (("thirteen", basket), ("twelve", basket[:-1]))}
+    from test_v2_etf_history import legacy_daily
+
+    # This compatibility test physically withholds old daily partitions.
+    with monkeypatch.context() as writer:
+        legacy_daily(writer)
+        versions = {name: intake(name, symbols) for name, symbols in (("thirteen", basket), ("twelve", basket[:-1]))}
     initial = {name: freeze(name, version) for name, version in versions.items()}
     receipts_before = retained_receipts(roots, versions, seed=True)
     lake = roots.data / "market_data"

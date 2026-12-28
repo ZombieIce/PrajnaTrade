@@ -130,7 +130,14 @@ def _portfolio_scope(grant):
 
 def _portfolio_owner(roots, grant, workspace):
     owner = grant["workspace_ref"]
-    return owner == workspace or (_portfolio_scope(grant) and owner in previous_portfolio_owners(roots))
+    if owner == workspace:
+        return True
+    if _portfolio_scope(grant):
+        return owner in previous_portfolio_owners(roots)
+    # Only a complete upgrade chain can establish an earlier narrow owner.
+    return (grant["purpose"] == "historical_discovery"
+            and grant["selection"]["fields"] in (["etf_close", "suspended"], ["etf_close", "etf_volume", "suspended"])
+            and owner in (previous_overlap_owners(roots) or ()))
 
 
 def _intent_owner(roots, grant, workspace):
@@ -181,7 +188,7 @@ def permitted(roots, key, *, source_deadline=None, consumer_deadline=None, portf
     return grant
 
 
-def discovery_grants(roots, fields, *, symbols=None, key=None):
+def discovery_grants(roots, fields, *, symbols=None, key=None, covering=False):
     """Find local candidates only. Consumers still authenticate source and scope."""
     base = _directory(roots)
     owner = _workspace(roots)
@@ -195,7 +202,8 @@ def discovery_grants(roots, fields, *, symbols=None, key=None):
             grant = record["grant"]
             expiry = grant_expiry(grant)
             selection = grant["selection"]
-            matches = (selection["fields"] == sorted(fields)
+            fields_ok = set(fields) <= set(selection["fields"]) if covering else selection["fields"] == sorted(fields)
+            matches = (fields_ok
                        and (basket is None or selection["symbols"] == basket))
         except (ValueError, OSError, KeyError, TypeError, AttributeError):
             damaged = True
