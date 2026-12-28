@@ -439,12 +439,17 @@ def _verified_rows(root, meta, before_read):
     return records
 
 
-def _compose(roots, plan, before_read, *, members=None):
+def _compose(roots, plan, before_read, *, members=None, bind_members=False):
     pins = sorted(_preflight(roots, v, plan) for v in plan["versions"])
     closed = _closed_days(roots, plan, before_read)
     gaps = _holes(plan, pins, closed)
     headers = {pin.version: pin.meta for pin in pins}
     evidence = evidence_receipts(roots.data, plan, headers, before_read)
+    bind_members = bind_members and any(member_source(meta) for meta in headers.values())
+    if bind_members:
+        if not _personal(plan):
+            raise ETFHandoffError("Expected a personal ETF field handoff")
+        members = {}
     refs = {ref["version_id"]: ref for ref in plan.get("field_references", [])}
     shards, calendar, identities, field_summaries = [], {d.isoformat(): [] for d in closed}, {}, []
     deadline = evidence_deadline(evidence.values())
@@ -538,6 +543,13 @@ def _compose(roots, plan, before_read, *, members=None):
                 "recovery": "Verify missing prices independently and preview a new set of authorized versions"}
     result = {**context, "status": "recorded", "plan": plan, "plan_id": digest(plan),
               "calendar_sha256": digest(calendar), "shards": shards}
+    if bind_members:
+        from prajna_core.data.etf_layout_component import supported_target
+        from prajna_core.data.etf_members import publish
+
+        checkpoint()
+        result["member_indexes"] = publish(roots.data, members, column_layout=supported_target())
+        checkpoint()
     if members is not None and plan.get("evidence_purpose") == FIXTURE_EVIDENCE_PURPOSE:
         from prajna_core.data.etf_personal_fixture import fixture_member_coverage
 
@@ -960,7 +972,7 @@ def initialize_etf_handoff(roots, args, emit, *, before_read=None):
             plan = evidence_plan(plan, purpose, field_refs)
         if args.confirm_private_archive != (None if args.preview else digest(plan)):
             raise ETFHandoffError("Confirm the exact ETF handoff plan")
-        result = _compose(roots, plan, before_read)
+        result = _compose(roots, plan, before_read, bind_members=args.execute)
     except FieldEvidencePermissionError as exc:
         raise ETFHandoffError(str(exc)) from None
     except (KeyError, AttributeError, TypeError, RecursionError) as exc:

@@ -352,7 +352,7 @@ class ETFResearchAccess:
             discovery_cached_header=self.portfolio and self.grant["purpose"] == "historical_discovery",
         )
         if compact:
-            from prajna_core.data.etf_members import materialize
+            from prajna_core.data.etf_members import materialize_research
 
             # The authenticated date view names its exact original handoffs.
             # A shard can occur in overlapping parents. Read it only once.
@@ -364,7 +364,7 @@ class ETFResearchAccess:
                 shards = {r["version_id"] for r in report["shards"]}
                 selected = {k: remaining.pop(k) for k in list(remaining) if k[0] in shards}
                 if selected:
-                    values.extend(materialize(self.roots.data, report, selected, check))
+                    values.extend(materialize_research(self.roots.data, report, selected, check))
                 if not remaining:
                     break
             if remaining:

@@ -216,10 +216,16 @@ def _disable_readahead(fd):
 
 def _read_member(data, report, symbol, requested, check):
     """Only called with the frozen view's admitted cell map."""
-    sessions = sorted(requested)
     check()
+    if report.get("coverage_status") != "complete":
+        raise ValueError("No verified ETF member")
+    return _read_columns(data, report, symbol, requested, check)
+
+
+def _read_columns(data, report, symbol, requested, check):
+    sessions = sorted(requested)
     pin = report.get("member_indexes", {}).get(symbol)
-    if not pin or report["coverage_status"] != "complete":
+    if not pin:
         raise ValueError("No verified ETF member")
     lake = market_lake(data)
     try:
@@ -283,6 +289,36 @@ def _read_member(data, report, symbol, requested, check):
 
 def materialize(data, report, objects, check):
     """Read only admitted columns, including their capture clocks. No fallback on corruption."""
+    return _materialize(data, report, objects, check, _read_member)
+
+
+def materialize_research(data, report, objects, check):
+    """Legacy grants admit individual facts and retain gaps for quarantined quotes."""
+    from prajna_core.data.etf_evidence_refs import PURPOSE, SCOPE
+    from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE
+
+    if report.get("coverage_status") != "partial":
+        return materialize(data, report, objects, check)
+    check()
+    plan = report["plan"]
+    if (report["status"] != "recorded" or report["scope"] != SCOPE or report["data_kind"] != "real"
+            or plan["archive_reference"] != PERSONAL_ARCHIVE or plan["evidence_purpose"] != PURPOSE
+            or report["gaps"] or not report["quarantined"]):
+        raise ValueError("No verified ETF member")
+    isolated = {(row["symbol"], row["session"]) for row in report["quarantined"]}
+    for (_, day, table), members in objects.items():
+        for symbol, fields in members.items():
+            if (symbol, day) in isolated and (table != "status" or set(fields) != {"suspended"}):
+                raise ValueError("Cannot read a quarantined ETF quote")
+
+    def read(root, source, symbol, requested, current):
+        current()
+        return _read_columns(root, source, symbol, requested, current)
+
+    return _materialize(data, report, objects, check, read)
+
+
+def _materialize(data, report, objects, check, read):
     requests = defaultdict(lambda: defaultdict(dict))
     for (_, day, table), members in objects.items():
         clock = "status_available_at" if table == "status" else "available_at"
@@ -295,7 +331,7 @@ def materialize(data, report, objects, check):
     values = []
     for symbol, dates in requests.items():
         wanted = {day: set(columns) | {clock for clock, _ in columns.values()} for day, columns in dates.items()}
-        rows = _read_member(data, report, symbol, wanted, check)
+        rows = read(data, report, symbol, wanted, check)
         for day, columns in dates.items():
             for name, (clock, fact) in columns.items():
                 value = rows[day][name]

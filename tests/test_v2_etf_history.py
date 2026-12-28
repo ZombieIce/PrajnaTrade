@@ -595,7 +595,7 @@ def test_short_cross_year_interval_does_not_strand_a_closed_shard(tmp_path, caps
 
 
 @pytest.mark.parametrize("fault", ["gap", "quarantine", "zero_repair"])
-def test_authorized_cycle_repaired_and_quarantined_inputs_and_same_owner_overlap(tmp_path, capsys, transfers, fault):
+def test_authorized_cycle_repaired_and_quarantined_inputs_and_same_owner_overlap(tmp_path, capsys, transfers, fault, monkeypatch):
     from test_v2_factor_fixed import record_workspace
 
     def populate(packet):
@@ -622,6 +622,23 @@ def test_authorized_cycle_repaired_and_quarantined_inputs_and_same_owner_overlap
                 packet["bars"]["sh.511260"]["rows"][0][7:9] = ["0", "0"]
         transfers.amend = restore
         source = history(tmp_path, capsys, "--execute", "--personal-research", start=start)
+    if fault == "quarantine":
+        from prajna_core.data import etf_members, market_versions
+
+        root = tmp_path / "PrajnaData"
+        stored = market_versions.read_pack_receipt(root, source["etf_handoff_version"])
+        assert stored["coverage_status"] == "partial" and not stored["gaps"]
+        version, = [item["version_id"] for item in stored["shards"] if "511260" in item["securities"]]
+        objects = {(version, "2024-04-23", "daily"): {"511260": {"close": {}}}}
+        with monkeypatch.context() as guard:
+            guard.setattr(etf_members.os, "pread", lambda *_: pytest.fail("read a quarantined price"))
+            with pytest.raises(ValueError, match="quarantined"):
+                etf_members.materialize_research(root, stored, objects, lambda: None)
+            for changes in ({"quarantined": []}, {"gaps": [{}]}, {"coverage_status": None}):
+                with pytest.raises(ValueError, match="No verified"):
+                    etf_members.materialize_research(root, stored | changes, objects, lambda: None)
+            with pytest.raises(ValueError, match="No verified"):
+                etf_members._read_member(root, stored, "511260", {"2024-04-22": ["close"]}, lambda: None)
     for i, (name, fields) in enumerate([("all", ["etf_close", "etf_open", "suspended"]), ("close", ["etf_close"])]):
         scope = ("--symbols", *FUNDS, "--fields", *fields, "--start", start, "--end", END,
                  "--as-of", END + "T15:31:00+08:00")
@@ -1211,6 +1228,8 @@ def test_precision_replay_cannot_substitute_a_different_receipt_for_same_shard(t
     second = data_report(tmp_path, capsys, *handoff, "--execute", "--confirm-private-archive", preview["plan_id"])
     other_id = second["etf_handoff_version"]
     assert other_id != old_id and second["plan"]["versions"] == plan["versions"]
+    assert second["member_indexes"] == market_versions.read_pack_receipt(root, old_id)["member_indexes"]
+    assert market_versions.read_pack_receipt(root, other_id)["member_indexes"] == second["member_indexes"]
     exact = ("--offline", "--personal-research")
     a = history(tmp_path, capsys, *exact, "--replay-precision", old_id)
     assert a["etf_handoff_version"] not in (old_id, other_id) and a["requests"] == 0
