@@ -2,6 +2,7 @@
 import json
 import os
 from collections import Counter
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,7 @@ from test_workspace_setup import initialize
 from test_workspace_setup import platform as platform
 
 from prajna_core.contracts.data import DateRange
-from prajna_core.data import etf_handoff, etf_members
+from prajna_core.data import etf_handoff, etf_history, etf_members
 from prajna_core.data import etf_personal_dataset as datasets
 from prajna_core.workspace.roots import resolve_workspace
 
@@ -30,6 +31,18 @@ def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform
     days = independent_fixture_days()
     six = ("510880", "513500", "511010", "518880", "511260", "513300")
     parent_symbols = (*six, "159985")
+    # Short multi-window intake. Calendar order of the original date view
+    # differs from the version-ID order of its field references.
+    parts = etf_history._parts
+    cut = date.fromisoformat(days[70])
+
+    def two_windows(first, last, code):
+        if first < cut <= last and code in six:
+            yield from parts(first, cut - timedelta(days=1), code)
+            first = cut
+        yield from parts(first, last, code)
+
+    monkeypatch.setattr(etf_history, "_parts", two_windows)
     invented_basket_history(transfers, listed=days[0])
     populate = transfers.amend
 
@@ -69,6 +82,9 @@ def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform
     freeze("plum")
     organize_for_reader(roots, parent_symbols, monkeypatch, "orchard", days[0], days[-1])
     with datasets.open_price_portfolio(roots, "plum", preview=False) as view:
+        original_order = list(view._source.receipts)
+        assert len(original_order) == 2 * len(six) and original_order != sorted(original_order)
+        original_proof = view._record["projection_reference"]
         short = view.for_scoring(days[128], days[134])
         assert short.portfolio_layout() == "frozen_columns"
         assert view.portfolio_layout() == "daily_partitions+frozen_columns"
@@ -145,7 +161,9 @@ def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform
             spans[info.st_dev, info.st_ino] = allowed
         with no_payload(monkeypatch), datasets.open_price_portfolio(roots, "plum", preview=False) as view:
             refs = view._source.stored["plan"]["field_references"]
-            assert len(refs) == len(six)
+            assert list(view._source.receipts) == original_order
+            assert view._record["projection_reference"] == original_proof
+            assert len(refs) == 2 * len(six)
             expected_reads = Counter(("daily_versions", ref["version_id"]) for ref in refs)
             expected_reads.update(("pack_receipts", ref["receipt_id"]) for ref in refs)
             expected_reads.update(("pack_receipts", key) for key in (parent, view._record["version_id"]))
@@ -222,4 +240,4 @@ def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform
     with pytest.raises(ValueError), datasets.open_price_portfolio(roots, "plum", preview=False):
         pytest.fail("opened a revoked original")
     assert not seen
-    assert len(transfers) == 7
+    assert len(transfers) == 13

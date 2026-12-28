@@ -738,6 +738,10 @@ def _read_recorded_headers(roots, stored, before_read, *, purpose=FIELD_EVIDENCE
     receipts, summaries = recorded_evidence(roots.data, plan, bare, before_read)
     if digest(summaries) != digest(stored["field_evidence"]):
         raise ETFHandoffError("Frozen ETF evidence summaries do not match their references")
+    if date_view is not None:
+        # The frozen projection hashes facts in _derive_date_view's shard
+        # order. Field references alone are sorted by version ID.
+        receipts = {pin.version: receipts[pin.version] for pin in pins}
     return stored, bare, receipts
 
 
