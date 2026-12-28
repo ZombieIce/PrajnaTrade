@@ -114,7 +114,16 @@ def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform
         short = view.for_scoring(days[128], days[134])
         assert short.portfolio_layout() == "frozen_columns"
         assert view.portfolio_layout() == "daily_partitions+frozen_columns"
-        expected = [window.portfolio_projection() for window in (view, short)]
+        # Both legacy windows end on the same day. Use one old-layout oracle
+        # and an explicit calendar cut, independent of the migrated reader.
+        full = view.portfolio_projection()
+        assert full["warmup"] == days[:120] and full["dev_calendar"] == days[120:135]
+        assert full["gaps"] == []
+        suffix = dict(full, selection=dict(full["selection"], start=days[8]),
+                      warmup=days[8:128], dev_calendar=days[128:135],
+                      observations=[row for row in full["observations"] if row["session"] >= days[8]])
+        assert short.metadata["selection"] == suffix["selection"]
+        expected = (full, suffix)
     intake(parent_symbols, "orchard", "--offline", "--organize-source", "--version", parent)
     lake = roots.data / "market_data"
     pins = etf_members.layout(roots.data, parent)
