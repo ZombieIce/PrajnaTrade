@@ -301,7 +301,7 @@ supply real forward observation or satisfy production onboarding blockers.
 Run the ETF CLI file alongside `test_shadow_opening_cli.py`,
 `test_asset_class_runtime_compat.py`, and `test_plugin_progress.py`; then use the
 opt-in legacy cross-revision check above. Changes to guarded source files require
-new **exact** tuples in `runtime_compat.py`, not broad hash exceptions.
+new **exact** tuples in `runtime_compat.py`, not broad hash exceptions. The personal stock-history transition preserves the previous formal ETF and stock runtime tuples only for the exact reviewed source revisions; `test_asset_class_runtime_compat.py` checks both identities and rejects a changed hash for each guarded source.
 
 ## Custom ETF operator read model (#145)
 
