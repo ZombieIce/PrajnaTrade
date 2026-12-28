@@ -138,3 +138,184 @@ def test_historical_suspension_bridge_only_recovers_following_sessions(tmp_path)
                 {"start": days[0], "end": days[0], "sessions": 1},
                 {"start": days[2], "end": days[-1], "sessions": 3},
             ]
+
+
+def _mixed_build(tmp_path, *, restrictions=True, missing_held=False, empty_day=False, unexplained_ex=False):
+    days = ["2024-07-08", "2024-07-09", "2024-07-10", "2024-07-11", "2024-07-12", "2024-07-15"]
+    add, query, manifest = request(tmp_path / "incoming", days)
+    manifest["data_kind"] = "real"
+    symbols = ("600001", "600002", "600003")
+    manifest["stock_pool"]["securities"] = [{"exchange": "SSE", "symbol": symbol, "lot_size": 100} for symbol in symbols]
+    fields = ["date", "code", "open", "high", "low", "close", "volume", "preclose", "adjustflag", "tradestatus", "isST"]
+    for symbol in symbols:
+        q = {**query, "symbol": symbol}
+        suspended = ({days[2], days[3]} if restrictions and symbol == symbols[1] and not missing_held else set())
+        missing = {days[2], days[3]} if missing_held and symbol == symbols[1] else set()
+        if empty_day:
+            suspended.add(days[2])
+        risk = {days[2], days[3]} if restrictions and symbol == symbols[2] else set()
+        ex = {days[2]} if unexplained_ex and symbol == symbols[1] else set()
+        add(f"profile-{symbol}", "security_profile", "exchange-records-v1", {
+            "board": "main_board", "listing_date": "2003-01-02", "listing_type": "ipo",
+        }, q)
+        add(f"status-{symbol}", "trading_status", "exchange-records-v1", {"records": [
+            {"date": day, "status": "suspended"} if day in suspended else
+            {"date": day, "status": "trading", "risk_warning": day in risk,
+             "price_reference": 9.8 if day in ex else 10, "previous_close": 10} for day in days
+        ]}, q, available="2026-07-21T10:00:00+08:00")
+        add(f"quotes-{symbol}", "price_archive", "baostock-day-v1", {
+            "error_code": "0", "fields": fields, "rows": [
+                [day, f"sh.{symbol}", "10", "10", "10", "10", "10000", "9.8" if day in ex else "10", "3", "1", "1" if day in risk else "0"]
+                for day in days if day not in suspended | missing
+            ],
+        }, q, available="2026-07-21T10:00:00+08:00")
+    source = write_json(tmp_path / "incoming" / "sync.json", manifest)
+    build = ok(cli("data", "sync", "--data-root", str(tmp_path / "data"), "--input", str(source)))["build_id"]
+    return build, days, symbols
+
+
+def test_daily_stock_pool_keeps_held_restrictions_and_other_orders(tmp_path):
+    from prajnatrade.stock_personal_history import replay_personal_stock_history
+
+    build, days, symbols = _mixed_build(tmp_path)
+    normal, suspended, risk = symbols
+    states = []
+
+    def strategy(history, state):
+        states.append((state["signal_date"], state["eligible_symbols"], list(history["symbol"].unique())))
+        day = state["signal_date"]
+        if day == days[0]:
+            return {normal: .2, suspended: .2, risk: .2, "CASH": .4}
+        if day == days[1]:
+            return {normal: .4, suspended: .25, risk: .25, "CASH": .1}
+        if day == days[2]:
+            return {normal: .55, "CASH": .45}
+        if day == days[3]:
+            return {normal: .6, "CASH": .4}
+        return None
+
+    result = replay_personal_stock_history(tmp_path / "data", build, strategy,
+        symbols=symbols, start=days[0], end=days[-1], selection="daily")
+    assert len(result["equity_curve"]) == len(days)
+    for d in days[2:4]:
+        nav = next(row for row in result["equity_curve"] if row["date"] == d)
+        assert nav["holdings"][suspended]["quantity"] > 0 and nav["holdings"][risk]["quantity"] > 0
+        assert nav["holdings"][suspended]["valuation_basis"] == "carried_forward_prior_close"
+        assert nav["holdings"][suspended]["close"] is None
+        assert nav["holdings"][risk]["valuation_basis"] == "restricted_security_close_only"
+        assert nav["nav"] is not None
+        assert {fill["symbol"] for fill in result["fills"] if fill["date"] == d} == {normal}
+    assert states[0][1] == list(symbols)
+    assert states[2][1] == states[2][2] == [normal]
+    assert states[3][1] == states[3][2] == [normal]
+    assert states[4][1] == list(symbols)
+    # The order placed while names were excluded cannot silently liquidate on resumption.
+    assert {fill["symbol"] for fill in result["fills"] if fill["date"] == days[4]} <= {normal}
+    prior = result["equity_curve"][1]["holdings"]
+    after = result["equity_curve"][4]["holdings"]
+    assert [prior[s]["quantity"] for s in (suspended, risk)] == [after[s]["quantity"] for s in (suspended, risk)]
+    assert all(row["cash"] >= 0 for row in result["equity_curve"])
+    assert result["historical_correction_risk"] is True
+    # The independent coverage report retains all dates and separates market evidence from NAV.
+    coverage = ok(cli("data", "verify", "--data-root", str(tmp_path / "data"), "--build-id", build,
+                      "--personal-history"))["personal_stock_research_coverage"]["daily_stock_scope"]
+    assert coverage["calendar_sessions"] == len(days) and coverage["sessions_without_candidates"] == 0
+    assert coverage["portfolio_nav_verified"] is False
+    mixed = next(row for row in coverage["daily"] if row["date"] == days[2])
+    assert mixed["candidate_symbols"] == [normal] and mixed["execution_evidence_count"] == 1
+    assert mixed["close_mark_evidence_count"] == 2 and mixed["confirmed_no_trade_count"] == 1
+    assert mixed["risk_warning_mark_only_symbols"] == [risk]
+    # Reconcile every close against independently observed price or authorized carry.
+    for point in result["equity_curve"]:
+        assert abs(point["nav"] - point["cash"] - sum(x["market_value"] for x in point["holdings"].values())) < 1e-7
+
+    comparison, _, _ = _mixed_build(tmp_path / "all-normal", restrictions=False)
+    common = replay_personal_stock_history(tmp_path / "all-normal" / "data", comparison,
+        lambda history, state: {normal: .2, suspended: .2, risk: .2, "CASH": .4},
+        symbols=symbols, start=days[0], end=days[-1], selection="common")
+    daily = replay_personal_stock_history(tmp_path / "all-normal" / "data", comparison,
+        lambda history, state: {normal: .2, suspended: .2, risk: .2, "CASH": .4},
+        symbols=symbols, start=days[0], end=days[-1], selection="daily")
+    assert [row["nav"] for row in common["equity_curve"]] == [row["nav"] for row in daily["equity_curve"]]
+    assert common["fills"] == daily["fills"]
+    future = replay_personal_stock_history(tmp_path / "all-normal" / "data", comparison,
+        lambda history, state: {normal: .2, suspended: .2, risk: .2, "CASH": .4},
+        symbols=symbols, start=days[0], end=days[-1], selection="daily")
+    # Both versions had identical prices/status up to D1; changing D2 status does not influence D0 inputs.
+    assert future["signals"][0]["eligible_symbols"] == result["signals"][0]["eligible_symbols"]
+    assert future["signals"][0]["target_weights"] == result["signals"][0]["target_weights"]
+    assert future["signals"][0]["total_return_values"] == result["signals"][0]["total_return_values"]
+
+
+def test_unknown_held_valuation_pauses_weights_not_independent_amounts(tmp_path):
+    from prajnatrade.stock_personal_history import replay_personal_stock_history
+
+    build, days, symbols = _mixed_build(tmp_path, missing_held=True)
+    normal, missing, risk = symbols
+
+    def strategy(history, state):
+        if state["signal_date"] == days[0]:
+            return {normal: .2, missing: .2, risk: .2, "CASH": .4}
+        if state["signal_date"] == days[2]:
+            assert state["equity"] is None and state["eligible_symbols"] == [normal]
+            # Independent cash budget. No sale proceeds or total-equity input required.
+            return {"weights": {"CASH": 1}, "fixed_amounts": {normal: 5000}}
+        if state["signal_date"] == days[3]:
+            assert state["equity"] is None
+            return {normal: .4, "CASH": .6}
+        return None
+
+    result = replay_personal_stock_history(tmp_path / "data", build, strategy,
+        symbols=symbols, start=days[0], end=days[-1])
+    assert result["equity_curve"][2]["nav"] is None and result["equity_curve"][3]["nav"] is None
+    assert result["equity_curve"][2]["holdings"][missing]["quantity"] > 0
+    assert result["equity_curve"][2]["holdings"][missing]["market_value"] is None
+    assert [f["symbol"] for f in result["fills"] if f["date"] == days[3]] == [normal]
+    assert not [f for f in result["fills"] if f["date"] == days[4]]
+    assert any(r["date"] == days[3] and r["signal_status"] == "weight_basis_unknown" for r in result["decision_records"])
+    assert all(row["cash"] >= 0 for row in result["equity_curve"])
+
+
+def test_no_eligible_stock_day_keeps_calendar_and_does_not_call_strategy(tmp_path):
+    from prajnatrade.stock_personal_history import replay_personal_stock_history
+
+    build, days, symbols = _mixed_build(tmp_path, restrictions=False, empty_day=True)
+    called = []
+
+    def strategy(history, state):
+        called.append(state["signal_date"])
+        return None
+
+    result = replay_personal_stock_history(tmp_path / "data", build, strategy,
+        symbols=symbols, start=days[0], end=days[-1])
+    assert days[2] not in called
+    assert [row["date"] for row in result["equity_curve"]] == days
+    assert any(r["date"] == days[2] and r["signal_status"] == "no_eligible_stock" for r in result["decision_records"])
+    assert days[3] in called
+    assert not result["fills"]
+
+
+def test_unexplained_rights_do_not_authorize_trade_or_held_nav(tmp_path):
+    from prajnatrade.stock_personal_history import replay_personal_stock_history
+
+    build, days, symbols = _mixed_build(tmp_path, restrictions=False, unexplained_ex=True)
+    normal, unresolved, other = symbols
+
+    def strategy(history, state):
+        if state["signal_date"] == days[0]:
+            return {normal: .2, unresolved: .2, other: .2, "CASH": .4}
+        if state["signal_date"] == days[1]:
+            return {"weights": {"CASH": 1}, "fixed_amounts": {normal: 5000, unresolved: 5000}}
+        if state["signal_date"] == days[2]:
+            assert unresolved not in state["eligible_symbols"] and state["equity"] is None
+        return None
+
+    result = replay_personal_stock_history(tmp_path / "data", build, strategy,
+        symbols=symbols, start=days[0], end=days[-1])
+    assert result["equity_curve"][2]["nav"] is None
+    assert result["equity_curve"][2]["holdings"][unresolved]["market_value"] is None
+    assert all(point["nav"] is None for point in result["equity_curve"][2:])
+    assert normal in {f["symbol"] for f in result["fills"] if f["date"] == days[2]}
+    assert unresolved not in {f["symbol"] for f in result["fills"] if f["date"] == days[2]}
+    attempt = next(x for x in result["order_attempts"] if x["date"] == days[2])
+    assert any(u["symbol"] == unresolved and u["reason"] == "unexplained_ex_right_reference" for u in attempt["unfilled"])

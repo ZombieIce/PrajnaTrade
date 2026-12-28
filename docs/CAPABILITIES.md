@@ -20,7 +20,7 @@
 | 编写自己的 Python 策略、扫描参数 | [Define](../.github/skills/prajna-define/SKILL.md) 和 [Discovery](../.github/skills/prajna-discovery/SKILL.md) | **已有入口**。可在兼容的策略包与数据路径上研究；旧 `etf-thresholds` 只接指定策略 |
 | 用获准 ETF 研究永久组合或全天候 | [组合预览](../.github/skills/prajna-discovery/SKILL.md#etf-portfolio-preview) | **P0 工程入口**。真实篮子、联网与 M1 用户体验分列待验，见第 5 节 |
 | 将研究结果送去样本外验证和模拟跟踪 | [Validation](../.github/skills/prajna-validation/SKILL.md) 和 [Shadow](../.github/skills/prajna-shadow/SKILL.md) | **有条件**。已有受控流程，个人三 ETF 的 L3 探索报告不能直接转正式候选 |
-| 用已入库的固定股票池直接做个人历史研究 | [股票历史日线](agents/stock-market-replay.md#personal-historical-stock-research) | **个人研究入口**。已验证的历史日线盘后假设与严格证据分列，复用已有股票执行器；不是正式 Validation、Shadow 或历史成员证明。 |
+| 用已入库的固定股票池直接做个人历史研究 | [股票历史日线](agents/stock-market-replay.md#personal-historical-stock-research) | **个人研究入口**。已验证的历史日线盘后假设与严格证据分列，逐日独立候选、受限持仓估值及原股票执行器复用；不是正式 Validation、Shadow 或历史成员证明。 |
 | 研究历史主板小市值 | [历史目录](contracts/historical-directory.md)、[股本](contracts/capital.md)、Universe | **分段实现**。完整历史、多日截面及真实策略闭环仍待验 |
 
 “真实用过”只覆盖所列输入和操作。“已有入口”说明能找到实现或明确契约，不能推断所有数据源、资产和运行模式都已实测。合成演练只能证明相应工程行为。未合入的 PR 不计入当前功能。
@@ -328,4 +328,4 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [#393](https://github.com/ZombieIce/PrajnaTrade/issues/393) · 收盘突破及固定波动组 | 原入口复用内置算子、成熟标签、现有 NumPy/SciPy 诊断；突破状态机按旧 #413 规则确认和间隔去重，报告共同窗口、事件损失与重叠，波动预先固定阈值。未扩大真实量价字段权限。 |
 | [#393](https://github.com/ZombieIce/PrajnaTrade/issues/393) · 已存成交量按需研究 | 同一认证日分区按需读取原成交量份数，原价格冻结和窄字段授权双核；原量价表达式、成熟标签、诊断复用，实际覆盖与首窗核算并列。未重复下载、改旧记录、扩到留出。 |
 | [#394](https://github.com/ZombieIce/PrajnaTrade/issues/394) · 通用 ETF 因子框架与用户入口 | 复用原有 #393 算子、现有 Data 及收藏；合成覆盖自由标的/窗口、共同参数样本、表达式和固定交接。按冻结数据分组浏览、收藏选择已有策略，不需内部编号；不读额外市场正文、不授予决策权。真实报告仅只读兼容，#273 尚待用户。 |
-| 股票历史日线个人研究（候选） | 既有 Data 原档只读复用，明确个人盘后假设与实收分列；停牌后派生值按同一原指标桥接，无假造价格，原严格模式、事件时点及 ETF 路径保留。采用原股票收盘信号、次日模拟撮合、估值，非正式验证。物理旧版全量校验仍保留。 |
+| 股票历史日线个人研究（候选） | 既有 Data 原档只读复用，明确个人盘后假设与实收分列；停牌后派生值按同一原指标桥接，无假造价格，原严格模式、事件时点及 ETF 路径保留。采用原股票收盘信号、次日模拟撮合、估值，非正式验证。日级独立候选不受全部成员交集限制，成交与估值分列，停牌及风险警示不虚构回款。物理旧版全量校验仍保留。 |

@@ -5,6 +5,7 @@ from prajnatrade.data_replay import cash_events_from_facts, derive_stock_series
 from prajnatrade.market_replay import (
     personal_daily_close_assumption,
     personal_date_only_price_sources,
+    personal_risk_warning_marks,
     personal_suspension_bridge,
 )
 
@@ -26,13 +27,20 @@ def personal_history_rows(manifest: dict, rows: dict, market_evidence: dict) -> 
     status_rows = {(identifier, record["date"]): record for identifier, payload in market_evidence.items()
                    if sources[identifier]["kind"] == "trading_status"
                    for record in payload.get("records", ())}
+    restricted = personal_risk_warning_marks(manifest, rows["raw_bars"], sources, market_evidence, date_only_ids)
+    selection_gaps = {(gap["symbol"], gap["date"]): gap["reason"] for gap in manifest["quality"]["gaps"]
+                      if "execution" in gap["impacts"]}
     bars, derived_inputs, assumed = [], [], 0
     for row in rows["raw_bars"]:
         close = personal_daily_close_assumption(row, sources, date_only_ids)
         if close is None:
             bridge = personal_suspension_bridge(row, sources, status_rows)
             if bridge is None:
-                bars.append(row)
+                mark = restricted.get((row["symbol"], row["date"]))
+                reason = selection_gaps.get((row["symbol"], row["date"]))
+                bars.append({**row, "personal_history_assumption": PERSONAL_HISTORY,
+                             **({"personal_selection_reason": reason} if reason else {}), **(mark or {})}
+                            if mark or reason else row)
                 derived_inputs.append(row)
             else:
                 bars.append({**row, "personal_history_assumption": PERSONAL_HISTORY,
@@ -66,7 +74,7 @@ def personal_history_rows(manifest: dict, rows: dict, market_evidence: dict) -> 
 def replay_personal_stock_history(
     root, build_id, strategy, *, symbols, start, end, warmup_sessions=0,
     signal_cutoff=None, signal_window_sessions=1, initial_cash=100_000.0,
-    transaction_cost_bps=5.0, slippage_bps=0.0, trading_cost_policy=None,
+    transaction_cost_bps=5.0, slippage_bps=0.0, trading_cost_policy=None, selection="daily",
 ):
     """Run the existing stock account loop on an explicit local research slice.
 
@@ -78,8 +86,15 @@ def replay_personal_stock_history(
     from prajnatrade.local_data import read_verified_build
     from prajnatrade.snapshot import canonical_hash, parse_iso_date, stock_pool_lots
     from prajnatrade.snapshot_baseline import run_partition_strategy
-    from prajnatrade.trading_status import ACTUAL_OPEN_LOT_RULES, STRICT_CLOSE_VALUATION
+    from prajnatrade.stock_coverage import personal_feature_gap_reasons
+    from prajnatrade.trading_status import (
+        ACTUAL_OPEN_LOT_RULES,
+        CARRY_FORWARD_SUSPENDED_VALUATION,
+        STRICT_CLOSE_VALUATION,
+    )
 
+    if selection not in ("daily", "common"):
+        raise ValueError("Select daily or explicit common-member historical research.")
     market_evidence = {}
     manifest, rows = read_verified_build(root, build_id, market_evidence=market_evidence)
     if manifest["quality"].get("market_export_blockers"):
@@ -114,26 +129,32 @@ def replay_personal_stock_history(
     policy = normalize_decision_policy(AFTER_CLOSE_COMMON_POLICY, signal_cutoff=signal_cutoff)
     if policy["signal_cutoff"] < "15:00":
         raise ValueError("Personal historical stock decisions must be at or after market close.")
+    if selection == "daily":
+        semantic_gaps = personal_feature_gap_reasons(manifest, research, policy)
+        data["raw_bars"] = [{**row, "personal_history_assumption": PERSONAL_HISTORY,
+                             "personal_feature_gap": semantic_gaps[row["date"], row["symbol"]]}
+                            if (row["date"], row["symbol"]) in semantic_gaps else row for row in data["raw_bars"]]
     requirements = [{"id": "strategy_lookback", "observations": signal_window_sessions,
                      "mode": "valid_observations"}]
     content_id = canonical_hash({"scope": PERSONAL_HISTORY, "build_id": manifest["build_id"],
                                  "symbols": symbols, "start": start, "end": end, "warmup": warmup_sessions,
-                                 "decision_policy": policy, "rows": data})
+                                 "decision_policy": policy, "selection": selection, "rows": data})
     result = run_partition_strategy(
         data, manifest["build_id"], content_id, strategy, partition_name="personal-history",
         data_kind=manifest["data_kind"], signal_window_sessions=signal_window_sessions,
         history_requirements=requirements, scoring_start=start, decision_policy=policy,
         initial_cash=initial_cash, transaction_cost_bps=transaction_cost_bps, slippage_bps=slippage_bps,
-        execution_rule_version=ACTUAL_OPEN_LOT_RULES, valuation_policy_version=STRICT_CLOSE_VALUATION,
+        execution_rule_version=ACTUAL_OPEN_LOT_RULES, valuation_policy_version=(
+            CARRY_FORWARD_SUSPENDED_VALUATION if selection == "daily" else STRICT_CLOSE_VALUATION),
         lot_sizes={symbol: lots[symbol] for symbol in symbols}, symbol_order=symbols,
         trading_cost_policy=trading_cost_policy, schema_version=3, stock_pool=selected_pool,
-        personal_history=True,
+        personal_history=True, daily_stock_selection=selection == "daily",
     )
     # Do not present an ordinary private research result as a sealed receipt.
     result.pop("snapshot_id")
     result.pop("partition_content_hash")
     return {**result, "scope": PERSONAL_HISTORY, "build_id": manifest["build_id"],
-            "data_kind": manifest["data_kind"], "stock_pool_version": pool["version"],
+            "data_kind": manifest["data_kind"], "stock_pool_version": pool["version"], "selection": selection,
             "actual_receipt_replay_verified": False, "historical_correction_risk": True,
             "research_input_hash": content_id, "selected_symbols": list(symbols),
             "warmup_sessions": warmup_sessions, "read_scope": "complete_legacy_build_integrity_verification",

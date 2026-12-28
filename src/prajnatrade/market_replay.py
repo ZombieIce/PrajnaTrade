@@ -465,6 +465,51 @@ def personal_suspension_bridge(row: dict, evidence: dict[str, dict], status_rows
     return close if _stamp(source["available_at"]).astimezone(_stamp(close).tzinfo).date() > date.fromisoformat(row["date"]) else None
 
 
+def personal_risk_warning_marks(manifest: dict, rows: list[dict], sources: dict, payloads: dict, date_only_ids: set) -> dict:
+    """Reconcile restricted-session price evidence independently of trading rules.
+
+    A verified risk-warning quote can mark a retained holding, but cannot
+    restore the raw row, ordinary price band, candidate or order eligibility.
+    """
+    restricted = {(gap["symbol"], gap["date"]) for gap in manifest["quality"]["gaps"]
+                  if gap["reason"] == "outside_ordinary_main_board"}
+    targets = {(row["symbol"], row["date"]): row for row in rows if (row["symbol"], row["date"]) in restricted}
+    if not targets:
+        return {}
+    selected = {symbol for symbol, _ in targets}
+    securities = {row["symbol"]: row["exchange"] for row in manifest["stock_pool"]["securities"] if row["symbol"] in selected}
+    _, observed, _ = _source_observations(securities, [Evidence(sources[key], payload) for key, payload in payloads.items()
+        if sources[key].get("request", {}).get("symbol") in selected])
+    result = {}
+    for (symbol, day), raw in targets.items():
+        entries = observed.get((symbol, day), [])
+        try:
+            if set(entry.id for entry in entries) - set(raw["evidence_ids"]):
+                continue
+            if _consensus(entries, "risk_warning") is not True:
+                continue
+            status = _status(entries, day)[0]
+            candidates = _quote_candidates(entries)
+            if status not in (None, "trading") or (status is None and not any(
+                entry.row.get("status") == "trading" for entry, _ in candidates
+            )):
+                continue
+            source, quote = _choose_quote(candidates, status)
+            actual = _quote_availability(source, day)
+            availability = max((_quote_availability(entry, day) for entry, _ in candidates), key=_stamp)
+            selection = {**raw, "trading_status": "trading", "close": float(quote["close"]),
+                         "close_available_at": actual, "open_source": {"source": source.item.metadata["source"], "evidence_id": source.id}}
+            assumed = personal_daily_close_assumption(selection, sources, date_only_ids)
+            result[symbol, day] = {"personal_selection_reason": "risk_warning_ordinary_rule_unsupported",
+                "personal_valuation_open": float(quote["open"]), "personal_valuation_close": float(quote["close"]),
+                "personal_valuation_available_at": assumed or availability,
+                "personal_valuation_source_available_at": actual,
+                "personal_valuation_source": selection["open_source"]}
+        except (ValueError, InvalidOperation):
+            continue
+    return result
+
+
 def _open_conflict(candidates: list[tuple[Observation, dict]]) -> dict:
     entries = [
         {"source": source.item.metadata["source"], "evidence_id": source.id, "open": float(quote["open"])}

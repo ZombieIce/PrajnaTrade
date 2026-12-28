@@ -87,11 +87,31 @@ accounting. The report counts price assumptions and suspension bridges
 separately. A common range is the intersection for the selected fixed list,
 not historical membership or independent proof of an index's composition.
 
+`personal_stock_research_coverage.daily_stock_scope` reports each original
+calendar date independently: proven candidate members, exclusion reasons,
+retrospective open-price evidence, close-mark evidence and confirmed no-trade
+sessions. These counts are not orders or tested portfolio NAVs. The original
+all-member common ranges remain a separate diagnostic, not a limit on a
+variable-membership strategy. A known risk-warning trading row with reconciled
+positive-volume unadjusted prices may have separate mark-only evidence even
+when the ordinary trading rules are unsupported; it still cannot be selected
+or matched using those unsupported rules.
+
 For local Python research, `prajnatrade.stock_personal_history.replay_personal_stock_history`
 accepts the same pinned Data root/build, selected symbols, session start/end,
 warmup and existing strategy callable. It uses the existing after-close
 observation selection, stock lot matching and valuation loop; only the
 selected interval and symbols are passed to the strategy and account loop.
+Default `selection="daily"` exposes eligible members and per-symbol history
+windows to the strategy, with the full held book retained. Strategies that
+require all names on common observation dates explicitly use `selection="common"`.
+Targets omitted due to a daily restriction are not liquidation instructions.
+Each order is validated again at the next open, retaining restricted positions
+and cash; independent cash-amount orders may continue when the total equity
+basis is unknown. A held confirmed suspension can carry an evidenced previous
+close only with reconciled actions, not invent a trading price. A risk-warning
+mark never restores trading eligibility. Unknown held valuations remain NAV
+gaps. There is no next-session trade constructed for the final date.
 An engineering replay is not a formal strategy experiment. The returned
 result is marked personal history, does not provide a sealed Snapshot or
 formal Discovery receipt, and cannot qualify Validation or Shadow. The

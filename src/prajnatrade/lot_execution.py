@@ -392,6 +392,8 @@ def match_open_lot_day(
     stock_lots: StockLots | None = None,
     purpose_orders: Mapping[str, Mapping[str, Any]] | None = None,
     sale_withholding: Callable[[dict, Sequence[dict]], float] | None = None,
+    order_scope: Sequence[str] | None = None,
+    opening_marks: Mapping[str, float] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], float, dict[str, float], dict[str, float]]:
     """Match target weights or amount instructions at actual open with whole-lot rounding.
 
@@ -431,22 +433,35 @@ def match_open_lot_day(
         for symbol in ordered_symbols
         if weights.get(symbol, 0.0) > _EPSILON or new_shares[symbol] > _EPSILON or symbol in fixed_map
     ]
+    if order_scope is not None:
+        scope = set(order_scope)
+        if not scope <= set(ordered_symbols):
+            raise ValueError("Order scope includes unknown stocks.")
+        required = [symbol for symbol in required if symbol in scope]
+    equity_prices = {symbol: open_prices.get(symbol) for symbol in ordered_symbols}
+    for symbol, price in (opening_marks or {}).items():
+        if symbol not in equity_prices or not math.isfinite(price) or price <= 0.0:
+            raise ValueError("Invalid valuation-only opening mark.")
+        if equity_prices[symbol] is None:
+            equity_prices[symbol] = price
     unfilled_reasons: dict[str, str] = {
-        symbol: classify_unfilled_reason(raw_bars.get((day, symbol)))
+        symbol: ((raw_bars.get((day, symbol)) or {})["personal_feature_gap"][0]
+                 if order_scope is not None and (raw_bars.get((day, symbol)) or {}).get("personal_feature_gap")
+                 else classify_unfilled_reason(raw_bars.get((day, symbol))))
         for symbol in required
         if open_prices.get(symbol) is None
     }
     equity_unknown = any(
-        new_shares[symbol] > _EPSILON and open_prices.get(symbol) is None
+        new_shares[symbol] > _EPSILON and equity_prices.get(symbol) is None
         for symbol in ordered_symbols
     )
 
     open_equity: float | None = None
     if not equity_unknown:
         open_equity = current_cash + math.fsum(
-            new_shares[symbol] * float(open_prices[symbol])
+            new_shares[symbol] * float(equity_prices[symbol])
             for symbol in ordered_symbols
-            if new_shares[symbol] > _EPSILON and open_prices.get(symbol) is not None
+            if new_shares[symbol] > _EPSILON and equity_prices.get(symbol) is not None
         )
 
     sell_quantities: dict[str, float] = {}
@@ -807,6 +822,12 @@ def match_open_lot_day(
     cash_constrained = any(
         order["reason"] == "cash_constrained" for order in lot_orders
     )
+    if order_scope is not None:
+        for symbol in signal.get("blocked_target_symbols", []):
+            if symbol in ordered_symbols and symbol not in order_scope:
+                unfilled.append({"symbol": symbol, "reason": "excluded_at_decision",
+                                 "target_executable_lots": None, "actual_filled_lots": 0.0,
+                                 "shortfall_lots": None})
     batch_complete = not unfilled
     amount_order_partial = bool(purpose_orders) and any(
         order["status"] == "partially_filled" for order in lot_orders
@@ -830,6 +851,8 @@ def match_open_lot_day(
         "funded_buy_symbols": funded_buy_symbols if sell_funded_buy else [],
     }
     attempt = {
+        **({"order_scope": list(order_scope), "valuation_only_opening_marks": dict(opening_marks or {})}
+           if order_scope is not None else {}),
         "signal_date": signal.get("date", day),
         "date": day,
         "purpose": signal.get("purpose", "rebalance"),
