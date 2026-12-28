@@ -445,10 +445,10 @@ def _compose(roots, plan, before_read, *, members=None, bind_members=False):
     gaps = _holes(plan, pins, closed)
     headers = {pin.version: pin.meta for pin in pins}
     evidence = evidence_receipts(roots.data, plan, headers, before_read)
-    bind_members = bind_members and any(member_source(meta) for meta in headers.values())
-    if bind_members:
-        if not _personal(plan):
-            raise ETFHandoffError("Expected a personal ETF field handoff")
+    compact = any(member_source(meta) for meta in headers.values())
+    if compact and not _personal(plan):
+        raise ETFHandoffError("Expected a personal ETF field handoff")
+    if compact and bind_members:
         members = {}
     refs = {ref["version_id"]: ref for ref in plan.get("field_references", [])}
     shards, calendar, identities, field_summaries = [], {d.isoformat(): [] for d in closed}, {}, []
@@ -543,7 +543,7 @@ def _compose(roots, plan, before_read, *, members=None, bind_members=False):
                 "recovery": "Verify missing prices independently and preview a new set of authorized versions"}
     result = {**context, "status": "recorded", "plan": plan, "plan_id": digest(plan),
               "calendar_sha256": digest(calendar), "shards": shards}
-    if bind_members:
+    if compact and bind_members:
         from prajna_core.data.etf_layout_component import supported_target
         from prajna_core.data.etf_members import publish
 

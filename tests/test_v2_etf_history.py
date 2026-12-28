@@ -1193,6 +1193,40 @@ def test_precision_storage_backup_requires_original_acquisition_lineage(tmp_path
     assert "Backup snapshot SHA-256 mismatch" not in refused["error"] and not target.exists()
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_plain_handoff_preview_and_execute_agree_on_member_requirements(tmp_path, capsys, transfers, monkeypatch, legacy):
+    from prajna_core.contracts.schema import digest
+    from prajna_core.data.market_versions import read_pack_receipt
+
+    if legacy:
+        legacy_daily(monkeypatch)
+    result = history(tmp_path, capsys, "--execute", "--personal-research")
+    root = tmp_path / "PrajnaData"
+    release = read_pack_receipt(root, result["etf_handoff_version"])
+    assert not release.get("precision_warnings") and release["coverage_status"] == "complete"
+    versions = release["plan"]["versions"]
+    archive = "baostock-personal-daily-v1"
+    plan = {"scope": "etf_input_handoff_v1", "etf_symbols": FUNDS, "interval": {"start": START, "end": END},
+            "data_kind": "real", "archive_reference": archive, "approval_scope": "verified_observation_references_only",
+            "versions": versions}
+    args = ("init-packs", "--publish-etf", *versions, "--start", START, "--end", END, "--archive-reference", archive,
+            "--etf-symbols", *FUNDS, "--expect-data-kind", "real")
+    def inventory():
+        return {p.relative_to(root): (p.stat().st_ino, p.stat().st_mtime_ns) for p in root.rglob("*") if p.is_file()}
+
+    before = inventory()
+    preview = data_report(tmp_path, capsys, *args, "--preview", code=0 if legacy else 2)
+    assert inventory() == before
+    confirmed = data_report(tmp_path, capsys, *args, "--execute", "--confirm-private-archive", digest(plan),
+                            code=0 if legacy else 2)
+    if legacy:
+        assert preview["plan"] == confirmed["plan"] == plan
+        assert confirmed["status"] == "recorded" and "member_indexes" not in confirmed
+    else:
+        assert preview["error"] == confirmed["error"]
+        assert inventory() == before
+
+
 def test_precision_replay_cannot_substitute_a_different_receipt_for_same_shard(tmp_path, capsys, transfers, monkeypatch):
     from prajna_core.data import acquisition, market_versions
 
