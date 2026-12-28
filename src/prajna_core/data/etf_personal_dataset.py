@@ -542,7 +542,6 @@ class _PinnedSource(_RegisteredSource):
     deadline: datetime | None
     run: _RunReadContext | None = None
     parent_freeze_digest: str | None = None
-    supply_indexes: tuple[tuple[str, str], ...] = ()
 
     def check_rights(self):
         require_current_evidence(self.deadline)
@@ -650,11 +649,7 @@ def _load_source(roots, name, *, version=None, key=None, withdrawn=False, confir
         shared = shared_native_cycle_records(lake, confirming=confirming)
         _, original = _verified_independent_schedule(source, shared, daily_records(lake))
         parent = _frozen_parent(shared, original.body["source_version_id"])
-        # Keep only immutable index ids authenticated by this exact supplying
-        # receipt. Admission and every physical read still check the live binding.
-        pins = original.stored.get("member_indexes")
-        selected = _independent_original_pins(original, request.symbols) if pins is not None else {}
-        source = replace(source, parent_freeze_digest=digest(parent), supply_indexes=tuple(selected.items()))
+        source = replace(source, parent_freeze_digest=digest(parent))
     if not withdrawn:
         source.checkpoint()
     return source
@@ -1493,8 +1488,6 @@ class PersonalDatasetView:
             pins = frozen
         elif "member_indexes" in report:
             pins = report["member_indexes"]
-        elif source.supply_indexes:
-            pins = dict(source.supply_indexes)
         elif source.request.independent_history is not None:
             data = source.request.roots.data
             lake = market_lake(data)

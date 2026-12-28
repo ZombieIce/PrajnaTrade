@@ -51,7 +51,9 @@ def _scoped_projection_reads(data, parent_version, symbol, selected_days, compac
                               if part["table"] == "daily" and part["date"] in (earlier or selected_days))
     pins = dict.fromkeys((frozen or release.get("member_indexes", {})).values(), selected_days)
     if earlier and compact:
-        pins.update(dict.fromkeys(release["member_indexes"].values(), earlier))
+        # The native writer can bind both logical ranges to the same index.
+        for pin in release["member_indexes"].values():
+            pins[pin] = set(pins.get(pin, ())).union(earlier)
     for pin, allowed_days in pins.items():
         index = json.loads((lake / "etf_indexes" / pin[:2] / pin).read_bytes())
         path = lake / "etf_members" / index["file"][:2] / (index["file"] + ".parquet")
@@ -61,7 +63,7 @@ def _scoped_projection_reads(data, parent_version, symbol, selected_days, compac
             spans.update(tuple(index["locations"][day][field][:2])
                          for day in allowed_days for field in ("close", "available_at"))
         members[info.st_dev, info.st_ino] = sorted(spans)
-    read = {"partitions": set(), "member": 0, "files": set()}
+    read = {"partitions": set(), "member": 0, "files": set(), "footers": []}
     original_open, original_pread = Path.open, os.pread
 
     def guard_open(path, *args, **kwargs):
@@ -86,6 +88,8 @@ def _scoped_projection_reads(data, parent_version, symbol, selected_days, compac
                 if position >= end:
                     break
             assert position == end, "unexpected original member bytes"
+            if end == stat.st_size:
+                read["footers"].append((stat.st_dev, stat.st_ino))
             read["member"] += 1
             read["files"].add((stat.st_dev, stat.st_ino))
         return original_pread(fd, size, offset)
@@ -142,7 +146,9 @@ def _check_earlier_prefix(roots, parent, view, days, monkeypatch):
     with _scoped_projection_reads(roots.data, parent, "510880", {days[7]}, True, monkeypatch,
                                   frozen=pins, earlier={days[6]}) as (reads, _):
         expected = view.portfolio_projection(expected_layout="member_file+frozen_columns", **selection)
-        assert len(reads["files"]) == 2 and not reads["partitions"]
+        source_pin = read_pack_receipt(roots.data, parent)["member_indexes"]["510880"]
+        assert len(reads["files"]) == len({source_pin, pins["510880"]})
+        assert len(reads["footers"]) == 2 and not reads["partitions"]
         assert view.member_observations(**selection) == expected["observations"]
     assert [row["session"] for row in expected["observations"]] == days[6:8]
     # Exercise the same admitted daily archive as a pre-member publication.
@@ -333,7 +339,7 @@ def test_independent_history_preview_reuses_only_authorized_metadata(tmp_path, c
     roots = resolve_workspace(workspace)
     with _scoped_projection_reads(roots.data, parent, "510880", set(days[7:9]), compact, monkeypatch) as (reads, allowed):
         with etf_personal_dataset.open_personal_discovery(roots, "five-register", version_id=child_cut["dataset_id"]) as view:
-            # Current ordinary sources retain both native dated partitions and a member layout.
+            # Only the explicit legacy fixture retains both daily partitions and a member file.
             # The normal research portfolio chooses members, but the verified generic projection
             # may still read native dated partitions when the source is not compact.
             assert view.portfolio_layout() == "member_file"
