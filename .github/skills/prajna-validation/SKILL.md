@@ -68,6 +68,12 @@ After authorization, a retry may adjust just the operator budget with
 authorization ID. Never allocate another use to work around an overrun.
 See [worker budgets](../../../docs/contracts/strategy-compute.md#one-restricted-process-per-independent-replay).
 
+For a personal named ETF candidate, use the same `report --receipt` command
+to view the saved result. It checks current source registrations and the
+original freeze without opening market payloads or recording a use.
+A report view cannot establish that the archive is replayable. Retrying
+the run requires the original source and grant checks.
+
 ### Repeated uses and Human Admission
 
 Before a new observed run, inspect the operator history:

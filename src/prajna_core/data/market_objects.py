@@ -3,6 +3,7 @@
 import json
 import os
 import stat
+from hashlib import sha256
 from pathlib import Path
 
 from prajna_core.adapters import legacy_v1
@@ -74,13 +75,39 @@ def _object(lake: Path, key: str) -> Path:
     return path
 
 
+def file_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns,
+            info.st_uid, info.st_mode, info.st_nlink)
+
+
+def read_pinned_market_object(lake, group, fingerprint, pin):
+    """Compare the opened file itself before accessing a physically bound object."""
+    def check(info):
+        if file_identity(info) != tuple(pin):
+            raise ValueError("Market object physical binding changed")
+
+    target = _object(lake, _key(group, fingerprint))
+    descriptor = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(descriptor)
+        check(info)
+        raw = stream.read(info.st_size)
+        check(os.fstat(descriptor))
+        check(target.lstat())
+    if len(raw) != info.st_size or sha256(raw).hexdigest() != fingerprint:
+        raise ValueError("Market object digest mismatch")
+    return raw
+
+
 def _checked(lake: Path, group: str, fingerprint: str) -> bytes:
     target = _object(lake, _key(group, fingerprint))
     return legacy_v1.checked_bytes(target, fingerprint, group)
 
 
-def _version_header(lake: Path, version_id: str) -> dict:
-    manifest = json.loads(_checked(lake, "daily_versions", version_id))
+def _version_header(lake: Path, version_id: str, *, pin=None) -> dict:
+    raw = (_checked(lake, "daily_versions", version_id) if pin is None
+           else read_pinned_market_object(lake, "daily_versions", version_id, pin))
+    manifest = json.loads(raw)
     if (not isinstance(manifest, dict) or manifest.get("scope") != "market_data_version"
             or manifest.get("schema") not in {"cn-daily-v1", "cn-fields-v1"}):
         raise ValueError("Expected a daily market data version")
@@ -92,9 +119,10 @@ def read_version_header(data_root: Path, version_id: str) -> dict:
     return _version_header(market_lake(data_root), version_id)
 
 
-def read_daily_version_header(data_root: Path, version_id: str) -> dict:
+def read_daily_version_header(data_root: Path, version_id: str, *, pin=None) -> dict:
     """Read only daily metadata for authorization; never read a bound payload."""
-    manifest = read_version_header(data_root, version_id)
+    manifest = (_version_header(market_lake(data_root), version_id, pin=pin) if pin is not None
+                else read_version_header(data_root, version_id))
     if manifest["schema"] != "cn-daily-v1" or {"share_approval_id", "share_directory_version"} & manifest.keys():
         raise ValueError("Expected a daily market data version")
     return manifest
@@ -106,8 +134,11 @@ def archived_pack(data_root: Path, package_sha256: str) -> bytes | None:
     return legacy_v1.checked_bytes(path, package_sha256, "pack source") if path.exists() else None
 
 
-def read_pack_receipt(data_root: Path, receipt_id: str) -> dict:
-    return json.loads(_checked(market_lake(data_root), "pack_receipts", receipt_id))
+def read_pack_receipt(data_root: Path, receipt_id: str, *, pin=None) -> dict:
+    lake = market_lake(data_root)
+    raw = (_checked(lake, "pack_receipts", receipt_id) if pin is None
+           else read_pinned_market_object(lake, "pack_receipts", receipt_id, pin))
+    return json.loads(raw)
 
 
 market_object = _object

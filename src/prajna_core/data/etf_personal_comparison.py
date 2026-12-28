@@ -53,7 +53,8 @@ def restore_personal_trial(roots, view, meta, selection, binding, run):
     expected.update(warmup=warm, dev_calendar=dev, dataset=meta["dataset_name"], symbols=selection["symbols"], run_name=run,
                     frozen_warmup=meta["warmup"], frozen_development=meta["dev_calendar"],
                     development=dev, score_start=dev[0])
-    if any(row.get(k) != v for k, v in expected.items()):
+    if (row.get("in_sample") is not meta.get("in_sample")
+            or any(row.get(k) != v for k, v in expected.items())):
         raise reports.IncompatibleTrials("ETF trial no longer matches its verified named dataset or scoring dates.")
     return row
 

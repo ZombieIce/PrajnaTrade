@@ -96,21 +96,21 @@ def _date_split(days, discovery_end, holdout_years):
 
 
 def plan_split(days, required, *, warmup, evidence, inherited_validation=None,
-               discovery_end=None, holdout_years=None, discovery_percent=None):
+               discovery_end=None, holdout_years=None, discovery_percent=None, explore=False):
     """Plan a new split using only verified dates and evidence up to the first common anchor.
 
     Choose at most one: inclusive Discovery end (previous session on holidays),
     trailing calendar years from the last verified session (anniversary included in
     Discovery, February 29 clips to February 28), or integer Discovery percentage
     floored after the actual warmup. Default is the original 70/30; a referenced
-    boundary is never resplit. A plan with no scoring or held-out session is partial.
+    boundary is never resplit. Only explicit in-sample exploration may omit a holdout.
     """
     if type(warmup) is not int or warmup < 0 or not required:
         raise ValueError("Invalid ETF cycle expected fields or warmup")
     controls = sum(value is not None for value in (discovery_end, holdout_years, discovery_percent))
-    if controls > 1:
+    if type(explore) is not bool or controls + explore > 1:
         raise ValueError("Choose just one ETF cycle split control")
-    if controls and inherited_validation is not None:
+    if (controls or explore) and inherited_validation is not None:
         raise ValueError("Cannot choose a new split for an inherited ETF boundary")
     if discovery_percent is not None and (type(discovery_percent) is not int or not 0 < discovery_percent < 100):
         raise ValueError("Discovery percentage must be an integer from 1 to 99")
@@ -158,6 +158,9 @@ def plan_split(days, required, *, warmup, evidence, inherited_validation=None,
         remainder = days[index:]
         if len(remainder) < 2:
             return {"status": "partial", "reason": "insufficient_post_anchor_sessions"}
+        if explore:
+            return {"status": "planned", "warmup": days[index - warmup:index],
+                    "development": remainder, "validation": []}
         if inherited_validation is not None:
             # Caller supplies only authenticated, jointly visible Discovery
             # sessions. Never split that shortened intersection a second time.

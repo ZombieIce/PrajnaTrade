@@ -10,6 +10,7 @@ from prajna_core.contracts.schema import digest
 from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE
 from prajna_core.data.etf_research_builds import materialize_native_etf_cells
 from prajna_core.data.etf_research_grants import ResearchBuildError
+from prajna_core.data.market_versions import member_source
 
 _FIELDS = ["etf_close", "etf_volume", "suspended"]
 _PRICE_FIELDS = ["etf_close", "suspended"]
@@ -98,8 +99,37 @@ class NativeETFVolumeDiscovery:
 
     def observations(self, **selection):
         narrowed, document, _, gaps, objects, refs, missing = self._plan(**selection)
-        values = materialize_native_etf_cells(self.field_access.roots.data, objects, self.checkpoint, "real",
+        compact = {v for v in {key[0] for key in objects} if member_source(self.field_access.headers[v])}
+        dated = {key: item for key, item in objects.items() if key[0] not in compact}
+        values = materialize_native_etf_cells(self.field_access.roots.data, dated, self.checkpoint, "real",
                                               volume_refs=refs, volume_gaps=missing)
+        if compact:
+            # The price grant alone cannot authorize volume. Require the signed
+            # volume cell from the same version, session and admitted close.
+            facts, _ = self.field_access.assess(narrowed)
+            qualified = self.field_access.eligible_objects([row for row in facts if row["field"] == "etf_volume"
+                                                           and row["version_id"] in compact])
+            selected = {}
+            for key, fields in objects.items():
+                if key[0] not in compact:
+                    continue
+                if key[2] == "status":
+                    selected[key] = fields
+                    continue
+                ref = refs[key]
+                symbol = ref["symbol"]
+                volume = qualified.get(key, {}).get(symbol, {}).get("volume")
+                if volume is None or volume["unit"] != "units" or volume["grade"] != "L3":
+                    raise ResearchBuildError("Missing signed ETF volume for the original authorized close")
+                selected[key] = {symbol: {**fields[symbol], "volume": volume}}
+            for row in self.field_access.materialize(selected, before_read=self.base.checkpoint):
+                if row["field"] == "etf_volume":
+                    ref = refs[row["version_id"], row["session"], "daily"]
+                    if type(row["value"]) is not int or not 0 < row["value"] < 2**63:
+                        raise ResearchBuildError("Invalid signed ETF volume")
+                    row = {**row, "volume_source": ref, "record_id": digest({
+                        "basis": _BASIS, **ref, "value_sha256": row["value_sha256"]})}
+                values.append(row)
         report = self.metadata
         self.checkpoint()
         return {"scope": "native_etf_discovery_projection_v1", "status": "completed", "data_kind": "real",

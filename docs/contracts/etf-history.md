@@ -6,12 +6,23 @@ only to the older study route.
 
 <a id="member-files-430-local-candidate"></a>
 
+## Incremental maintenance
+
+For a single offline `update-packs --etf-handoff` operation, each ordinary
+Minimal ETF shard undergoes one full static decode and quality assessment.
+On subsequent uses of the same version within that update, Data rechecks
+the native plan, source binding, raw capture, normalized package and each
+physical partition in order. It reuses only the audited facts for identical
+bytes. Changed or unavailable bytes block publication. The next command or
+job starts with no such results. This does not relax the distinct checks
+for member-only history, field handoffs or protected research reads.
+
 ## Member files and daily partitions
 
 See [the shared reading boundary](../architecture/v2-overview.md#named-etf-data-reuse).
 Reusing an existing layout does not change a frozen cut or grant permission
-for Validation or forward tracking. The single-writer rehearsal below has
-a narrower evidence scope than the supported reads.
+for Validation or forward tracking. The new personal writer has been exercised with isolated
+synthetic inputs. Existing installations and historical receipts are unchanged.
 
 Provider windows are acquisition units. At personal history publication Data
 joins verified daily and status rows by member and session, preserves capture
@@ -21,6 +32,16 @@ An immutable index pins the footer and column byte ranges by digest. The
 handoff receipt commits all member indexes last. Failed stages may leave
 unreferenced objects for idempotent retry. Corrections with changed content
 get new objects. Historical receipts without indexes retain their old reader.
+
+For an unchanged member during basket expansion or an offline precision
+correction, the ordinary writer considers a prior index only when the symbol,
+logical dates, source versions and field-evidence receipts match exactly.
+It checks the referenced bytes, index, schema, rows and clocks against the
+newly authenticated input before reusing that index. Missing or damaged
+references fail publication. Conflicting historical encodings, a different
+window or no earlier pin use the normal
+writer. No extra store or index scan is required. A changed member gets a
+complete immutable file, not a patch to its predecessor.
 
 An authorized `etf-history --execute --personal-research` hit on a complete
 original publication reuses verified source rows. For named intake retain
@@ -40,11 +61,13 @@ only adjacent authorized column chunks. It verifies each chunk independently.
 Darwin disables descriptor read-ahead and Linux requests random access.
 Application byte traces cannot establish device-level reads.
 
-### Independent format rehearsal
+### New personal ETF publications
 
-Only isolated tests select the candidate writer. No CLI option or environment
-variable enables it. The default still writes the daily partitions until the
-consumer and subset compatibility work is complete. No existing file is removed.
+The ordinary personal history writer uses member files without a switch.
+On supported hosts it uses the pinned native writer for contiguous columns.
+A missing or incompatible required component blocks publication. Other
+hosts use standard Parquet day row groups and can require more reads.
+The frozen reader accepts both arrangements. No existing file is removed.
 
 A single-symbol personal acquisition marked `etf_storage=personal_etf_member_v1`
 retains the original capture, normalized package, calendar and security metadata.
@@ -103,7 +126,8 @@ Identical encoded members share storage by digest. Different authorized
 dates, clocks or values can produce different files.
  Retry the same request after interruption. Existing daily files,
 receipts and cuts remain untouched. A bound reader rejects corruption.
-The independent single-write policy remains disabled by default.
+When original pins already reference continuous columns, a new frozen
+binding can reference those same files. Its visible window stays unchanged.
 The frozen reader neither runs this encoder nor requires it to be installed.
 Physical changes produce new index and receipt hashes. Keep prior receipts
 and freezes intact.

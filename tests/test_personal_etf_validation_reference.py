@@ -1,5 +1,7 @@
 """Operator-only parent freeze reference; no protected observation payloads."""
 
+from contextlib import ExitStack, contextmanager
+
 import pytest
 from test_v2_etf_history import transfers as transfers
 from test_workspace_setup import initialize
@@ -171,7 +173,220 @@ def test_invented_sdk_child_requires_explicit_parent_and_exact_source_members(tm
             assert reference["validation"] == original["validation"]
             assert reference["development"][-1] == original["development"][-1]
             assert len(reference["warmup"]) == len(original["warmup"]) == 2
+            _exercise_paired_checks(checkpoint, monkeypatch)
             checkpoint()
         with pytest.raises(ValueError, match="no longer open"):
             checkpoint()
+        from types import SimpleNamespace
+
+        from prajna_core.contracts.schema import digest
+        from prajna_core.data import etf_personal_dataset as datasets
+        from prajna_core.governance.named_validation import verify_named_report_view
+
+        with monkeypatch.context() as report:
+            report.setattr(datasets, "_load_source", lambda *a, **kw: pytest.fail("reopened original shards"))
+            # Both registrations are genuine and current. Substitute only the
+            # store return to isolate a cross-link between two verified values.
+            candidate = {
+                "execution_rules": {"validation_mode": "personal_validation"},
+                "runtime_identity": {"engine": "prajna-named-etf-validation-v1", "data_kind": "real",
+                                     "historical_runtime_status": "unknown",
+                                     "execution_provenance": "current_managed_installation_only"},
+                "split_identity": digest(reference),
+            }
+            bundle = {"candidate": candidate, "named_reference": reference}
+            store = SimpleNamespace(bundle=lambda identity: bundle)
+            verify_named_report_view(roots, store, digest(candidate))
+            bundle["named_reference"] = original
+            with pytest.raises(ValueError, match="frozen reference"):
+                verify_named_report_view(roots, store, digest(candidate))
+            for parent_ref in (None, {**original, "source_id": reference["source_id"]}):
+                changed = {k: v for k, v in reference.items() if k != "parent"}
+                if parent_ref:
+                    changed["parent"] = parent_ref
+                with pytest.raises(ValueError):
+                    datasets.verify_personal_validation_report(roots, changed)
+        with pytest.raises(ValueError, match="Changed paired Validation controls"):
+            with open_personal_validation_reference(roots, "child", version_id=child["dataset_id"],
+                                                    parent_dataset_name="parent",
+                                                    parent_version_id=parent["dataset_id"]) as (bound, current):
+                with _replace_parent(roots, bound):
+                    with pytest.raises(ValueError, match="Changed paired Validation controls"):
+                        current()
+        _check_last_binding(roots, reference, monkeypatch)
+        datasets.withdraw_personal_dataset_source(roots, "parent")
+        with pytest.raises(ValueError):
+            datasets.verify_personal_validation_report(roots, reference)
     assert len(transfers) == count
+
+
+def _exercise_paired_checks(checkpoint, monkeypatch):
+    from prajna_core.data import etf_personal_dataset as datasets
+
+    original = datasets._check_origin
+    observe = datasets._withdrawals
+    owner_lake = datasets.current_market_owner_and_lake
+    origins, scopes = [], []
+
+    def origin(*args, **kwargs):
+        origins.append(True)
+        return original(*args, **kwargs)
+
+    def withdrawals(request, record):
+        scopes.append(request.name)
+        return observe(request, record)
+
+    with monkeypatch.context() as probe:
+        probe.setattr(datasets, "_check_origin", origin)
+        probe.setattr(datasets, "_withdrawals", withdrawals)
+        checkpoint()
+        checkpoint()
+        assert len(origins) == 2
+        assert scopes == ["child", "parent"] * 2
+        probe.setattr(datasets, "current_market_owner_and_lake",
+                      lambda binding: ("0" * 64, owner_lake(binding)[1]))
+        with pytest.raises(ValueError):
+            checkpoint()
+
+    with monkeypatch.context() as probe:
+        deadlines = []
+
+        def expired(value):
+            deadlines.append(value)
+            if len(deadlines) == 2:
+                raise ValueError("parent expired")
+
+        probe.setattr(datasets, "require_current_evidence", expired)
+        with pytest.raises(ValueError, match="parent expired"):
+            checkpoint()
+
+
+@contextmanager
+def _replace_parent(roots, ref):
+    from prajna_core.data import etf_personal_dataset as datasets
+
+    path = roots.state_path.parent / datasets.PERSONAL_DATASET_RECORDS / f"source-{ref['parent']['source_id']}.json"
+    # A byte-identical replacement must not pass as the original physical file.
+    other = path.with_suffix(".staged")
+    other.write_bytes(path.read_bytes())
+    other.chmod(0o600)
+    backup = path.with_suffix(".held")
+    path.rename(backup)
+    try:
+        other.rename(path)
+        # The normal close also has to reject the changed physical binding.
+        yield
+    finally:
+        backup.replace(path)
+
+
+def _check_last_binding(roots, reference, monkeypatch):
+    from prajna_core.data import etf_personal_dataset as datasets
+
+    checked = datasets.PersonalDatasetView.checkpoint
+    committed, replaced = [], []
+    with ExitStack() as changes, monkeypatch.context() as probe:
+        def swap_after_child(view):
+            checked(view)
+            if not replaced:
+                changes.enter_context(_replace_parent(roots, reference))
+                replaced.append(True)
+
+        with pytest.raises(ValueError, match="Changed paired Validation controls"):
+            with datasets.open_personal_validation_reference_for_admission(
+                    roots, "child", version_id=reference["dataset_id"], parent_dataset_name="parent",
+                    parent_version_id=reference["parent"]["dataset_id"], finalize=lambda: committed.append(True)):
+                probe.setattr(datasets.PersonalDatasetView, "checkpoint", swap_after_child)
+    assert replaced and not committed
+
+
+@pytest.mark.parametrize("platform", [True], indirect=True)
+def test_independent_validation_keeps_supply_and_founding_controls(tmp_path, capsys, monkeypatch, platform, transfers):
+    from cli_helpers import data_report
+    from test_v2_etf_basket_continuity import THIRTEEN, invented_basket_history
+    from test_v2_etf_builds import no_payload
+    from test_v2_etf_history import history
+
+    from prajna_core.data import etf_personal_dataset as datasets
+    from prajna_core.workspace.roots import resolve_workspace
+
+    ws = tmp_path / "managed"
+    assert initialize(ws, platform).returncode == 0
+    roots = resolve_workspace(ws)
+    start, cut, end = "2025-01-06", "2025-07-11", "2025-07-18"
+    invented_basket_history(transfers, listed=start)
+
+    def register(name, size, *args):
+        return history(ws, capsys, "--personal-research", "--dataset", name, "--symbols", *THIRTEEN[:size],
+                       *args, start=start, end=end)
+
+    def freeze(name, version):
+        args = ("etf-dataset", "--name", name, "--source-version", version,
+                "--warmup", "120", "--discovery-end", cut)
+        plan = data_report(ws, capsys, *args)
+        return data_report(ws, capsys, *args, "--confirm", plan["preview_id"])["dataset_id"]
+
+    founding = freeze("founding", register("founding", 4, "--execute")["etf_handoff_version"])
+    archive = register("archive", 3, "--execute")
+    freeze("archive", archive["etf_handoff_version"])
+    opts = ("--independent-history", "--version", archive["etf_handoff_version"])
+    preview = register("child", 2, "--preview", *opts)
+    source = register("child", 2, "--offline", *opts, "--confirm-independent-history", preview["preview_id"])
+    child = freeze("child", source["source_version_id"])
+    sample, withdraw = datasets._check_origin, datasets._withdrawals
+    samples, scopes = [], []
+
+    def observed(*args, **kwargs):
+        samples.append(True)
+        return sample(*args, **kwargs)
+
+    def withdrawals(request, record):
+        scopes.append(request.name)
+        return withdraw(request, record)
+
+    supply = archive["dataset_source"]["source_id"]
+    path = roots.state_path.parent / datasets.PERSONAL_DATASET_RECORDS / f"source-{supply}.json"
+    read = datasets.read_local_packet
+    reads = []
+
+    def packet(target, *args, **kwargs):
+        if target == path:
+            reads.append(True)
+        return read(target, *args, **kwargs)
+
+    with no_payload(monkeypatch), pytest.raises(ValueError, match="Validation controls"):
+        with datasets.open_personal_validation_reference(
+                roots, "child", version_id=child, parent_dataset_name="founding",
+                parent_version_id=founding) as (ref, current):
+            assert supply not in {ref["source_id"], ref["parent"]["source_id"]}
+            with monkeypatch.context() as probe:
+                probe.setattr(datasets, "_check_origin", observed)
+                probe.setattr(datasets, "_withdrawals", withdrawals)
+                probe.setattr(datasets, "read_local_packet", packet)
+                current()
+                assert len(reads) == 1
+                current()
+                assert len(reads) == len(samples) == 2
+                assert scopes == ["child", "founding"] * 2
+            with _replace_parent(roots, {"parent": {"source_id": supply}}):
+                with pytest.raises(ValueError, match="Validation controls"):
+                    current()
+
+    # Alter only the file, so the common directory pin cannot detect
+    # the change. Restoring the bytes must still fail the supplier pin.
+    changed = "Changed independent Validation controls"
+    with no_payload(monkeypatch), pytest.raises(ValueError, match=changed):
+        with datasets.open_personal_validation_reference(
+                roots, "child", version_id=child, parent_dataset_name="founding",
+                parent_version_id=founding) as (_, current):
+            directory_time = path.parent.stat().st_ctime_ns
+            saved = path.read_bytes()
+            try:
+                path.write_bytes(saved + b" ")
+                with pytest.raises(ValueError, match=changed):
+                    current()
+            finally:
+                path.write_bytes(saved)
+            assert path.parent.stat().st_ctime_ns == directory_time
+            with pytest.raises(ValueError, match=changed):
+                current()

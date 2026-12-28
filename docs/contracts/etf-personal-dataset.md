@@ -38,7 +38,12 @@ verification still requires an exact match.
    transfer; the intake and initial freeze are distinct.
 2. Use `prajna-data etf-dataset --name NAME --warmup N` with exactly one
    `--discovery-end YYYY-MM-DD`, `--holdout-years N`, or
-   `--discovery-percent P` (including 70). Check the actual visible
+   `--discovery-percent P` (including 70). A new family may instead explicitly
+   select `--explore` for in-sample use of already available history. This
+   selection reserves no new Validation dates. It cannot remove an existing
+   boundary or authorize Validation evidence. The confirmed choice, warmup
+   and Development dates are bound to the cycle. Factor and Discovery results
+   carry `in_sample: true` and the actual interval used. Check the actual visible
    warmup/Development window and its available name and source version.
    Repeat the exact choice with `--confirm PREVIEW_ID` after the operator
    confirms it. A short/no-anchor window that cannot form a usable cut
@@ -84,7 +89,8 @@ freeze. A new preview still computes missing windows from verified custody.
 The first confirmed personal dataset fixes one protective boundary for the
 physical lake. Another independently registered, authorized basket can inherit
 that boundary: repeat the normal `etf-dataset --name OTHER --warmup N
---discovery-end DATE` preview/confirmation flow. Use the founding cutoff (or
+--discovery-end DATE` preview/confirmation flow. For an in-sample family,
+inherit `--explore` with the same effective end. Otherwise use the founding cutoff (or
 its actual last Discovery session if the first split used a percentage or
 holdout years). Do not calculate a second 70/30 split. Every basket must use
 the same warmup count, original archive interval and exact archived versions
@@ -153,6 +159,59 @@ contract: a caller that stages while valid, exits that scope and then
 manually commits may retain a usage record; the primitives do not claim
 to prevent such unsupported commits. Use the managed operator path.
 
+For personal named Validation, `report --receipt` verifies the stored
+receipt, candidate and current Data registrations under the original
+source locks. The exact child and original parent, Builds, cut, owner,
+withdrawals and deadlines must still match. Viewing issues no read
+authority and makes no claim about replayability of archived market
+payloads. A run retry and publication still use full source custody.
+
+One named run may cross multiple source locks and authorization transactions.
+Each admission still reads the committed handoff, current source manifests,
+content-addressed receipts and Build. A matching receipt, field evidence id,
+version, purpose and source envelope allow reuse of the authenticated readback
+time and earliest deadline. Check both against the current clock. A new
+command verifies the evidence again. The original field summary is derived
+from those same authenticated cells. Publication still compares independently
+reconstructed cells against their contract.
+
+A previously verified Development assessment is identified by the lake,
+source and complete frozen record. Independent historical coverage uses
+the exact selected members, fields, cutoff and original calendar. Recheck
+the registration, shared protection and Build at every admission. Never
+use either result to authorize or assess the Validation window.
+
+The common Data reader identifies complete partitions and their digests
+together. For an authorized Validation price projection, prepare the selected
+members and columns in memory under one live check. Check again immediately
+before every manifest read, before every price or status read, and after
+verifying its decoded cells. The supplemental volume path keeps its own
+source and column checks. Any failure aborts the projection.
+
+During one replay, a fresh database read may reuse identity verification
+only for the exact same candidate key, fingerprint and serialized bundle.
+Grant, use, revocation, owner and completion checks remain live. The
+restricted reader indexes each admitted daily version once per projection
+and rechecks manifest bytes for every dated object. For member sources the
+reader binds the original supply receipt and member indexes. It checks the
+physical handle before each positional read, verifies the footer and every
+admitted chunk digest, and compares values and capture times to field facts.
+Mixed archives must satisfy each declared format independently. Development columns cannot
+supply the protected interval.
+
+A direct child and its original parent under the same locks may share
+one current origin observation per checkpoint only if both have the same
+workspace, owner, lake and source kind. Each still checks its own deadline,
+withdrawal scope and source bytes. The directory, origin and two file
+bindings are compared with admission at every check. Changed bindings
+reject the read. For independent histories the supplying registration may differ
+from the founding freeze. The original schedule, supplier and exact parent
+freeze must first pass full admission. Each checkpoint also reopens that
+supplier and compares the registered bytes and physical binding. Missing
+proof of eligibility retains the individual checks. Layout-specific views
+also retain individual checks. Full source checks still apply at admission
+and before transaction commit.
+
 The real simulation admission and Shadow Data and account permissions
 continue to require separate approval. Prior usage remains unknown where
 unrecorded; passing invented fixtures is not real data or deployment
@@ -160,7 +219,15 @@ acceptance.
 
 ### Whole-window price Discovery on committed frozen columns
 
-Preview and execution acquire separate leases and verify the current owner,
+For ordinary price Discovery on one uniquely resolved, already frozen dataset,
+use `prajna-discovery etf run --dataset NAME --strategy ID --run NEW_RUN`.
+The execution view opens once and supplies the plan, projection and three
+independently calculated ledgers. The receipt retains the plan ID. An explicit
+`--preview-id` must match even when its value is empty. Never discard a stale
+ID and retry. Grant runs, dividend modes and Validation evidence still require
+a preview ID. Intake and first-cut confirmations are unchanged.
+
+An optional preview and a subsequent run acquire separate leases. Each verifies the current owner,
 installation lineage, source and parent headers, registration, withdrawals,
 deadline and protected boundary. No lease or permission crosses confirmation.
 For a real-source named freeze with matching layout link and commitment, the
@@ -170,6 +237,13 @@ frozen evidence identity permit a metadata-only preview. Execution rederives
 the full facts, checks the frozen binding and reuses those facts only for the
 identical selection within that lease. Actual reads still check the authorized
 ranges, times and integrity. Each scoring window has its own assessment.
+
+An independent history binds the sorted evidence digest at intake. A price
+view verifies that digest on admission. Later lookups of the original member
+layout in that same lease reuse only this verified digest for the exact
+source, full selection and calendar. They recheck the parent, Build, current
+rights and protected dates. The projection retains its own evidence order.
+No result or permission is reused by a later command.
 
 For an existing strategy without extra requirements, only the in-memory
 calculation inside each of the three accounts can use narrower checks.
@@ -186,7 +260,7 @@ This does not grant Validation, change dividend handling or rewrite prior runs.
 
 ### Run a new strategy on part of a frozen dataset
 
-For `prajna-discovery etf preview` and its confirming `run`, use the same
+For a direct `run` or a matching `preview` and `run` pair, use
 `--dataset NAME --score-start YYYY-MM-DD --score-end YYYY-MM-DD`. Both dates
 must be distinct, ordered, inclusive sessions on **that dataset’s** frozen
 Development calendar. No snapping to a neighboring trading day and no
@@ -199,8 +273,8 @@ with a previous mark is not a new price or execution opportunity.
 The candidate and both controls start with the configured cash and zero
 positions, not the holdings at the same date of a prior run. Lots, fees,
 execution and dividend policies stay unchanged. The receipt identifies the
-parent frozen version, the selected sessions and the starting rule. Change a
-bound and obtain a new preview ID; use a fresh run name. Omitting both dates
+parent frozen version, the selected sessions and the starting rule. Use a fresh
+run name and, if confirming a preview, an ID for the exact bounds. Omitting both dates
 keeps the original full-dataset operation and its existing receipts. This
 method neither re-cuts data nor restores an old research grant. A requested
 strict dividend result still needs strict evidence for the actual dates.
@@ -212,8 +286,18 @@ costs for each ledger. It is not acceptance of a real strategy or data window.
 
 In a new session in the same managed workspace, use
 `prajna-discovery etf resume --dataset NAME [--run RUN]`. This is a
-read-only operation, not another trial. Keep the same dataset and strategy
-when changing parameters, preview again, and choose a fresh run name.
+read-only lookup. The command checks workspace ownership, current source
+registrations including the independent parent, withdrawals, expiry, frozen
+scope, Build and receipt integrity. It can display an intact saved result
+without opening market inputs or running a strategy. An earlier workspace
+registration is flagged on stderr. This does not certify the original runtime
+or the current condition of the underlying prices.
+
+Add `--verify-inputs` to repeat the original source metadata and field
+evidence checks. This neither scans every price nor runs a trial. Ordinary
+lookup and detailed verification both reject unavailable viewing permission
+and damaged results. To recalculate, use `run` and a fresh run name. Preview
+is optional for ordinary named price studies.
 Compare two parameter variants within a basket using
 `etf compare --dataset NAME --run RUN_A RUN_B`. Compare **different**
 named baskets using repeated `--dataset-run NAME/RUN` and, optionally,
@@ -241,3 +325,27 @@ first source failure still stops the command, leaving completed windows
 available for a later authorized continuation. Reported source counts exclude
 borrowed components. No new session reuse, retries, retention permission,
 market-data publication, or access for Discovery workers is introduced.
+
+### Ordinary dashboard price sample
+
+In the dashboard integration candidate, select the existing fixed-basket
+personal history by name with the ordinary paired sample. Use the original
+private example directory outside the research workspace.
+
+```sh
+prajna-shadow dashboard --tracking --serve --follow-published --workspace "$WORKSPACE" --dataset "$NAME" --price-sample "$EXAMPLE"
+```
+
+The name must resolve to one directly registered personal member publication
+with an explicit in-sample cut and no protected sessions. The legacy ordinary
+archive retains its own version, receipt and archive reference. Do not combine
+these selectors. The current scope is the fixed example's first month.
+The example uses initial sample lots and cash, never assumed opening fills.
+Only previously closed sessions can advance the example. Extensions must
+preserve all prior source references and calendar dates under the same name,
+start date and members. A closed weekend adds no marks. Only the original
+month's sessions may enter either ledger from a batch that crosses a month.
+Corrected or withdrawn sources require review. A quote never releases data
+rights or authorizes a trade. Recheck rights after public quote refresh and
+before each journal append. This is independent of any formal account,
+forward decision or Validation permission.

@@ -1202,7 +1202,7 @@ installed and `uv` available. Never point these commands at a research workspace
   exposes a generic intake error on unsupported platforms, not a specific repair diagnosis.
 * **Native writer acceptance** (macOS 26+ arm64, CPython 3.12, matching Arrow):
   `python -m pytest -q tests/test_layout_install.py tests/test_etf_layout_binding.py tests/test_etf_upgrade_layout.py tests/acceptance_etf_layout_native.py`.
-  The final file explicitly enables the candidate writer only in its own test process.
+  The final file checks the native layout on the supported host.
   Its two cases exercise contiguous range reads, integrity and recovery without a
   second transfer. Calling it on an unsupported host fails; that is not a native pass.
 * **Installed lock/withdrawal acceptance**:

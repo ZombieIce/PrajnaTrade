@@ -262,6 +262,9 @@ def test_frozen_personal_dataset_issues_only_development_and_checks_source_withd
                        *THIRTEEN, start="2024-04-15", end="2024-04-26")
     with monkeypatch.context() as prior:
         if legacy:
+            from test_v2_etf_history import legacy_daily
+
+            legacy_daily(prior)
             archive = etf_handoff.archive_pack_receipt
 
             def original(root, report):
@@ -269,7 +272,6 @@ def test_frozen_personal_dataset_issues_only_development_and_checks_source_withd
                 return archive(root, report)
 
             def legacy_publish(_data, _members, *, column_layout):
-                assert column_layout is False
                 return {}
 
             prior.setattr(etf_members, "publish", legacy_publish)
@@ -380,7 +382,7 @@ def test_frozen_personal_dataset_issues_only_development_and_checks_source_withd
     with monkeypatch.context() as patch, open_personal_discovery(roots, "十三只", version_id=actual["dataset_id"]) as view:
         patch.setattr(Path, "open", only_development)
         projection = view.observations()
-        assert opened == allowed
+        assert opened == (allowed if legacy else set())
         assert view.member_observations() == projection["observations"]
         narrowed = view.for_scoring(dev[-2], dev[-1])
         reference = narrowed.observations()

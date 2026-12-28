@@ -204,6 +204,13 @@ def _job_args(job):
 
 
 def _update(roots, args, checkpoint, calendar_reader):
+    from prajna_core.data.etf_handoff import incremental_shard_checks
+
+    with incremental_shard_checks():
+        return _checked_update(roots, args, checkpoint, calendar_reader)
+
+
+def _checked_update(roots, args, checkpoint, calendar_reader):
     from prajna_core.data.etf_handoff import initialize_etf_handoff, read_etf_handoff
     from prajna_core.data.market_versions import archive_pack_receipt
     from prajna_core.data.update_packs import audit_window

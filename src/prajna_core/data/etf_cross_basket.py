@@ -49,7 +49,7 @@ def _assumptions(report):
                  (basis != "gross_cash_distribution_total_return" or proof.get("complete") is True),
                  "unverified dividend evidence or return basis")
     return {
-        "data kind": report["data_kind"], "costs or initial cash": options, "return basis": basis,
+        "in sample": report.get("in_sample"), "data kind": report["data_kind"], "costs or initial cash": options, "return basis": basis,
         "execution policy": policy, "price execution basis": report["execution_basis"],
         "execution": report["execution"], "valuation policy": report.get("valuation_policy"),
         "limits": report.get("limitations"), "dividend treatment": (proof.get("pay_basis"), proof.get("amount_basis")),
@@ -159,6 +159,7 @@ def compare_baskets(reports: Sequence[dict]) -> dict:
         trials.append(row)
     return {
         "status": "completed", "scope": "development", "data_kind": basis["data kind"],
+        **({"in_sample": True} if basis["in sample"] else {}),
         "comparison_type": "cross_basket_saved_nav", "scored_calendar": common, "trials": trials,
         "common_window": {"start": common[0], "end": common[-1], "sessions": len(common)},
         "options": basis["costs or initial cash"], "return_basis": basis["return basis"],
@@ -224,6 +225,7 @@ def render_cross_baskets(report: dict) -> str:
         '<meta http-equiv="Content-Security-Policy" content="default-src &#39;none&#39;; base-uri &#39;none&#39;">'
         '<title>Cross-basket Discovery comparison</title></head><body><main>'
         '<h1>Cross-basket Discovery comparison</h1><p>Private local report; not for publication.</p>'
+        f"{'<p>In-sample exploration only.</p>' if report.get('in_sample') else ''}"
         f'<p>{label(report["data_kind"])} Development: {label(days[0])} to {label(days[-1])}, {len(days)} sessions. '
         'Recorded NAV only; earlier holdings are not reset. This is not a new backtest or a ranking.</p>'
         f'<p>{frequency_note}Return basis: {label(report["return_basis"])}; execution: {label(report["execution_basis"])}. '

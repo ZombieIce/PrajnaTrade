@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from dataclasses import field as data_field
 from datetime import date, datetime
 from functools import cached_property
 from threading import get_ident
@@ -32,6 +33,7 @@ from prajna_core.data.etf_decision_control import (
 from prajna_core.data.etf_evidence_refs import (
     FieldEvidencePermissionError,
     evidence_deadline,
+    field_read_scope,
     require_current_evidence,
 )
 from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE
@@ -43,7 +45,9 @@ from prajna_core.data.etf_handoff import (
 from prajna_core.data.etf_research_builds import (
     assess_native_etf_facts,
     materialize_native_etf_cells,
+    member_requests,
     selected_native_etf_objects,
+    selected_native_etf_partitions,
 )
 from prajna_core.data.etf_research_cycle_plan import checked_calendar, plan_split, scoped_sessions
 from prajna_core.data.etf_research_cycles import native_etf_coverage, native_etf_planning_evidence
@@ -95,6 +99,10 @@ _NO_DATASET = "No unique verified personal ETF dataset matches this selection"
 
 class DatasetIntakeError(ValueError):
     """A safe operator diagnostic, without file paths or private record details."""
+
+
+class _WithdrawnSource(DatasetIntakeError):
+    """A verified withdrawal excludes this scope from candidate selection."""
 
 
 @dataclass(frozen=True)
@@ -153,7 +161,7 @@ def _origin_owner(roots, record, active, *, verify_installation=False):
     return record["owner"]
 
 
-def _check_origin(request, run=None):
+def _check_origin(request, run=None, *, expected_owner=None):
     roots = request.roots
     if run is None:
         validate_market_roots(roots)
@@ -164,6 +172,8 @@ def _check_origin(request, run=None):
             raise DatasetIntakeError(_NEW_WORKSPACE)
         active, lake = current_market_owner_and_lake(run.binding)
         identity = _directory_identity(lake)
+    if expected_owner is not None and active != expected_owner:
+        raise DatasetIntakeError("Changed active Validation owner")
     if identity != request.lake or _legacy_research_exists(roots):
         raise DatasetIntakeError(_NEW_WORKSPACE)
     origin = _local_origin(request)
@@ -195,14 +205,17 @@ def _withdrawals(request, origin):
 
 
 def _require_named_source_rights(request, run=None):
-    origin = _check_origin(request, run)
+    _check_withdrawals(request, _check_origin(request, run))
+
+
+def _check_withdrawals(request, origin):
     symbols = set(request.symbols)
     for record in _withdrawals(request, origin):
         for shard in record["shards"]:
             bounds = DateRange(**shard["interval"])
             if (symbols & set(shard["symbols"])
                     and request.dates.start <= bounds.end and bounds.start <= request.dates.end):
-                raise DatasetIntakeError("ETF dataset source permission is not current")
+                raise _WithdrawnSource("ETF dataset source permission is not current")
 
 
 def _check_named_intake(request):
@@ -473,15 +486,11 @@ def _verify_source(request, version):
     return _PinnedSource(request, digest(body), body, stored, headers, receipts, deadline)
 
 
-def _verify_fixture_source(request, version, current):
+def _checked_fixture_recipe(request):
     from prajna_core.data.etf_personal_fixture import (
-        FIXTURE_ARCHIVE,
-        FIXTURE_EVIDENCE_PURPOSE,
         FIXTURE_NAMES,
-        FIXTURE_SOURCE,
         fixture_symbols,
         fixture_windows,
-        verify_fixture_windows,
     )
 
     recipe = request.fixture_recipe
@@ -490,6 +499,18 @@ def _verify_fixture_source(request, version, current):
     windows = fixture_windows(recipe)
     if request.symbols != fixture_symbols(recipe) or request.dates != DateRange(windows[0][0], windows[-1][1]):
         raise DatasetIntakeError("Cannot verify the fixed personal ETF fixture selection")
+    return recipe
+
+
+def _verify_fixture_source(request, version, current):
+    from prajna_core.data.etf_personal_fixture import (
+        FIXTURE_ARCHIVE,
+        FIXTURE_EVIDENCE_PURPOSE,
+        FIXTURE_SOURCE,
+        verify_fixture_windows,
+    )
+
+    recipe = _checked_fixture_recipe(request)
     stored, headers, receipts = read_field_handoff_headers(request.roots, version, current,
                                                          purpose=FIXTURE_EVIDENCE_PURPOSE)
     if not verify_fixture_windows(recipe, (header["acquisition"]["plan"] for header in headers.values())):
@@ -503,18 +524,24 @@ class _RunReadContext:
     binding: RunWorkspaceBinding
     source_bytes: bytes
     controls: ControlBinding | None = None
+    independent_evidence: tuple[str, str] | None = None  # Exact scope digest and admitted evidence digest.
 
 
 @dataclass(frozen=True)
-class _PinnedSource:
+class _RegisteredSource:
     request: _DatasetIntake
     key: str
     body: dict
+
+
+@dataclass(frozen=True)
+class _PinnedSource(_RegisteredSource):
     stored: dict
     headers: dict
     receipts: dict
     deadline: datetime | None
     run: _RunReadContext | None = None
+    parent_freeze_digest: str | None = None
 
     def check_rights(self):
         require_current_evidence(self.deadline)
@@ -541,6 +568,9 @@ class _PinnedSource:
 
     def checkpoint(self):
         self.check_rights()
+        self.check_registration()
+
+    def check_registration(self):
         path = _source_path(self.request, self.key)
         raw = read_local_packet(path, "dataset source", limit=16384)
         if self.run is not None and raw == self.run.source_bytes:
@@ -593,26 +623,33 @@ def _source_rows(anchor, *, key=None):
         yield source_key, row
 
 
-def _load_source(roots, name, *, version=None, key=None, withdrawn=False, confirming=None):
-    # Verify private ownership and the origin anchor before enumerating names.
-    anchor = _checked_anchor(roots, name)
-    owner = anchor.owner
+def _registration(anchor, key, version=None):
     if version is not None:
         version = sha256_text(version, "ETF source version")
     matches = [(k, row) for k, row in _source_rows(anchor, key=key)
-               if row["name"] == name and (version is None or version == row["source_version_id"])]
+               if row["name"] == anchor.name and (version is None or version == row["source_version_id"])]
     if len(matches) != 1:
         raise DatasetIntakeError(_NO_DATASET)
     key, row = matches[0]
-    request = _DatasetIntake(roots, name, owner, anchor.lake, tuple(selected_etf_symbols(row["symbols"])),
+    request = _DatasetIntake(anchor.roots, anchor.name, anchor.owner, anchor.lake, tuple(selected_etf_symbols(row["symbols"])),
                              DateRange(**row["interval"]), anchor.data_kind, anchor.fixture_recipe,
                              row.get("independent_history"))
+    return _RegisteredSource(request, key, row)
+
+
+def _load_source(roots, name, *, version=None, key=None, withdrawn=False, confirming=None):
+    # Verify private ownership and the origin anchor before enumerating names.
+    registered = _registration(_checked_anchor(roots, name), key, version)
+    request, key, row = registered.request, registered.key, registered.body
     source = _verify_source(request, sha256_text(row["source_version_id"], "ETF source version"))
     if source.key != key or source.body != row:
         raise DatasetIntakeError("The original ETF dataset source changed")
     if not withdrawn and source.request.independent_history is not None:
         lake = market_lake(roots.data)
-        _verified_independent_schedule(source, shared_native_cycle_records(lake, confirming=confirming), daily_records(lake))
+        shared = shared_native_cycle_records(lake, confirming=confirming)
+        _, original = _verified_independent_schedule(source, shared, daily_records(lake))
+        parent = _frozen_parent(shared, original.body["source_version_id"])
+        source = replace(source, parent_freeze_digest=digest(parent))
     if not withdrawn:
         source.checkpoint()
     return source
@@ -753,7 +790,7 @@ def _verify_independent_storage(candidate, original, schedule):
 
     selected = _frozen_selection(candidate, schedule)
     admitted, _ = candidate.assess(selected)
-    requests = selected_native_etf_objects(admitted, candidate.headers, candidate.receipts)
+    requests, pins_by_day = selected_native_etf_partitions(admitted, candidate.headers, candidate.receipts)
     window = set(schedule["warmup"] + schedule["development"])
     if any(day not in window for _, day, _ in requests):
         raise DatasetIntakeError("Independent ETF history leaves its authorized window")
@@ -766,10 +803,8 @@ def _verify_independent_storage(candidate, original, schedule):
             check_member_ranges(candidate.request.roots.data, pins, requests, original.checkpoint)
         elif compact:
             raise DatasetIntakeError("Missing independent ETF original member layout")
-        needed = {(version, day, table) for version, day, table in requests if version not in compact}
         require_retained_parquet_refs(candidate.request.roots.data, (
-            part["sha256"] for version, header in candidate.headers.items() for part in header["partitions"]
-            if (version, part["date"], part["table"]) in needed))
+            pin for (version, _, _), pin in pins_by_day.items() if version not in compact))
     except DatasetIntakeError:
         raise
     except (ValueError, OSError) as exc:
@@ -826,9 +861,8 @@ def record_independent_history(roots, name, parent_version, symbols, dates, *, e
                 "formal_validation_eligible": False, "shadow_eligible": False}
 
 
-def _independent_history_binding(source, parent, founding, previous, name, symbols, schedule, admitted, gaps):
+def _independent_history_binding(source, parent, founding, previous, name, symbols, schedule, evidence_id):
     """Bind precisely the current independent W/D/V plan, without observing V payload."""
-    window = set(schedule["warmup"] + schedule["development"])
     return {
         "scope": "personal_etf_independent_history_binding_v1", "name": name, "owner": source.request.owner,
         "lake": list(source.request.lake), "symbols": list(symbols), "interval": source.request.dates.to_json(),
@@ -837,7 +871,7 @@ def _independent_history_binding(source, parent, founding, previous, name, symbo
         "founding_cycle_id": founding["cycle_id"], "prior_cycle_id": previous["cycle_id"],
         "effective_start": schedule["warmup"][0],
         "schedule_sha256": digest({key: schedule[key] for key in ("warmup", "development", "validation")}),
-        "evidence_sha256": _independent_evidence_digest(admitted, gaps, window),
+        "evidence_sha256": evidence_id,
     }
 
 
@@ -857,6 +891,11 @@ def _independent_window_gaps(coverage, window):
         unresolved.update(issue["session"] for issue in summary.get("session_issues", ())
                           if issue["session"] in window and issue["reason"] != "confirmed_halt")
     return unresolved
+
+
+def _independent_scope(source, selection, schedule):
+    return digest({"source_id": source.key, "selection": selection,
+                   "calendar": [schedule[k] for k in ("warmup", "development", "validation")]})
 
 
 def _verified_independent_schedule(source, shared, legacy):
@@ -883,7 +922,16 @@ def _verified_independent_schedule(source, shared, legacy):
             or "date_view" in original.stored["plan"] or len(parent["warmup"]) != 120):
         raise DatasetIntakeError("Independent ETF history lost its original parent source")
     _check_shared_archive(source, founding)
-    _verified_frozen_parts(request.roots, original, parent, shared)
+    if source.run is not None and source.run.independent_evidence is not None and source.parent_freeze_digest:
+        # _load_source authenticated the parent versions, receipts and live
+        # rights again. Only its exact, previously assessed freeze is reusable.
+        _check_frozen_scope(request.roots, original, parent, shared)
+        original.checkpoint()
+        if digest(parent) != source.parent_freeze_digest:
+            raise DatasetIntakeError("Independent ETF parent freeze changed")
+        _check_registered_build(original, parent)
+    else:
+        _verified_frozen_parts(request.roots, original, parent, shared)
     cut = founding["development"][-1]
     selection = _initial_selection(source)
     calendar = scoped_sessions(checked_calendar(source.stored, source.headers), selection)
@@ -900,16 +948,33 @@ def _verified_independent_schedule(source, shared, legacy):
     check_shared_cycle_schedule(schedule, shared + legacy)
     source.check_rights()
     selected = _frozen_selection(source, schedule)
-    admitted, gaps = source.assess(selected)
-    coverage = _history_coverage(source, selected, window_days, admitted, gaps)
-    if _independent_window_gaps(coverage, set(window_days)):
-        raise DatasetIntakeError("Independent ETF history no longer has complete visible evidence")
+    # Only the original full-history evidence for member layout lookup. All
+    # parent, calendar, custody and live rights checks still run on each use.
+    reviewed = source.run.independent_evidence if source.run is not None else None
+    facts = _READ_FACTS.get()
+    if facts is not None:
+        key = source.request.lake, _independent_scope(source, selected, schedule)
+    if reviewed is not None:
+        scope, evidence_id = reviewed
+        if scope != _independent_scope(source, selected, schedule):
+            raise DatasetIntakeError("Independent ETF history scope changed")
+    elif facts is not None and key in facts.history:
+        evidence_id = facts.history[key]
+    else:
+        admitted, gaps = source.assess(selected)
+        coverage = _history_coverage(source, selected, window_days, admitted, gaps)
+        window = set(window_days)
+        if _independent_window_gaps(coverage, window):
+            raise DatasetIntakeError("Independent ETF history no longer has complete visible evidence")
+        evidence_id = _independent_evidence_digest(admitted, gaps, window)
     expected = _independent_history_binding(original, parent, founding, prior[0], request.name,
-                                            request.symbols, schedule, admitted, gaps)
+                                            request.symbols, schedule, evidence_id)
     if expected != binding:
         raise DatasetIntakeError("Independent ETF history binding changed")
     original.checkpoint()
     source.check_rights()
+    if facts is not None:
+        facts.history[key] = evidence_id
     return schedule, original
 
 
@@ -991,8 +1056,9 @@ def _plan_independent_history(roots, name, parent_version, symbols, dates, *, ef
                       additional_scoring_sessions=len(development) - len(parent["development"]),
                       limiting_members=limiting)
         if not unresolved:
+            evidence_id = _independent_evidence_digest(admitted, gaps, window)
             binding = _independent_history_binding(source, parent, founding, shared[-1], name, symbols, schedule,
-                                                   admitted, gaps)
+                                                   evidence_id)
             report["preview_id"] = digest(binding)
     else:
         report.update(reason=schedule.get("reason", "insufficient_discovery_after_warmup"),
@@ -1051,6 +1117,7 @@ def _frozen_binding(source, schedule, selected, coverage, evidence_id):
 def _cut_report(source, record):
     warmup, dev = record["warmup"], record["development"]
     return {
+        **({"in_sample": True} if record.get("in_sample") else {}),
         "scope": _CUT_SCOPE, "status": record["status"], "dataset_name": source.request.name,
         "dataset_id": record["dataset_id"], "source_version_id": source.body["source_version_id"],
         "data_kind": source.body["data_kind"], "symbols": list(source.request.symbols),
@@ -1064,7 +1131,9 @@ def _cut_report(source, record):
 def prepare_personal_dataset_cut(roots, name, *, warmup=120, split, source_version=None, confirm=None):
     """Reference-only preview and one confirmation for the initial fresh dataset cut."""
     name = normalize_personal_dataset_name(name)
-    if type(warmup) is not int or warmup < 0 or set(split) - {"discovery_end", "holdout_years", "discovery_percent"}:
+    if (type(warmup) is not int or warmup < 0
+            or set(split) - {"discovery_end", "holdout_years", "discovery_percent", "explore"}
+            or "explore" in split and split["explore"] is not True):
         raise DatasetIntakeError("Choose a supported ETF dataset split and nonnegative warmup")
     if len(split) != 1:
         raise DatasetIntakeError("Choose exactly one ETF dataset split")
@@ -1107,12 +1176,13 @@ def prepare_personal_dataset_cut(roots, name, *, warmup=120, split, source_versi
         previous = shared[-1]["cycle_id"] if shared else None
         token = digest({"scope": _CUT_SCOPE, "source_id": source.key, "dataset": parts["dataset_id"],
                         "split": split, "prior_cycle": previous})
+        mode = {"in_sample": True} if split.get("explore") else {}
         if confirm is None:
-            return {**_cut_report(source, {**schedule, **parts}), "preview_id": token}
+            return {**_cut_report(source, {**schedule, **parts, **mode}), "preview_id": token}
         if token != confirm:
             raise DatasetIntakeError("ETF dataset cut changed; preview again before freezing")
         body = {
-            **parts, **{part: schedule[part] for part in ("warmup", "development", "validation")},
+            **parts, **mode, **{part: schedule[part] for part in ("warmup", "development", "validation")},
             "scope": PERSONAL_DATASET_CYCLE, "name": "dataset_" + parts["dataset_id"][:20],
             "dataset_name": source.request.name, "data_kind": source.body["data_kind"],
             "status": "recorded", "previous_cycle_id": previous, "split": split,
@@ -1144,10 +1214,52 @@ def _check_frozen_scope(roots, source, record, shared):
             raise DatasetIntakeError("Independent ETF history freeze changed")
 
 
+def _check_registered_build(source, record):
+    """Recheck the on-disk Build against a verified immutable registration."""
+    selection = _frozen_selection(source, record)
+    evidence = sha256_text(record["projection_reference"]["evidence_id"], "ETF evidence")
+    build, parts = _frozen_binding(source, record, selection, record["coverage"], evidence)
+    _check_build(source.request.roots, record, build, parts)
+    return selection
+
+
+@dataclass
+class _ReadFacts:
+    freezes: set = data_field(default_factory=set)
+    history: dict = data_field(default_factory=dict)
+
+
+_READ_FACTS = ContextVar("personal_etf_read_facts", default=None)
+
+
+@contextmanager
+def personal_read_scope():
+    """Share only immutable identifiers across fresh admissions in one operator call."""
+    facts = _ReadFacts()
+    token = _READ_FACTS.set(facts)
+    try:
+        with field_read_scope():
+            yield
+    finally:
+        facts.freezes.clear()
+        facts.history.clear()
+        _READ_FACTS.reset(token)
+
+
 def _verified_frozen_parts(roots, source, record, shared):
     _check_frozen_scope(roots, source, record, shared)
+    # _load_source reauthenticated the actual headers, receipts and source.
+    # Never infer a different selection, a Validation fact, or a live grant.
+    reviewed = _READ_FACTS.get()
+    if reviewed is not None:
+        key = source.request.lake, source.key, digest(record)
+        if key in reviewed.freezes:
+            source.checkpoint()
+            return _check_registered_build(source, record), None
     build, parts, facts = _frozen_parts(source, record)
     _check_build(roots, record, build, parts)
+    if reviewed is not None:
+        reviewed.freezes.add(key)
     return build["selection"], facts
 
 
@@ -1170,6 +1282,7 @@ def _metadata(r, s, selection):
     return deepcopy({
         **{key: r[key] for key in ("name", "dataset_name", "dataset_id", "cycle_id", "frozen_id",
                                    "version_id", "build_id", "dev_snapshot_id", "data_kind", "coverage", "warmup")},
+        **({"in_sample": True} if r.get("in_sample") else {}),
         "source_version_id": s["source_version_id"], "origin_cycle": r.get("origin_cycle_id", r["cycle_id"]),
         "purpose": _PURPOSE, "clock": observed_signal_clock(), "dev_calendar": r["development"],
         "selection": selection, "validation_overlap_status": "unknown", "validation_overlap_count": None,
@@ -1217,7 +1330,7 @@ class PersonalDatasetView:
                 if observe_frozen_layout(data, self._record) is not None:
                     raise DatasetIntakeError("Changed ETF target layout")
             self._layout.check(data, self._column_owner or self._record)
-        if self.can_scope_decisions():
+        if self._source.run and self._source.run.controls:
             self.check_control_binding()
             require_current_evidence(self._source.deadline)
 
@@ -1274,15 +1387,59 @@ class PersonalDatasetView:
                 yield check
         self.decision_checkpoint()
 
-    def _plan(self, **requested):
+    def factor_volume_view(self):
+        """Keep the original Development boundary and require signed volume for the actual window."""
+        self.checkpoint()
+        source = self._source
+        date_view = source.stored["plan"].get("date_view")
+        if (source.request.data_kind != "real"
+                or date_view is not None and "etf_volume" not in date_view["fields"]
+                or not any(self._volume_header(h) for h in source.headers.values())):
+            raise DatasetIntakeError("Missing etf_volume permission on this named ETF freeze")
+        selected = {**self._selection, "fields": ["etf_close", "etf_volume", "suspended"]}
+        return replace(self, _selection=selected, _frozen_facts=None)
+
+    @staticmethod
+    def _volume_header(header):
+        return (member_source(header) and header["acquisition"]["coverage"]["personal_daily"].get(
+            "development_fields") == ["etf_close", "etf_open", "etf_volume", "suspended"])
+
+    def _volume_plan(self, selected, days):
+        source = self._source
+        admitted, gaps, objects = _assessment(source, selected, days)
+        expected = {(s, day) for s in selected["symbols"] for day in days
+                    if selected["start"] <= day <= selected["end"]}
+        covered = {(r["symbol"], r["session"]) for r in admitted + gaps
+                   if r["field"] == "etf_volume" and self._volume_header(source.headers[r["version_id"]])}
+        if expected != covered:
+            raise DatasetIntakeError("Missing etf_volume coverage for this version and Development interval")
+        return admitted, gaps, objects
+
+    def _plan(self, use_members=False, /, **requested):
         self.checkpoint()
         selected = _narrow(self._selection, **requested)
         days = set(self._record["warmup"] + self._record["development"])
+        if "etf_volume" in selected["fields"]:
+            return selected, self._volume_plan(selected, days)
         # Only the fact set already verified for this exact locked view.
         # Never retain rights, a successful read, or a parent plan on a scoring view.
         if self._frozen_facts is not None and selected == self._selection:
             self._source.checkpoint()
             return selected, self._frozen_facts
+        if (use_members and set(selected["symbols"]) < set(self._selection["symbols"])
+                and selected["as_of"] == self._selection["as_of"] and self._column_owner is None
+                and (report := self._member_report()) is not None):
+            # A multi-symbol daily partition is indivisible. Narrow only the
+            # verified metadata for an independently addressed member file.
+            from prajna_core.data.etf_members import check_member_ranges
+
+            self._source.checkpoint()
+            admitted, gaps = self._source.assess(selected)
+            if any(row["session"] not in days for row in admitted + gaps):
+                raise DatasetIntakeError("ETF selection exceeds frozen Development")
+            objects = member_requests(admitted)
+            check_member_ranges(self._source.request.roots.data, report["member_indexes"], objects, self.checkpoint)
+            return selected, (admitted, gaps, objects)
         return selected, _assessment(self._source, selected, days)
 
     def for_scoring(self, start, end):
@@ -1308,7 +1465,7 @@ class PersonalDatasetView:
         return local._with_shared_columns()
 
     def evidence(self, **selection):
-        _, facts = self._plan(**selection)
+        _, facts = self._plan(True, **selection)
         admitted, gaps, _ = facts
         evidence = (self._record["projection_reference"]["evidence_id"]
                     if facts is self._frozen_facts and self._selection == self._record["projection_reference"]["selection"]
@@ -1316,7 +1473,7 @@ class PersonalDatasetView:
         return {"evidence_id": evidence,
                 "exploration_only": any(row["grade"] == "L3" for row in admitted)}
 
-    def _member_report(self, *, original=False):
+    def _member_report(self, *, original=False, checkpoint=None):
         from prajna_core.data.etf_frozen_layout import frozen_layout
         from prajna_core.data.etf_members import layout
 
@@ -1354,7 +1511,7 @@ class PersonalDatasetView:
                     source.request.roots.data, parents=plan["date_view"]["parents"], interval=plan["interval"],
                     symbols=source.request.symbols, workspace_ref=self._record["workspace_ref"],
                     warmup=ref["warmup"], development=ref["dev_calendar"], validation=self._record["validation"],
-                    checkpoint=self.checkpoint, prefer_frozen=True, with_layout=True,
+                    checkpoint=checkpoint or self.checkpoint, prefer_frozen=not original, with_layout=True,
                 )
                 if resolved is not None:
                     pins, kind = resolved
@@ -1379,6 +1536,8 @@ class PersonalDatasetView:
 
     def _portfolio_parts(self, objects):
         """Assign entire admitted requests before opening either physical source."""
+        if "etf_volume" in self._selection["fields"]:
+            return ((self._member_report(original=True), objects),)
         report = self._member_report()
         if self._column_owner is None:
             return ((report, objects),)
@@ -1414,7 +1573,7 @@ class PersonalDatasetView:
         """Trusted operator API for a single-file source, scoped by this live view."""
         from prajna_core.data.etf_members import materialize
 
-        _, (_, _, objects) = self._plan(**selection)
+        _, (_, _, objects) = self._plan(True, **selection)
         parts = self._portfolio_parts(objects)
         if any(report is None and portion for report, portion in parts):
             raise DatasetIntakeError("No published member files for this source")
@@ -1422,8 +1581,7 @@ class PersonalDatasetView:
         for report, portion in parts:
             if portion:
                 rows.extend(materialize(self._source.request.roots.data, report, portion, self.checkpoint))
-        if self._frozen_facts is not None:
-            _detach_member_rows(rows)
+        _detach_member_rows(rows)
         return rows
 
     def portfolio_projection(self, *, expected_layout=None, **selection):
@@ -1436,15 +1594,17 @@ class PersonalDatasetView:
     def _projection(self, selection, *, prefer_members, expected_layout=None):
         from prajna_core.data.etf_members import materialize
 
-        selected, (admitted, gaps, objects) = self._plan(**selection)
+        selected, (admitted, gaps, objects) = self._plan(prefer_members, **selection)
         r = self._record
         data = self._source.request.roots.data
-        independent_member = (self._source.request.independent_history is not None
-                              and any(member_source(header) for header in self._source.headers.values()))
-        parts = self._portfolio_parts(objects) if prefer_members or independent_member else ((None, objects),)
+        compact = any(member_source(self._source.headers[v]) for v in {key[0] for key in objects})
+        parts = self._portfolio_parts(objects) if prefer_members or compact else ((None, objects),)
         if expected_layout is not None and self._layout_name(parts) != expected_layout:
             raise DatasetIntakeError("The selected ETF layout changed after preview")
-        bound = self.can_scope_decisions()
+        if (prefer_members and set(selected["symbols"]) < set(self._selection["symbols"])
+                and any(report is None and portion for report, portion in parts)):
+            # A changed member binding must never allow a partial daily read.
+            selected_native_etf_objects(admitted, self._source.headers, self._source.receipts)
         values = []
         for report, portion in parts:
             if not portion:
@@ -1457,18 +1617,17 @@ class PersonalDatasetView:
         self.checkpoint()
         if any(report is None for report, _ in parts):
             values.sort(key=lambda item: (item["session"], item["symbol"], item["field"]))
-        if bound:
-            _detach_member_rows(values)
+        _detach_member_rows(values)
         return {
             "scope": "native_etf_discovery_projection_v1", "status": "completed",
             **{key: r[key] for key in ("cycle_id", "frozen_id", "build_id", "version_id", "data_kind")},
-            "purpose": _PURPOSE, "clock": observed_signal_clock(), "selection": deepcopy(selected) if bound else selected,
+            "purpose": _PURPOSE, "clock": observed_signal_clock(), "selection": deepcopy(selected),
             "warmup": [day for day in r["warmup"] if selected["start"] <= day <= selected["end"]],
             "dev_calendar": [day for day in r["development"] if selected["start"] <= day <= selected["end"]],
             "exploration_only": any(row["grade"] == "L3" for row in admitted),
             "formal_validation_eligible": False, "shadow_eligible": False,
             "observations": values,
-            "gaps": deepcopy(gaps) if bound else gaps,
+            "gaps": deepcopy(gaps),
         }
 
 
@@ -1579,9 +1738,97 @@ def _open_record(roots, anchor, record, shared, live, price_action):
         if summary is not None:
             return summary
     selection, facts = _verified_frozen_parts(roots, source, record, shared)
+    if controls is not None and source.request.independent_history is not None:
+        # _load_source just verified this version's sorted intake digest. The
+        # projection digest uses a different order and is never substituted.
+        evidence_id = source.request.independent_history["evidence_sha256"]
+        run = replace(run, independent_evidence=(_independent_scope(source, selection, record), evidence_id))
     view = PersonalDatasetView(replace(source, run=run), record, selection, live,
                                facts if controls else None, layout, candidates)
     return view._with_shared_columns()
+
+
+@dataclass(frozen=True)
+class _ReportView:
+    """A current report binding only. No projection, strategy or market access."""
+    _sources: tuple[_RegisteredSource, ...]
+    _record: dict
+    _selection: dict
+    _controls: ControlBinding
+    _live: list
+    prior_owner: bool
+
+    def checkpoint(self):
+        from prajna_core.data.daily_package import package_instant
+
+        if not self._live:
+            raise DatasetIntakeError("Closed personal ETF report")
+        deadlines = []
+        for source in self._sources:
+            _require_named_source_rights(source.request)
+            _key, body = next(_source_rows(source.request, key=source.key))
+            deadline = body["source_deadline"]
+            if deadline is not None:
+                deadlines.append(package_instant(deadline, "source deadline"))
+        child = self._sources[0]
+        if not self._controls.matches(_source_path(child.request, child.key)):
+            raise DatasetIntakeError("Changed ETF report registration")
+        require_current_evidence(min(deadlines, default=None))
+
+    @property
+    def metadata(self):
+        self.checkpoint()
+        return _metadata(self._record, self._sources[0].body, self._selection)
+
+    def evidence(self, **selection):
+        self.checkpoint()
+        if _narrow(self._selection, **selection) != self._selection:
+            raise DatasetIntakeError("Expected the frozen report scope")
+        return {"evidence_id": self._record["projection_reference"]["evidence_id"]}
+
+
+def _report_source(anchor, record, shared):
+    """Match the sealed source registration, protective calendar and original Build."""
+    from prajna_core.data.etf_personal_fixture import (
+        FIXTURE_ARCHIVE,
+        FIXTURE_SOURCE,
+    )
+
+    source = _registration(anchor, record["source_id"])
+    request, body = source.request, source.body
+    if request.data_kind == "synthetic":
+        _checked_fixture_recipe(request)
+        expected = FIXTURE_SOURCE, FIXTURE_ARCHIVE
+    elif request.data_kind == "real" and request.fixture_recipe is None:
+        expected = _SOURCE, PERSONAL_ARCHIVE
+    else:
+        raise DatasetIntakeError("Unknown ETF report source")
+    if ((body["source"], body["archive_reference"]) != expected or body["purpose"] != _PURPOSE
+            or record["status"] != "recorded"):
+        raise DatasetIntakeError("Unexpected ETF report scope")
+    _check_frozen_scope(request.roots, source, record, shared)
+    return source, _check_registered_build(source, record)
+
+
+def _open_report(anchor, record, shared, live):
+    source, selection = _report_source(anchor, record, shared)
+    sources = (source,)
+    path = _source_path(anchor, source.key)
+    parent_name = None
+    binding = source.request.independent_history
+    if binding is not None:
+        parent = _frozen_parent(shared, binding["parent_version_id"])
+        if (binding["scope"] != "personal_etf_independent_history_binding_v1"
+                or parent["dataset_id"] != binding["parent_dataset_id"]
+                or parent["cycle_id"] != binding["parent_cycle_id"] or parent["source_id"] != binding["parent_source_id"]):
+            raise DatasetIntakeError("Changed ETF report parent")
+        original, _ = _report_source(replace(anchor, name=parent["dataset_name"]), parent, shared)
+        if original.request.independent_history is not None:
+            raise DatasetIntakeError("Unexpected ETF parent history")
+        parent_name = _source_path(anchor, original.key).name
+        sources += (original,)
+    return _ReportView(sources, record, selection, bind_controls(path.parent, path.name, parent_name),
+                       live, anchor.owner != owner_workspace_reference(anchor.roots))
 
 
 _ACTIVE_PERSONAL_VIEWS = ContextVar("active_personal_dataset_views", default=False)
@@ -1594,7 +1841,7 @@ def require_no_personal_dataset_lease():
 
 
 @contextmanager
-def _personal_views(roots, versions, *, price_action=None):
+def _personal_views(roots, versions, *, price_action=None, reports_only=False):
     require_no_personal_dataset_lease()
     for name in versions:
         _checked_anchor(roots, name)
@@ -1613,11 +1860,50 @@ def _personal_views(roots, versions, *, price_action=None):
                 if len(records) != 1:
                     raise DatasetIntakeError(_NO_DATASET)
                 record, = records
-                views[name] = _open_record(roots, anchor, record, shared, live, price_action)
+                if reports_only:
+                    views[name] = _open_report(anchor, record, shared, live)
+                else:
+                    views[name] = _open_record(roots, anchor, record, shared, live, price_action)
             yield views
         finally:
             live.clear()
             _ACTIVE_PERSONAL_VIEWS.reset(token)
+
+
+def personal_development_choices(roots, *, name, symbols, start, end, data_kind):
+    """Only reveal matching labels and bounds under the current owner and source."""
+    from prajna_core.data.daily_package import package_instant
+
+    def check_candidate(source):
+        _require_named_source_rights(source.request)
+        deadline = source.body["source_deadline"]
+        require_current_evidence(package_instant(deadline, "source deadline") if deadline is not None else None)
+
+    require_no_personal_dataset_lease()
+    label = normalize_personal_dataset_name(name) if name is not None else None
+    anchor = _checked_anchor(roots, label or "selection")
+    lake = market_lake(roots.data)
+    matches = {}
+    with legacy_v1.writer_lock(lake), workspace_state_lock(roots):
+        shared = shared_native_cycle_records(lake)
+        for row in shared:
+            if (row.get("scope") != PERSONAL_DATASET_CYCLE or row["data_kind"] != data_kind
+                    or row["workspace_ref"] != anchor.owner or label not in (None, row["dataset_name"])
+                    or any(day is not None and day not in row["development"] for day in (start, end))
+                    or symbols and not set(symbols) <= set(row["projection_reference"]["selection"]["symbols"])):
+                continue
+            candidate = replace(anchor, name=row["dataset_name"])
+            source = _registration(candidate, row["source_id"])
+            try:
+                check_candidate(source)
+                binding = source.request.independent_history
+                if binding is not None:
+                    parent = _frozen_parent(shared, binding["parent_version_id"])
+                    check_candidate(_registration(replace(anchor, name=parent["dataset_name"]), parent["source_id"]))
+            except (FieldEvidencePermissionError, _WithdrawnSource):
+                continue
+            matches[row["dataset_id"]] = row["dataset_name"], {k: row[k] for k in ("dataset_id", "development")}
+    return matches
 
 
 @contextmanager
@@ -1628,6 +1914,16 @@ def open_price_portfolio(roots, dataset_name, *, preview, version_id=None):
         sha256_text(version_id, "ETF dataset version")
     action = "preview" if preview else "run"
     with _personal_views(roots, {name: version_id}, price_action=action) as views:
+        yield views[name]
+
+
+@contextmanager
+def open_personal_report(roots, dataset_name, *, version_id=None):
+    """Read a named report under its current registration without admitting a new run."""
+    name = normalize_personal_dataset_name(dataset_name)
+    if version_id is not None:
+        sha256_text(version_id, "ETF dataset version")
+    with _personal_views(roots, {name: version_id}, reports_only=True) as views:
         yield views[name]
 
 
@@ -1644,12 +1940,18 @@ def open_personal_discovery(roots, dataset_name, *, version_id=None):
 def _validation_reference(view):
     view.checkpoint()
     source, record = view._source, view._record
+    calendar = scoped_sessions(checked_calendar(source.stored, source.headers), _initial_selection(source))
+    return _registered_validation_reference(source, record, calendar=calendar)
+
+
+def _registered_validation_reference(source, record, *, calendar=None):
+    if record.get("in_sample"):
+        raise DatasetIntakeError("An in-sample exploration has no reserved Validation sessions")
     cut = {key: list(record[key]) for key in ("warmup", "development", "validation")}
     calendar_id = source.body["calendar_sha256"]
     days = cut["warmup"] + cut["development"] + cut["validation"]
-    calendar = scoped_sessions(checked_calendar(source.stored, source.headers), _initial_selection(source))
-    if (not days or not cut["validation"] or days !=
-            [day for day in calendar if days[0] <= day <= days[-1]]
+    if (not days or not cut["validation"]
+            or (calendar is not None and days != [day for day in calendar if days[0] <= day <= days[-1]])
             or digest({**cut, "calendar_sha256": calendar_id}) != record["frozen_id"]):
         raise DatasetIntakeError("Cannot verify the original frozen ETF Validation calendar")
     return {
@@ -1661,6 +1963,32 @@ def _validation_reference(view):
         "calendar_sha256": calendar_id, "dev_snapshot_id": record["dev_snapshot_id"],
         "data_kind": record["data_kind"], "symbols": list(source.request.symbols), **cut,
     }
+
+
+def verify_personal_validation_report(roots, reference):
+    """Check a saved report against the current registrations. Never issue a live read capability."""
+    parent = reference.get("parent")
+    refs = (reference, parent) if parent is not None else (reference,)
+    versions = {normalize_personal_dataset_name(ref["dataset_name"]): sha256_text(ref["dataset_id"], "ETF freeze")
+                for ref in refs}
+    if (len(versions) != len(refs) or reference["origin_cycle_id"] != refs[-1]["cycle_id"]
+            or refs[-1]["origin_cycle_id"] != refs[-1]["cycle_id"]
+            or (parent is not None and reference["cycle_id"] == parent["cycle_id"])):
+        raise DatasetIntakeError("Named report requires the exact original parent")
+    with _personal_views(roots, versions, reports_only=True) as views:
+        owner = owner_workspace_reference(roots)
+        for ref in refs:
+            view = views[ref["dataset_name"]]
+            view.checkpoint()
+            actual = _registered_validation_reference(view._sources[0], view._record)
+            if parent is not None and ref is reference:
+                actual["parent"] = parent
+            if actual != ref:
+                raise DatasetIntakeError("Named report source and original parent differ")
+        if owner_workspace_reference(roots) != owner:
+            raise DatasetIntakeError("Changed ETF report owner")
+        for view in views.values():
+            view.checkpoint()
 
 
 def _shard_members(source):
@@ -1730,6 +2058,73 @@ def checked_personal_validation_reference(roots, reference, *, finalize=None):
         require_active_personal_validation_reference(roots, reference)
 
 
+def _validation_supply_binding(child, founding):
+    """Pin the independently verified supply registration, distinct from the original cut."""
+    source = child._source
+    binding = source.request.independent_history
+    if (source.parent_freeze_digest is None or source.request.data_kind != "real"
+            or binding.get("scope") != "personal_etf_independent_history_binding_v1"
+            or binding.get("founding_cycle_id") != founding._record["cycle_id"]):
+        return None
+    # _load_source verified the schedule and supplying freeze, and checked_parent
+    # verifies the exact parent digest, kind of link, owner and version. Keep
+    # only those original bytes as an expectation, never a permission.
+    name, raw = source.checked_parent()
+    path = _local_origin(source.request).with_name(name)
+    return path, raw, bind_controls(path.parent, path.name)
+
+
+def _paired_validation_check(views, owner):
+    """One fresh common origin per checkpoint under both source locks."""
+    if len(views) != 2:
+        return None
+    child, parent = views.values()
+    if (parent._source.request.independent_history is not None
+            or any(v._layout is not None or v._source.run is None or v._source.run.controls is not None
+                   for v in (child, parent))):
+        return None
+    first, second = child._source, parent._source
+    request = first.request
+    if request.roots != second.request.roots or request.origin() != second.request.origin():
+        return None
+    path = _source_path(request, first.key)
+    try:
+        controls = bind_controls(path.parent, path.name, _source_path(second.request, second.key).name)
+        supply = None
+        if request.independent_history is not None:
+            supply = _validation_supply_binding(child, parent)
+            if supply is None:
+                return None
+    except DecisionStopped:
+        return None  # Nonstandard controls require the original individual checks.
+
+    def check():
+        if not child._live or not parent._live:
+            raise DatasetIntakeError("Closed ETF Validation source")
+        require_current_evidence(first.deadline)
+        origin = _check_origin(request, first.run, expected_owner=owner)
+        _check_withdrawals(request, origin)
+        if supply is not None:
+            archive_path, expected, archive_controls = supply
+            if read_local_packet(archive_path, "ETF parent source", limit=16384) != expected:
+                raise DatasetIntakeError("Changed independent Validation controls")
+        first.check_registration()
+        require_current_evidence(second.deadline)
+        _check_withdrawals(second.request, origin)
+        second.check_registration()
+        # Neither a changed commitment nor a byte-identical replacement may
+        # pass between the two independent source observations.
+        try:
+            if not controls.matches(path) or _lake_identity(request.roots) != request.lake:
+                raise DatasetIntakeError("Changed paired Validation controls")
+            if supply is not None and not archive_controls.matches(archive_path):
+                raise DatasetIntakeError("Changed independent Validation controls")
+        except DecisionStopped as error:
+            raise DatasetIntakeError("Changed paired Validation controls") from error
+
+    return check
+
+
 @contextmanager
 def _validation_views(roots, dataset_name, version_id, parent_dataset_name, parent_version_id, *, finalize=None):
     if _ACTIVE_VALIDATION_REFERENCE.get() is not None:
@@ -1773,8 +2168,15 @@ def _validation_views(roots, dataset_name, version_id, parent_dataset_name, pare
         thread = get_ident()
         live = True
 
+        paired = _paired_validation_check(views, owner)
+
         def current():
-            if not live or thread != get_ident() or owner_workspace_reference(roots) != owner:
+            if not live or thread != get_ident():
+                raise DatasetIntakeError("The personal Validation reference is no longer open or current")
+            if paired is not None:
+                paired()
+                return
+            if owner_workspace_reference(roots) != owner:
                 raise DatasetIntakeError("The personal Validation reference is no longer open or current")
             checkpoint()
 
@@ -1785,6 +2187,9 @@ def _validation_views(roots, dataset_name, version_id, parent_dataset_name, pare
             yield view, reference, current
             current()
             if finalize is not None:
+                if paired is not None:
+                    checkpoint()  # Keep full per-source checks at the commit boundary.
+                    paired()  # Also catch a replacement during those individual reads.
                 finalize()
         finally:
             live = False
@@ -1846,29 +2251,25 @@ def _validation_projection(roots, view, reference, binding, checkpoint):
     if any(issue["reason"] != "confirmed_halt" for row in coverage.values()
            for issue in row.get("session_issues", ())):
         raise DatasetIntakeError("Validation ETF evidence incomplete: missing quote, status or share-event terms")
-    if any(member_source(source.headers[version]) for version in {row["version_id"] for row in admitted}):
-        raise DatasetIntakeError("Validation requires retained native daily partitions; compact-only layout unsupported")
-    requests = selected_native_etf_objects(admitted, source.headers, source.receipts)
-    fingerprints = []
-    for version, day, table in requests:
-        header = source.headers[version]
-        parts = [p for p in header["partitions"] if p["date"] == day and p["table"] == table]
-        if len(parts) != 1:
-            raise DatasetIntakeError("Validation ETF daily partition metadata incomplete")
-        fingerprints.append(parts[0]["sha256"])
+    requests, fingerprints = selected_native_etf_partitions(admitted, source.headers, source.receipts)
+    compact = {v for v in {key[0] for key in requests} if member_source(source.headers[v])}
+    dated = {key: fields for key, fields in requests.items() if key[0] not in compact}
     checkpoint()
-    require_retained_parquet_refs(roots.data, fingerprints)
-    checkpoint()
-    values = []
-    # Exactly one physical payload per inner invocation: its native source
-    # checkpoint runs before open, and this outer check also follows the
-    # verified decode/hash, before another object or any strategy execution.
-    for key, fields in sorted(requests.items()):
+    rows = []
+    if dated:
+        require_retained_parquet_refs(roots.data, (fingerprints[key] for key in dated))
         checkpoint()
-        rows = materialize_native_etf_cells(roots.data, {key: fields}, checkpoint, kind)
-        checkpoint()
-        values.extend({**row, "restriction": "ordinary_validation_price_proxy_only"}
-                      if row["grade"] == "L3" else row for row in rows)
+        rows.extend(materialize_native_etf_cells(roots.data, dated, checkpoint, kind, validation=True))
+    if compact:
+        from prajna_core.data.etf_members import materialize
+
+        report = view._member_report(original=True, checkpoint=checkpoint)
+        if report is None or report["read_layout"] != "member_file":
+            raise DatasetIntakeError("Missing original ETF Validation supply indexes")
+        members = {key: fields for key, fields in requests.items() if key[0] in compact}
+        rows.extend(materialize(roots.data, report, members, checkpoint))
+    values = [{**row, "restriction": "ordinary_validation_price_proxy_only"} if row["grade"] == "L3" else row
+              for row in rows]
     events = share_events(reference["symbols"], days, data_kind=kind)
     checkpoint()
     return {
@@ -1971,7 +2372,7 @@ def organize_named_history(roots, name, symbols, dates):
         publish_frozen,
         recovery_pins,
     )
-    from prajna_core.data.etf_members import materialize
+    from prajna_core.data.etf_members import contiguous_members, materialize
 
     with open_personal_discovery(roots, name) as view:
         source, record = view._source, view._record
@@ -1993,7 +2394,12 @@ def organize_named_history(roots, name, symbols, dates):
                 raise DatasetIntakeError("Frozen ETF recovery differs from source evidence")
             commit_layout(roots.data, record, repair, view.checkpoint)
         elif frozen_layout(roots.data, record) is None:
-            publish_frozen(roots.data, record, source.stored, objects, values, view.checkpoint)
+            pins = report["member_indexes"] if report is not None else None
+            if pins and contiguous_members(roots.data, pins, view.checkpoint):
+                # Binding a Development cut never widens the approved read map.
+                commit_layout(roots.data, record, pins, view.checkpoint)
+            else:
+                publish_frozen(roots.data, record, source.stored, objects, values, view.checkpoint)
         else:
             commit_layout(roots.data, record, report["member_indexes"], view.checkpoint)
         view.checkpoint()
@@ -2001,3 +2407,90 @@ def organize_named_history(roots, name, symbols, dates):
                 "etf_handoff_version": record["version_id"], "dataset_id": record["dataset_id"],
                 "frozen_id": record["frozen_id"], "symbols": list(source.request.symbols),
                 "interval": dates.to_json(), "layout": "etf_frozen_layout_v1"}
+
+
+@contextmanager
+def open_sample_history(roots, name, symbols, *, expected=None):
+    """Original sample marks only. Never a forward, account or Validation authority."""
+    name = normalize_personal_dataset_name(name)
+    with open_price_portfolio(roots, name, version_id=expected[1] if expected else None, preview=False) as view:
+        version = view._source.body["source_version_id"]
+        dataset = view._record["dataset_id"]
+        if expected is not None and expected != (version, dataset):
+            raise DatasetIntakeError("Changed original ETF price sample")
+        first = view._source
+        if (first.request.symbols != tuple(sorted(symbols))
+                or first.request.independent_history or "date_view" in first.stored["plan"]
+                or not view._record.get("in_sample") or view._record["validation"]):
+            raise DatasetIntakeError("Expected the original, explicitly in-sample ETF price selection")
+        lake = market_lake(roots.data)
+        protected = protected_sessions(shared_native_cycle_records(lake) + daily_records(lake))
+        # Follow only the same explicitly registered personal series. A later
+        # acquisition on its own, a correction, or a wider basket is not an append.
+        source = first
+        original = first.request.dates
+        rows = sorted((row["interval"]["end"], key) for key, row in _source_rows(first.request)
+                      if row["name"] == name and row["symbols"] == list(first.request.symbols)
+                      and row["interval"]["start"] == original.start and row["interval"]["end"] > original.end)
+        initial = view._record["warmup"] + view._record["development"]
+        month = initial[0][:7]
+        days = [d for d in initial if d[:7] == month]
+        additions = [(first, days)]
+        for _, key in rows:
+            if source.request.dates.end[:7] > month:
+                break
+            updated = _load_source(roots, name, key=key)
+            previous = source.stored["plan"]["field_references"]
+            plan = updated.stored["plan"]
+            if ("date_view" in plan or updated.request.independent_history or updated.body["purpose"] != first.body["purpose"]
+                    or not all(ref in plan["field_references"] for ref in previous)):
+                raise DatasetIntakeError("Sample history is not an exact append")
+            available = scoped_sessions(checked_calendar(updated.stored, updated.headers), _initial_selection(updated))
+            # Previously closed dates cannot acquire new observations. A
+            # certified weekend extension advances only the calendar boundary.
+            # Compare full calendars. Prelisting days can precede the frozen
+            # common price anchor and must never enter the read window.
+            prefix = [d for d in available if d <= source.request.dates.end]
+            if prefix != source.stored["exchange_sessions"]:
+                raise DatasetIntakeError("Sample calendar changed")
+            new = [d for d in available if d > source.request.dates.end and d[:7] == month]
+            if new:
+                additions.append((updated, new))
+                days = days + new
+            source = updated
+        if protected.intersection(days):
+            raise DatasetIntakeError("Sample history includes protected sessions")
+        if any(item.stored.get("coverage_status") != "complete" or "member_indexes" not in item.stored
+               or not all(member_source(h) for h in item.headers.values()) for item, _ in additions):
+            raise DatasetIntakeError("Expected complete personal ETF member publications")
+
+        def current():
+            view.checkpoint()
+            for item, _ in additions[1:]:
+                item.checkpoint()
+
+        approved = tuple((item, tuple(dates)) for item, dates in additions)
+
+        def read(item, sessions, guard):
+            from prajna_core.data.etf_members import materialize
+
+            current()
+            if (not sessions or list(sessions) != sorted(set(sessions))
+                    or any(day[:7] != month for day in sessions)
+                    or not any(item is source and set(sessions) <= set(dates) for source, dates in approved)):
+                raise DatasetIntakeError("Unapproved ETF sample session")
+            selected = _narrow(_initial_selection(item), fields=["etf_close", "suspended"],
+                               start=sessions[0], end=sessions[-1])
+            _, gaps, objects = _assessment(item, selected, set(sessions))
+            if gaps:
+                raise DatasetIntakeError("Incomplete sample close or status")
+
+            def checkpoint():
+                guard()
+                current()
+
+            return materialize(roots.data, item.stored, objects, checkpoint)
+
+        current()
+        yield version, dataset, approved, current, read
+        current()

@@ -83,7 +83,10 @@ def test_verified_price_plan_and_execution(tmp_path, capsys, platform, transfers
     with datasets.open_personal_discovery(roots, "child") as view:
         original = personal_view_inputs(view)
         expected = view.portfolio_projection(**original[1])
+    before = set((roots.data / "market_data/etf_members").glob("*/*"))
     report = organize_for_reader(roots, symbols[:2], monkeypatch)
+    if native_layout_host():
+        assert set((roots.data / "market_data/etf_members").glob("*/*")) == before
     assert report["status"] == "recorded" and report["requests"] == 0
     assert report["dataset_id"] == original[0]["dataset_id"]
     counts = []
@@ -230,19 +233,40 @@ def test_new_named_price_basket_and_subwindow_reuse_the_exact_selection(tmp_path
             window.for_scoring(start, CUT)
 
     args = ["etf", "--workspace", str(ws)]
-    flags = ["--dataset", name, "--strategy", "sprout", "--score-start", start, "--score-end", end]
+    full = ["--dataset", name, "--strategy", "sprout"]
+    flags = [*full, "--score-start", start, "--score-end", end]
     assert discovery.main([*args, "preview", *flags]) == 0
     plan = json.loads(capsys.readouterr().out)
     reached = []
+    opens = []
+    open_portfolio = datasets.open_price_portfolio
+
+    def observed_open(roots, dataset_name, *, preview, version_id=None):
+        opens.append((dataset_name, preview))
+        return open_portfolio(roots, dataset_name, preview=preview, version_id=version_id)
+
+    monkeypatch.setattr(datasets, "open_price_portfolio", observed_open)
 
     def stop(roots, args, plan, package, projection, checkpoint, *, decision_scope=None):
         assert decision_scope is not None
-        assert projection["observations"] == expected["observations"]
+        if "scoring_window" in plan:
+            assert projection["observations"] == expected["observations"]
+        else:
+            assert projection["dev_calendar"] == list(parent["dev_calendar"])
         with decision_scope() as check:
             check()
-        reached.append(True)
+        reached.append(plan["preview_id"])
         raise etf_research.TrialError("test stop before worker")
 
     monkeypatch.setattr(etf_research, "_attempt", stop)
     assert discovery.main([*args, "run", *flags, "--run", "window", "--preview-id", plan["preview_id"]]) == 2
-    assert reached == [True]
+    assert reached == [plan["preview_id"]]
+    capsys.readouterr()
+    assert discovery.main([*args, "run", *flags, "--run", "direct"]) == 2
+    assert reached == [plan["preview_id"]] * 2
+    assert opens == [(name, False)] * 2
+    capsys.readouterr()
+    opens.clear()
+    assert discovery.main([*args, "run", *full, "--run", "direct_full"]) == 2
+    assert len(reached) == 3 and reached[-1] != plan["preview_id"]
+    assert opens == [(name, False)]

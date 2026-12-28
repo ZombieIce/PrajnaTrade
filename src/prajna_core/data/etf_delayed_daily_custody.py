@@ -7,6 +7,7 @@ from prajna_core.contracts.schema import canonical_json, digest, session, sha256
 from prajna_core.data.daily_package import package_instant
 from prajna_core.data.etf_delayed_daily import delayed_daily_members
 from prajna_core.data.etf_shadow_observation_store import day_object_name
+from prajna_core.data.market_objects import file_identity
 from prajna_core.workspace.setup import owner_workspace_reference
 
 
@@ -19,8 +20,7 @@ def file_pin(info):
     if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
             or info.st_uid != os.geteuid() or info.st_nlink != 1 or not 0 < info.st_size <= 4*1024*1024):
         raise ValueError('Unsafe independent delayed daily packet')
-    return (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns,
-            info.st_uid, info.st_mode, info.st_nlink)
+    return file_identity(info)
 
 
 def packet_identity(fd, ref):

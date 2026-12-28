@@ -107,10 +107,13 @@ def _serialized_use(store, authorization_id):
 
 
 def execute_named_validation(roots, store, identity, authorization_id, *, acknowledge_overlap=False):
-    authority = NamedValidationAuthority(identity, authorization_id)
-    check_named_authority(roots, authority, reserved=False)
-    with _serialized_use(store, authorization_id):
-        return _execute(roots, store, identity, authorization_id, acknowledge_overlap=acknowledge_overlap)
+    from prajna_core.data.etf_personal_dataset import personal_read_scope
+
+    with personal_read_scope():
+        authority = NamedValidationAuthority(identity, authorization_id)
+        check_named_authority(roots, authority, reserved=False)
+        with _serialized_use(store, authorization_id):
+            return _execute(roots, store, identity, authorization_id, acknowledge_overlap=acknowledge_overlap)
 
 
 def _execute(roots, store, identity, authorization_id, *, acknowledge_overlap=False):
@@ -187,7 +190,9 @@ def _replay(roots, store, authority, bundle, package, summary, usage, attempt):
 
     from prajna_core.data.etf_personal_validation import read_personal_validation_projection
 
-    with ExitStack() as transaction:
+    from .observed_store_io import frozen_read_scope
+
+    with frozen_read_scope(), ExitStack() as transaction:
         db = transaction.enter_context(closing(store.connect()))
         # Keep the final Data-side read-only authority check possible even if
         # a staged report spans many pages; acquire the exclusive lock only at commit.
@@ -670,17 +675,34 @@ def _admit_personal_tracking(roots, store, identity, receipt, *, admission_id, a
                 db.rollback()
 
 
-def read_named_report(roots, store, receipt):
-    """Read a previously saved report only in its current owner/source scope."""
-    from prajna_core.data.etf_personal_dataset import open_personal_validation_reference
+def verify_named_report_view(roots, store, identity):
+    """Check the current viewing scope of a receipt already verified by the store."""
+    from prajna_core.data.etf_personal_dataset import verify_personal_validation_report
 
+    bundle = store.bundle(identity)
+    ref = bundle["named_reference"]
+    if named_validation_profile(bundle)[0] == "personal_validation":
+        if digest(ref) != bundle["candidate"]["split_identity"]:
+            raise ValueError("Named report differs from the original frozen reference")
+        verify_personal_validation_report(roots, ref)
+    else:
+        _check_report_source(roots, ref)
+
+
+def read_named_report(roots, store, receipt):
+    """A run retry still requires the full source check."""
     report = store.report(receipt)
     bundle = store.bundle(report["candidate_digest"])
-    ref = bundle["named_reference"]
+    _check_report_source(roots, bundle["named_reference"])
+    return report
+
+
+def _check_report_source(roots, ref):
+    from prajna_core.data.etf_personal_dataset import open_personal_validation_reference
+
     parent = ref.get("parent")
     options = {"parent_dataset_name": parent["dataset_name"], "parent_version_id": parent["dataset_id"]} if parent else {}
     with open_personal_validation_reference(roots, ref["dataset_name"], version_id=ref["dataset_id"], **options) as (actual, checkpoint):
         if actual != ref:
             raise ValueError("Named report source and original parent differ")
         checkpoint()
-    return report

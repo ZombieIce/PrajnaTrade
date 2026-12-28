@@ -5,11 +5,10 @@ from datetime import UTC, datetime
 
 import pytest
 from cli_helpers import data_report
-from test_etf_independent import independent
 from test_personal_etf_shared_cut import CUT, END
 from test_v2_etf_basket_continuity import START, invented_basket_history
 from test_v2_etf_builds import no_payload
-from test_v2_etf_history import history
+from test_v2_etf_history import history, legacy_daily
 from test_v2_etf_history import transfers as transfers
 from test_workspace_setup import initialize
 from test_workspace_setup import platform as platform
@@ -34,9 +33,11 @@ def test_frozen_subset_storage(tmp_path, capsys, platform, transfers, monkeypatc
         return history(ws, capsys, "--personal-research", *args, start=START, end=END, code=code)
 
     if storage == "mixed":
-        intake("--execute", "--dataset", "seed", "--symbols", symbols[0])
-    if storage != "daily":
-        independent(monkeypatch)
+        with monkeypatch.context() as old_writer:
+            legacy_daily(old_writer)
+            intake("--execute", "--dataset", "seed", "--symbols", symbols[0])
+    if storage == "daily":
+        legacy_daily(monkeypatch)
     parent = intake("--execute", "--dataset", "parent", "--symbols", *symbols)["etf_handoff_version"]
     report = mv.read_pack_receipt(roots.data, parent)
     headers = [mv.read_daily_version_header(roots.data, v) for v in report["plan"]["versions"]]
