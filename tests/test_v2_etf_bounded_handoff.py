@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta
 
 import pytest
 from cli_helpers import data_report, repo_root
-from test_v2_etf_history import FUNDS, history
+from test_v2_etf_history import FUNDS, history, legacy_daily
 from test_v2_etf_history import transfers as transfers
 from test_v2_etf_research_bridge import operator as operator
 from test_v2_observed_discovery import MACOS
@@ -69,7 +69,10 @@ def test_installed_bounded_handoff_inherits_original_cut_without_dirtying_archiv
                 "historical_discovery", "--allow-l3", "--expires-at", "2099-01-01T00:00:00+08:00")
 
     transfers.amend = populate
-    parents = [old_history(FUNDS), old_history(EXTRA)]
+    # These custody tests corrupt physical daily partitions of an older publication.
+    with monkeypatch.context() as writer:
+        legacy_daily(writer)
+        parents = [old_history(FUNDS), old_history(EXTRA)]
     old_grant = data_report(tmp_path, capsys, *issue(parents[0]), *query_scope(FUNDS, last))["grant_id"]
     base = prepare_etf_discovery(roots, name="base", research_grant=old_grant, warmup=0)
     cutoff = base["development"][-1]

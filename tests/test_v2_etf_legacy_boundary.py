@@ -7,7 +7,7 @@ from hashlib import sha256
 import pytest
 from cli_helpers import repo_root
 from test_v2_etf_basket_continuity import FIVE, THIRTEEN
-from test_v2_etf_history import history
+from test_v2_etf_history import history, legacy_daily
 from test_v2_etf_history import transfers as transfers
 from test_v2_etf_research_bridge import operator as operator
 from test_v2_observed_discovery import MACOS
@@ -77,7 +77,10 @@ def test_installed_legacy_owner_keeps_the_exact_frozen_five_to_thirteen_cut(
                         *options, allowed=set(), **context)["grant_id"]
 
     transfers.amend = populate
-    parents = [capture(FIVE), capture(added)]
+    # These custody tests corrupt physical daily partitions of an older publication.
+    with monkeypatch.context() as writer:
+        legacy_daily(writer)
+        parents = [capture(FIVE), capture(added)]
     original_grant = grant(parents[0], FIVE, end, "2098-01-01T00:00:00+08:00")
     common = ("--template", "permanent", "--warmup", "120")
     legacy = ("--name", "old_five", "--research-grant", original_grant, "--strategy", "five", *common)
