@@ -1,9 +1,11 @@
 """Development columns survive maintenance but cannot shadow an exact original."""
 import json
 import os
+import sys
 from collections import Counter
 from datetime import date, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from cli_helpers import data_report
@@ -21,6 +23,14 @@ from prajna_core.data import etf_handoff, etf_history, etf_members
 from prajna_core.data import etf_personal_dataset as datasets
 from prajna_core.data.etf_threshold_reports import seal_trial
 from prajna_core.workspace.roots import resolve_workspace
+
+
+@pytest.fixture
+def managed_root():
+    # Each physical read checks all ancestors. Give the synthetic installation
+    # its own short private path, independent of pytest's worker directory depth.
+    with TemporaryDirectory(dir="/private/tmp" if sys.platform == "darwin" else None) as folder:
+        yield Path(folder).resolve() / "managed"
 
 
 def reject_at_publication(path, check, target):
@@ -45,8 +55,8 @@ def reject_at_publication(path, check, target):
 
 @pytest.mark.parametrize("platform", [True], indirect=True)
 @pytest.mark.usefixtures("isolated_market_roots")
-def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform, transfers, monkeypatch):
-    ws = tmp_path / "managed"
+def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform, transfers, monkeypatch, managed_root):
+    ws = managed_root
     assert initialize(ws, platform).returncode == 0
     roots = resolve_workspace(ws)
     days = independent_fixture_days()
@@ -323,13 +333,13 @@ def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform
 
 @pytest.mark.parametrize("platform", [True], indirect=True)
 @pytest.mark.usefixtures("isolated_market_roots")
-def test_precision_predecessor_keeps_the_admitted_witnesses(tmp_path, capsys, platform, transfers, monkeypatch):
+def test_precision_predecessor_keeps_the_admitted_witnesses(tmp_path, capsys, platform, transfers, monkeypatch, managed_root):
     from test_v2_etf_history import END, START
 
     from prajna_core.data import acquisition
     from prajna_core.data.market_versions import read_daily_version_header, read_pack_receipt
 
-    ws = tmp_path / "managed"
+    ws = managed_root
     assert initialize(ws, platform).returncode == 0
     roots = resolve_workspace(ws)
 
