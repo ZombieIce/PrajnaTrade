@@ -393,6 +393,8 @@ def _run(roots, args, view, meta, selection, binding, plan, package):
             if current.identity(plan["parameters"]).to_json() != plan["package"]:
                 raise TrialError("Strategy changed during execution")
             view.checkpoint()
+        if "dataset_id" in binding and named_price_request(args):
+            view.check_admitted_inputs()
 
     report = {
         **plan, "run_name": args.run, "dev_calendar": plan["development"],

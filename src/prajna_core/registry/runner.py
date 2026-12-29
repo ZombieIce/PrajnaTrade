@@ -10,7 +10,7 @@ import sysconfig
 import tempfile
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from time import monotonic
 
@@ -81,6 +81,11 @@ def inject_history(
     *, observed_sparse_bars: bool = False,
 ) -> DecisionContext:
     """Slice orchestrator-supplied prehistory; plugins receive no lake paths."""
+    dates, windows = _history_windows(package, context, history, observed_sparse_bars)
+    return replace(context, history_windows=dates, warmup_windows=windows)
+
+
+def _history_windows(package, context, history, observed_sparse_bars):
     counts = dict(package.manifest.history_requirements)
     if package.manifest.warmup_sessions:
         counts["bars"] = max(counts.get("bars", 0), package.manifest.warmup_sessions)
@@ -118,7 +123,22 @@ def inject_history(
                 raise ValueError("Insufficient declared cold-start history")
             windows[name] = clean[-count:]
             dates[name] = sessions[-count:]
-    return replace(context, history_windows=dates, warmup_windows=windows)
+    return dates, windows
+
+
+def _replay_context(package, context, history, *, observed_sparse_bars):
+    """Export a fresh wire frame from a validated context and this decision's checked rows."""
+    if (not observed_sparse_bars or type(context) is not DecisionContext
+            or package.manifest.market != "cn_etf" or not history or tuple(history) != ("bars",)):
+        return inject_history(package, context, history, observed_sparse_bars=observed_sparse_bars).to_json()
+    dates, windows = _history_windows(package, context, history, observed_sparse_bars)
+    # The context is already frozen. Both new windows have fresh containers,
+    # with strictly prior sessions and frozen rows. Export them once in the
+    # original field order without reconstructing the entire DecisionContext.
+    frame = {f.name: json_value(getattr(context, f.name)) for f in fields(context)}
+    frame["history_windows"] = dates
+    frame["warmup_windows"] = {"bars": json_value(tuple(windows["bars"]))}
+    return frame
 
 
 def _require_backend() -> str:
@@ -283,10 +303,10 @@ class RestrictedRunner:
             def decide(context, state, *, history=None):
                 if self.on_decision is not None:
                     self.on_decision(context.signal_date)
-                context = inject_history(package, context, history, observed_sparse_bars=observed_sparse_bars)
+                frame = _replay_context(package, context, history, observed_sparse_bars=observed_sparse_bars)
                 state = json_value(freeze_json(state))
                 channel.check_state(state)
-                result = channel.exchange({"context": context.to_json(), "state": state},
+                result = channel.exchange({"context": frame, "state": state},
                                           day=context.signal_date)
                 if result.get("status") != "ok":
                     raise PluginExecutionError("plugin_execution_failed")

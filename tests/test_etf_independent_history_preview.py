@@ -31,7 +31,7 @@ from prajna_core.workspace.roots import resolve_workspace
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
 
-def _fixture_days():
+def independent_fixture_days():
     start = date(2026, 1, 5)
     return [(start + timedelta(days=i)).isoformat() for i in range(210)
             if (start + timedelta(days=i)).weekday() < 5][:140]
@@ -173,7 +173,7 @@ def test_independent_history_preview_reuses_only_authorized_metadata(tmp_path, c
         from test_v2_etf_history import legacy_daily
 
         legacy_daily(monkeypatch)
-    days = _fixture_days()
+    days = independent_fixture_days()
     first, end, cut = days[0], days[-1], days[134]
     four = ("510880", "513500", "511010", "518880")
     five = (*four, "511260")

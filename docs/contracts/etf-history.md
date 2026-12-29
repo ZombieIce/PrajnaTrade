@@ -163,8 +163,21 @@ reference after comparing the original authorized observations to the
 committed files. Never replace conflicting or damaged objects.
 
 Preview and run report `data_layout` as `daily_partitions`, `member_file`
-or `frozen_columns`. When an independent price selection starts earlier than
-the committed columns, the plan reports `daily_partitions+frozen_columns` or
+or `frozen_columns`. Once the original archive or the verified direct parent
+has an active migration commitment, its member indexes supply the entire
+authorized window. The price preview binds the original version and indexes.
+A narrower selection keeps that binding and its own cut. Missing or damaged
+members cannot trigger a fallback to Development columns or daily partitions.
+Explicit maintenance can still verify an earlier Development commitment.
+
+For a migrated independent price view, the same locked command uses the
+authenticated parent headers collected while deriving the child. Layout and
+projection still check the current parent registration, freeze, Build, version
+and evidence objects, acquisition links, rights and deadlines. No command
+inherits an earlier permission decision.
+
+For archives without that migration, when an independent price selection
+starts earlier than the committed columns, the plan reports `daily_partitions+frozen_columns` or
 `member_file+frozen_columns` in chronological order. A changed layout
 invalidates the preview. Without
 a binding or independent commitment, complete legacy archives retain their
@@ -212,7 +225,32 @@ has no authority to read protected price data.
 Confirmation records only a new source. Use the normal `etf-dataset --name NAME`
 preview and its confirmation with the returned source version, original
 `--warmup 120` and original `--discovery-end` to freeze that independent dataset.
-Price-only Discovery can use committed columns of the original parent or
+
+For price-only Discovery a completed migration of the direct parent takes
+precedence over Development columns for every scoring window. The locked
+reader checks the sealed parent and child handoffs and their exact shard
+references. It reads the child basket's version headers and field receipts
+once for its frozen calendar, observation times and field permissions.
+This does not read bars for the parent basket. The complete intake audit of
+unselected historical copies belongs to publication, update and deep review.
+
+The reader verifies installation ancestry around the metadata batch, while
+checking the active owner, private roots, source controls and deadlines within
+it. Layout, projection and publication recheck both freezes and Builds, current
+acquisition links and physical bindings of the admitted evidence. A missing or
+changed dependency stops the operation. Preflight and projection bind the
+selected member files and indexes. Publication checks their identities again
+without reading prices or decoding indexes. For precision corrections, this
+includes the predecessor header, receipt and acquisition witnesses. A source
+admitted with a single witness remains valid, but a pair losing a witness
+during the run is rejected. Migrated direct baskets and subsets that inherit
+their parent's cut retain their full admission checks. Publication also
+rechecks their selected source links, freezes and Builds, including the
+original cut for an inherited subset. The requested warmup and scoring range
+still constrain every price read. No admission survives the command.
+
+Only when the parent has no migration commitment can price-only Discovery
+use committed columns of the original parent or
 another basket derived directly from it. Data checks the existing freeze
 index, owner, handoff versions, shard and field references. The chosen
 layout must cover all requested members and fields for a continuous suffix

@@ -84,7 +84,7 @@ def test_sample_reads_only_signed_closes_and_continues(tmp_path, capsys, transfe
         summary[stage] = dict(stats)
         stats.clear()
 
-    def observe(data, report, symbol, requested, check):
+    def observe(data, report, symbol, requested, check, *, bindings=None):
         opens.append((symbol, sorted(requested), set.union(*requested.values())))
         lake = market_objects.market_lake(data)
         idx = json.loads(checked(market_objects.market_object(
@@ -114,12 +114,13 @@ def test_sample_reads_only_signed_closes_and_continues(tmp_path, capsys, transfe
         reads = []
         with monkeypatch.context() as local:
             local.setattr(os, "pread", trace)
-            rows = read(data, report, symbol, requested, check)
+            rows = read(data, report, symbol, requested, check, bindings=bindings)
         assert not pending
         return rows
 
     monkeypatch.setattr(legacy_v1, "checked_bytes", count_bytes)
     monkeypatch.setattr(market_objects, "read_pinned_market_object", count_pin)
+    monkeypatch.setattr(etf_members, "read_pinned_market_object", count_pin)
     monkeypatch.setattr(etf_members, "_read_member", observe)
     monkeypatch.setattr(market_versions, "_partition_rows", lambda *a, **kw: pytest.fail("daily read"))
     for family in ("etf_momentum", "etf_price_volume"):
