@@ -38,13 +38,7 @@ jobs:
       - name: Install package and test dependencies
         run: |
           python -m pip install -e ".[test,daily]"
-          python -I - <<'PYTHON'
-          import duckdb
-          with duckdb.connect(config={"autoinstall_known_extensions": False}) as con:
-              for name in ("sqlite_scanner", "ducklake"):
-                  con.install_extension(name, repository_url="https://extensions.duckdb.org")
-                  con.load_extension(name)
-          PYTHON
+          python -I scripts/ci_daily.py
       - name: Run fast test suite
         env:
           CI_BASE: ${{ github.event.pull_request.base.sha }}
