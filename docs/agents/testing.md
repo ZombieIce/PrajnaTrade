@@ -67,8 +67,8 @@ cross-cut/missing-session labels), and `tests/test_discovery_workspace.py`
 (fail-closed launcher plus real macOS permission matrix and isolated-output
 invariance, marked `isolation`). `tests/test_ml4t_research_extra.py` cleanly skips
 without optional dependencies and constructs a native ML4T DataFeed when
-`.[ml4t]` is installed. `.github/workflows/ml4t-research.yml` runs
-`scripts/ci.py ml4t` via the test shell with `.[test,ml4t]`; the existing base and macOS isolation
+`.[ml4t]` is installed. The [full workflow](../../.github/workflows/tests.yml) runs both extra modules
+with `scripts/ci.py ml4t --extras-only` via the test shell with `.[test,ml4t]`; the existing base and macOS isolation
 jobs cover the no-extra and real-kernel boundaries respectively.
 
 For #220, `tests/test_workspace_setup.py` installs a synthetic offline wheel
@@ -113,7 +113,7 @@ PYTHONPATH=src python -m pytest -q tests/test_acceptance_cli.py
 `pytest (fast, ubuntu)` runs `-m "not isolation"` with `pytest-xdist` on Linux,
 `pytest (isolation, macos)` runs `-m isolation` with `pytest-xdist` on macOS,
 and `ruff` runs on Linux. See the [impact selector and full fallback](ci.md)
-for integration feature PRs. Run the relevant CLI tests first for local iteration.
+for Draft and Ready PRs. Run the relevant CLI tests first for local iteration.
 If a provider test raises `PermissionError` while binding a loopback HTTP
 server, run that test on the host or use the full CI result for the same commit.
 
@@ -142,7 +142,7 @@ packages without loading them. V1 cannot import V2; V2 can import V1 only
 through `prajna_core.adapters.legacy_v1`. Imports between V2 modules must be
 acyclic, including dependencies introduced by package re-exports.
 
-The [package imports workflow](../../.github/workflows/package-imports.yml)
+The [full workflow’s package imports job](../../.github/workflows/tests.yml)
 installs the project in fresh editable and wheel environments and imports
 both packages and the bridge from outside the checkout, without `PYTHONPATH`.
 
