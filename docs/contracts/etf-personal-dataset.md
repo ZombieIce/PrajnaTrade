@@ -1,5 +1,9 @@
 # Fresh local ETF dataset intake and Development freeze
 
+[Current source policy](../architecture/v2-overview.md#scope-and-transition)
+permits offline reuse of existing authorized archives only for BaoStock.
+Stop and report missing coverage. Do not execute new online intake.
+
 The [member-file layout](etf-history.md) changes no cut or permission.
 A live PersonalDatasetView can call `for_scoring(start, end)` then
 `member_observations(**selection)` for sorted admitted cells including
@@ -26,16 +30,11 @@ client is a dependency, not permission to access or retain market data.
 Do not add it manually to a previously recorded environment: package
 verification still requires an exact match.
 
-1. Preview coverage with the ordinary `prajna-data etf-history --preview`
-   first. With source permission for private local research, execute the
-   exact requested symbols and dates using `etf-history --execute
-   --personal-research --dataset NAME`. This action binds the named source
-   to the active managed workspace and its exact native version, retaining
-   the source receipt, contents, scope and rights. It does not create a
-   study Grant, place prices in a Discovery worker or silently select a cut.
-   Existing archive state cannot be used to bootstrap the dedicated
-   workspace. A retained authorized source can be reused without a new
-   transfer; the intake and initial freeze are distinct.
+1. Check the existing authorized named source in its original workspace.
+   The historical intake bound the exact native version, receipt, contents,
+   scope and rights. It did not create a study Grant, pass prices to a
+   Discovery worker or select a cut. A different archive cannot bootstrap
+   this workspace. Intake and initial freeze are distinct.
 2. Use `prajna-data etf-dataset --name NAME --warmup N` with exactly one
    `--discovery-end YYYY-MM-DD`, `--holdout-years N`, or
    `--discovery-percent P` (including 70). A new family may instead explicitly

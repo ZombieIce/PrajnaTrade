@@ -9,8 +9,8 @@ Use [ADR 0005](docs/adr/0005-v2-observed-daily.md) and the
 previews, skill responses and reports. CLI `display_labels` is a legend, not
 evidence of access, coverage or successful execution.
 
-- **Discovery 数据** (Discovery data): the first 70% of a cycle's eligible
-  calendar, materialized separately for research. Existing `development`,
+- **Discovery 数据** (Discovery data): the released research interval,
+  materialized separately (the first 70% for fixed 70/30 cycles). Existing `development`,
   `dev_snapshot_id` and `DevDataProjection` refer to this side.
 - **Validation 数据** (Validation data): the remaining protected segment,
   historically `trailing`. This label never grants Discovery access.

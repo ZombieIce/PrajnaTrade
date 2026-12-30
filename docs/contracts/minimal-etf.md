@@ -2,10 +2,10 @@
 
 ## Start with ETF codes and dates
 
-Use the installed operator CLI from a trusted platform environment. No
-strategy, supplier file, checksum, catalog or main-board download is needed.
-Install the [optional source extra and read its limits](acquire-daily.md)
-before an authorized network request. A dry run from an empty workspace:
+[Current source policy](../architecture/v2-overview.md#scope-and-transition)
+limits BaoStock to authorized offline archives. Stop on missing coverage.
+Use the original scope and archive pins with `--offline`. This historical
+example demonstrates the local preview only.
 
 ```bash
 ws=$(mktemp -d)
@@ -26,29 +26,20 @@ data queries per attempt (calendar plus identity and history per ETF),
 not a market directory. Preview makes zero requests. `--check-isolation`
 only probes local worker isolation on native macOS.
 
-**When only one source attempt is authorized**, run
-`funds --preview --no-retry`. Confirm `estimate.attempt_limit: 1`, then
-only if authorized run `funds --execute --no-retry`. Include the flag on
-both commands; preview does not persist execution settings. This permits
-one serial session (35 s worker timeout) and **no second worker or
-backoff** after a disconnect or timeout. An exact cache hit needs no
-worker. This is not a one-query limit. It neither changes the data
-plan ID or archive binding nor provides permission. Without the flag the
-default remains up to two attempts. This option is only for source
-previews and executions, not offline reuse, file/version reads,
-isolation checks, synthetic inputs or the generic `acquire-daily` command.
+**Historical transport only.** Live execution is disabled by project policy.
+Earlier `--no-retry` previews and executions pinned one attempt
+(`estimate.attempt_limit: 1`, one 35 s worker). The default allowed two.
+This flag never conferred permission and does not apply to offline reads.
 
-- **Access:** Check the plan, source terms, limits and authorization
-  including [the ETF transport retry policy](acquire-daily.md). Only
-  then replace `--preview` with `--execute`. No archive by default.
+- **Historical access:** See [transport limits](acquire-daily.md).
   A validated transfer without retention rights exits 3 with
   `partial / archive_permission_required`. Only the operator sees
   per-code first/last dates, missing, zero-volume and suspended dates
   plus units and the acquisition summary. No raw rows, source response
   hashes, receipts or version. No verified transfer means no per-code
   coverage. Report a source pause or partial result; do not loop.
-- **Publication:** Only with independently verified rights to archive
-  the SDK results, normalized data and receipts, also pass
+- **Historical publication:** Archiving SDK results, normalized data and
+  receipts required independent rights and
   `--archive-reference <nonsecret-license-id> --confirm-private-archive <plan_id>`.
   The ID is from that exact preview, not a license. No daily rows
   leaves a partial report, not a publication. On success, the operator

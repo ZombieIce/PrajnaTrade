@@ -29,7 +29,7 @@ Built on **ML4T + a-stock-data + Prajna Core** — turning autonomous agent rese
 
 ## Research & Governance Flow
 
-`Discovery (70% Discovery 数据)` → `Validation (30% Validation 数据, isolated)` → `Human Admission` → `Shadow Live (Isolated Per-Release Ledgers)`
+Fixed 70/30 cycle example · `Discovery (70% Discovery 数据)` → `Validation (30% Validation 数据, isolated)` → `Human Admission` → `Shadow Live (Isolated Per-Release Ledgers)`
 
 - **Single cut (70/30 optional for personal ETFs):** Discovery uses only the materialized research projection. Strategy code (策略代码) runs in isolation. Daily updates never move a cycle's cut.
 - **Observed daily policy in this revision:** observations do not certify exchange coverage or opening eligibility. Record Validation usage and acknowledge repeats on overlap. Complete, explainable candidate and benchmark results plus a valid receipt allow human admission regardless of returns. Replay is not forward performance.

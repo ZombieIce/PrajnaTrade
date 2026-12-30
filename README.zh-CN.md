@@ -29,7 +29,7 @@
 
 ## 研究与治理主线
 
-`Discovery（70% Discovery 数据）` → `Validation（30% Validation 数据，隔离执行）` → `人工准入` → `Shadow Live（每版本独立模拟账本）`
+固定 70/30 周期示例 · `Discovery（70% Discovery 数据）` → `Validation（30% Validation 数据，隔离执行）` → `人工准入` → `Shadow Live（每版本独立模拟账本）`
 
 - **单次切分（个人 ETF 可选 70/30）：** 每个研究周期只切一次。研究阶段只能读取 Discovery 数据投影；策略代码在受限环境执行。增量更新不重切。
 - **本版本的观测路径：** `observed_union` 不证明交易所历史完整或开盘可成交。Validation 记录使用情况，重叠时警告、确认后可继续。策略与基准全期结果可解释且回执有效后，由人决定是否准入该版本，不要求跑赢。历史回放不计入前向业绩。

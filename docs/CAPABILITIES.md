@@ -60,7 +60,7 @@ prajna-setup verify
 prajna-data etf-history --start 2020-01-01 --end 2025-12-31 --preview
 ```
 
-1. **获取与复用。** 安装可选 `source` 依赖。按个人使用与归档许可执行。既有 BaoStock 接口的日期上限为上海昨日。按 [#454](https://github.com/ZombieIce/PrajnaTrade/issues/454) 禁止新取数、日历、重试和隐式回退，仅在原范围内复读旧档。先确认目录和上市信息，按标的、日期分片。相同授权下复用已核实的分片，延长区间只补缺口；中断后重复原请求可继续。用 `--offline --version` 精确复读。参见 [入口实现](../src/prajna_core/data/etf_history.py)。
+1. **旧档复用。** 按 [#454](https://github.com/ZombieIce/PrajnaTrade/issues/454) 禁止 BaoStock 新取数、日历、重试和隐式回退。用原范围与 `--offline --version` 精确复读已获准的分片。缺档报告并停止。参见 [入口实现](../src/prajna_core/data/etf_history.py)。
 2. **质量与时点。** 保留未复权价格、单位、缺报、零成交和隔离原因。获准私存的原生 BaoStock 未复权 ETF 日线按来源和单位判定，不按代码放行；整元成交额超出价量两界不超过 0.50 元时保留原值并提示，区间内的小数成交额正常保留；真实冲突及占位价不能冒充有效成交。经济生效、历史可见证据、实际收件和可查询时间分开。精确证据、可信同期上界和 L3 探索假设需要区分。今天下载不能证明当日系统已收到。
 3. **旧 Grant 路径的授权与切分。** 从同一发布版本经 `authorize-etf-research` → `build-daily --cycle-reference` → `cycle-daily` → `project-daily`。Build 固定读哪些版本、字段和区间，周期固定共同起点、预热及一次 70/30 切分。按交易日取前 70% 向下取整为 Discovery，其余为 Validation。各策略不因参数变化重新切分，后续缺口仍留在日历上。研究代码只得到允许的投影。[Build 契约](contracts/daily-build.md) · [周期契约](contracts/daily-cycle.md)
 4. **使用和撤权。** 新许可按明确期限签发；只有来源明确允许的个人归档探索研究才可显式选择持续到撤销，来源限制仍生效。 审阅、研究、拟合权限分开。读取和缓存复用都核对现权。可用 `revoke-etf-research` 撤销。升级后旧授权不继承，只有可核验的历史链能跨代撤销。重叠计数只计可证明属于同一物理工作区的历史；链不完整时显示未知，不能据此宣称样本独立。[撤权](https://github.com/ZombieIce/PrajnaTrade/pull/409) · [重叠披露](https://github.com/ZombieIce/PrajnaTrade/pull/410)
@@ -167,7 +167,7 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 - 若只研究冻结 Development 的一段，在命名数据集的 `etf preview` 和 `run` 同时传 `--score-start`、`--score-end`（含两端，须为本篮已冻结交易日）。沿用预热长度，候选和两基准从初始现金、零持仓重新起算；不继承旧仓、不重切、不打开留出区。这是独立试验，和对齐旧回执净值不同。未指定日期仍是原全窗。需含息时按[子窗证据规则](research/etf-research-income.md)使用从实际预热首日至计分末日的版本；登记时未持有，不因派息落在计分窗而取得现金。
 
 - 命名数据集的跨篮子比较用 `prajna-discovery etf compare --dataset-run 数据集甲/monthly --dataset-run 数据集乙/monthly --format html`（试验名使用登记时的英文标识，例如 `monthly`）。每个数据集独立复核当前权限，必须共享原冻结边界，候选在回执中记录的生效调仓频率必须一致；试验名不能代替频率证据。只比较已保存的共同窗口净值，不重跑、不重置持仓、不读取验证行情。
-- 在独立新建的受管工作区，先核对私有来源和历史覆盖，再用 `prajna-data etf-history --execute --personal-research --dataset NAME` 登记获准的来源版本；不读旧工作区、不创建逐研究 Grant。
+- 复用同一受管工作区已登记的命名来源和原许可。旧 `etf-history --execute` 可触发联网，当前禁用。缺档报告并停止，不读其他工作区、不创建逐研究 Grant。
 - 正式安装同时登记锁定的 ML4T 与来源依赖（BaoStock 0.9.4）；只安装客户端并不取数。旧环境不自动更改，依赖校验不放宽。
 - 正式取数中止时显示已归档/待补分窗、暂停标记及已证实的失败阶段；缺少脱敏证据时不猜来源错误。先零请求重算差集，不自动扩大请求或重试。
 - 在同一物理工作区及数据根内，显式升级后可沿完整可验证的安装代际链续接原命名数据集和已归档分窗；不改原身份、来源凭据、撤回或冻结。代际证据缺失、换根或许可失效仍拒绝。
