@@ -24,7 +24,7 @@ def test_cross_basket_address_space_is_explicit():
 
 
 @pytest.fixture
-def operator(monkeypatch):
+def operator(monkeypatch, tmp_path, isolated_market_roots):
     class View:
         def __init__(self, code, days, origin="o" * 64):
             self.metadata = {
@@ -88,8 +88,19 @@ def operator(monkeypatch):
     monkeypatch.setattr(etf_personal_dataset, "open_personal_discoveries", opened, raising=False)
     monkeypatch.setattr(etf_research_reports, "personal_trial_path", path)
     monkeypatch.setattr(etf_research_reports, "restore", restore)
-    monkeypatch.setattr(etf_research, "resolve_workspace", lambda _: object())
+    monkeypatch.delenv("PRAJNA_DATA_BACKEND", raising=False)
+    monkeypatch.setenv("PRAJNA_WORKSPACE_DIR", str(tmp_path))
     return views, rows, pending
+
+
+def test_independent_root_never_opens_legacy_baskets(operator, tmp_path, capsys):
+    views, _, _ = operator
+    roots = etf_research.resolve_workspace(tmp_path)
+    (roots.state_path.parent / "price-windows").mkdir(parents=True)
+    pairs = ("--dataset-run", "twelve/monthly", "--dataset-run", "thirteen/monthly")
+    assert etf_research.dispatch(arguments(*pairs)) == 2
+    assert 'blocked' in capsys.readouterr().out
+    assert not any(v.evidence_calls for v in views.values())
 
 
 def test_compare_named_receipts_by_common_nav_not_full_returns(operator, capsys):
