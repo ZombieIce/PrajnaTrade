@@ -2,9 +2,9 @@
 
 import gzip
 import shutil
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.request import urlopen
 
 import duckdb
 
@@ -17,9 +17,12 @@ def main():
         for name in ("sqlite_scanner", "ducklake"):
             path = Path(tmp) / f"{name}.duckdb_extension"
             url = f"https://extensions.duckdb.org/{version}/{platform}/{path.name}.gz"
-            with urlopen(url, timeout=60) as response, path.open("xb") as out:
-                with gzip.GzipFile(fileobj=response) as data:
-                    shutil.copyfileobj(data, out)
+            archive = path.with_suffix(".gz")
+            subprocess.run(
+                ["curl", "-qfsS", "--max-time", "90", "--output", archive, url], check=True
+            )
+            with gzip.open(archive) as data, path.open("xb") as out:
+                shutil.copyfileobj(data, out)
             db.install_extension(str(path))
             db.load_extension(name)
 
