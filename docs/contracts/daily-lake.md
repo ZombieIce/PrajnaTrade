@@ -30,6 +30,8 @@ live research or account root. A dedicated workspace with a private price window
 The base install exercises discovery and pure observation logic. It cannot
 certify persistence. For that, install `.[test,daily]` in isolation, verify
 both extensions load offline, and require zero skips in the daily suite.
+CI installs the daily extra for collection. Both Linux test jobs provision
+signed extensions during setup. Tests and product reads never install them.
 
 ```bash
 python -c 'import duckdb; c = duckdb.connect(config={"autoinstall_known_extensions": False}); c.execute("load sqlite; load ducklake")' &&
@@ -204,13 +206,25 @@ stock projection rounds decimal turnover half up to cents, stored in
 ten-thousandths. The source remains unchanged. Unexplained gaps, delisting dates, and estimated
 first bars are not proof of trading status or eligibility.
 
-Only the approved Quark annual projection rounds share volume to the nearest
-hundred (half up). A rounded zero does not imply suspension. For a source
-already in round lots, an out-of-range turnover equivalent to less than
-100 shares retains its reported quantity and rounded amount. At or above
-100 shares, require separately approved block-trade evidence and validate
-the residual against the day's price range. Quarantine unresolved keys.
-Keep the original unchanged. This rule never rounds TDX share volume.
+Quark stock projections round positive share counts to the nearest hundred
+(half up). A rounded zero does not imply suspension. Standalone shards
+require turnover consistent with the rounding interval. When odd lots are
+supplied, check the actual shares before rounding. TDX keeps actual shares.
+
+For an annual source already in positive round lots, retain reported volume
+and cent-rounded turnover if the boundary discrepancy is strictly less than
+100 shares. Larger discrepancies, including exactly 100 shares, need one of
+two separately approved checks bound to the original bar.
+
+* For a block trade, verify the residual volume and turnover against the
+  intraday price range after removing the evidenced trade.
+* For a one-price day, require matching TDX OHLC and 1–99 more actual shares
+  than the reported volume. TDX cent-denominated turnover must agree with
+  price times actual shares within CNY 0.05. The two turnover amounts must
+  differ by at most CNY 50 **and** at most one ten-millionth of TDX turnover.
+
+Quarantine unresolved annual keys. Preserve originals. The TDX cross-check
+never substitutes a price or volume into the Quark series.
 
 On first use the trusted source can stage an active 0600 control at
 `.prajna/price-windows/NAME.json` with an approved origin and no snapshot,

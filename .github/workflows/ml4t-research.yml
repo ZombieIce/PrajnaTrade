@@ -35,7 +35,15 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install optional research stack
-        run: python -m pip install -e ".[test,ml4t]"
+        run: |
+          python -m pip install -e ".[test,ml4t,daily]"
+          python -I - <<'PYTHON'
+          import duckdb
+          with duckdb.connect(config={"autoinstall_known_extensions": False}) as con:
+              for name in ("sqlite_scanner", "ducklake"):
+                  con.install_extension(name, repository_url="https://extensions.duckdb.org")
+                  con.load_extension(name)
+          PYTHON
       - name: Run fast suite with the optional stack
         env:
           CI_BASE: ${{ github.event.pull_request.base.sha }}

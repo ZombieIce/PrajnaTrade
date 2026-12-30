@@ -36,7 +36,15 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install package and test dependencies
-        run: python -m pip install -e ".[test]"
+        run: |
+          python -m pip install -e ".[test,daily]"
+          python -I - <<'PYTHON'
+          import duckdb
+          with duckdb.connect(config={"autoinstall_known_extensions": False}) as con:
+              for name in ("sqlite_scanner", "ducklake"):
+                  con.install_extension(name, repository_url="https://extensions.duckdb.org")
+                  con.load_extension(name)
+          PYTHON
       - name: Run fast test suite
         env:
           CI_BASE: ${{ github.event.pull_request.base.sha }}
@@ -77,7 +85,7 @@ jobs:
         name: Install isolation dependencies
         shell: bash
         run: |
-          if ! python -m pip install --no-cache-dir -e '.[test]' >/dev/null 2>&1; then
+          if ! python -m pip install --no-cache-dir -e '.[test,daily]' >/dev/null 2>&1; then
             echo 'Isolation installation failed.'; exit 1
           fi
       - name: Select once and collect or run the original lane
