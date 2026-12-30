@@ -94,29 +94,57 @@ def test_active_scope_rejects_distinct_builds_even_with_same_frozen_id(monkeypat
     from argparse import Namespace
     from contextlib import nullcontext
 
-    from prajna_core.factor import etf_multi_operator as operator
+    from prajna_core.data import etf_development as operator
 
     selection = {"symbols": ["513300"], "start": "2024-01-02", "end": "2024-01-04",
                  "as_of": "2024-01-05", "fields": ["etf_close", "suspended"]}
     grant = {"selection": selection, "data_kind": "synthetic", "workspace_ref": "owner",
-             "version_id": "v", "issued_at": "2024-01-01"}
+             "version_id": "v", "issued_at": "2024-01-01", "purpose": "historical_discovery", "allow_l3": True}
     records = [{"scope": operator.NATIVE_CYCLE, "data_kind": "synthetic",
                 "authorization": {"workspace_ref": "owner", "grant_id": key,
-                                  "version_id": "v", "selection": selection, "build_id": build},
-                "name": name, "frozen_id": "f", "dev_snapshot_id": snapshot,
+                                  "version_id": "v", "selection": selection, "build_id": build,
+                                  "purpose": "historical_discovery", "allow_l3": True},
+                "name": name, "cycle_id": name, "validation": ["2024-01-05"], "frozen_id": "f", "dev_snapshot_id": snapshot,
                 "warmup": ["2024-01-02"], "development": ["2024-01-03", "2024-01-04"]}
                for key, build, snapshot, name in (("oldA", "buildA", "snapA", "source_a"),
                                                     ("oldB", "buildB", "snapB", "source_b"))]
-    args = Namespace(symbols=["513300"], score_start="2024-01-03", score_end="2024-01-04",
-                     personal_research=False)
-    monkeypatch.setattr(operator, "discovery_grants", lambda *_: ["now"])
-    monkeypatch.setattr(operator, "permitted", lambda *_: grant)
+    args = dict(name=None, symbols=["513300"], start="2024-01-03", end="2024-01-04",
+                data_kind="synthetic", fields={"etf_close", "suspended"})
+    monkeypatch.setattr(operator, "discovery_grants", lambda *_, **kw: ["now"])
+    monkeypatch.setattr(operator, "permitted", lambda *_, **kw: grant)
     monkeypatch.setattr(operator, "market_lake", lambda *_: None)
     monkeypatch.setattr(operator.legacy_v1, "writer_lock", lambda *_: nullcontext())
     monkeypatch.setattr(operator, "shared_native_cycle_records", lambda *_: records)
-    monkeypatch.setattr(operator, "grant_expiry", lambda *_: None)
+    revoked = set()
+
+    def original_scope(roots, key, owner, current):
+        if key in revoked:
+            raise operator.ResearchBuildError("revoked")
+        return {"expires_at": "2023-01-01"}
+
+    monkeypatch.setattr(operator, "prior_development_grant", original_scope, raising=False)
+    monkeypatch.setattr(operator, "research_grant_lock", lambda *_: nullcontext(), raising=False)
     with pytest.raises(ValueError, match="Multiple authorized frozen datasets fit"):
-        operator.choose_existing_scope(Namespace(data=None), args, False)
+        operator.select_development_scope(Namespace(data=None), **args)
+    only = operator.select_development_scope(Namespace(data=None), **{**args, "name": "source_a"})
+    assert only[1]["name"] == "source_a"
+    assert set(only[1]) == {"name", "cycle_id", "version_id", "direct", "frozen_id", "dev_snapshot_id"}
+    revoked.add("oldB")
+    assert operator.select_development_scope(Namespace(data=None), **args) == only
+    revoked.clear()
     records[1]["authorization"]["build_id"] = "buildA"
     records[1]["dev_snapshot_id"] = "snapA"
-    assert operator.choose_existing_scope(Namespace(data=None), args, False)[2]["name"] == "source_b"
+    assert operator.select_development_scope(Namespace(data=None), **args)[1]["name"] == "source_b"
+
+
+def test_free_exploration_survives_board_display_without_changing_old_reports():
+    from prajna_core.factor import etf_multi_board as board
+
+    old = {"data_kind": "synthetic", "receipt_id": "test", "selection": {"symbols": ["A"],
+           "start": "2024-01-02", "end": "2024-01-04"}}
+    new = {**old, "in_sample": True}
+    comparison = {"reports": ["test"], "results": {}, "in_sample": True}
+    assert "样本内" not in board.render_reports([old])
+    html = board.render_reports([new], [comparison])
+    assert "自由探索 · 样本内" in html and html.count('"in_sample": true') == 2
+    assert "样本内" in board.dataset_chooser(board.dataset_groups([new]))

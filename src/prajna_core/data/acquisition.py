@@ -261,6 +261,11 @@ def _archive_failure(report):
             "etf_failure_stage": "archive"}
 
 
+def plan_daily_acquisition(args):
+    """Reconstruct a native plan without a collector, store or receipt side effect."""
+    return _checked(AcquisitionIssue.PLAN_REJECTED, _plan, args)
+
+
 def acquire_daily(roots, args, *, board_range=None, shared_budget=None, personal_history=False, batch=None):
     """A producer for exactly one daily shard; only trusted callers share a source budget."""
     return _acquire_daily(roots, args, write_receipt=True, board_range=board_range, shared_budget=shared_budget,
@@ -366,7 +371,7 @@ def _check_precision_replay(original, revised):
 
 def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=None, precision_origin=None,
                    personal_history=False, batch=None):
-    report = _checked(AcquisitionIssue.PLAN_REJECTED, _plan, args)
+    report = plan_daily_acquisition(args)
     plan = report["plan"]
     license_info = _checked(AcquisitionIssue.PERMISSION_REJECTED, plan_archive_permission, report, args)
     if args.mode == "preview":
@@ -514,8 +519,12 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
             report.update(securities=transient_etf_gaps(candidate), units=plan["units"])
         reason = "archive_permission_required" if not license_info else "no_publishable_daily_rows"
         return {**report, "status": "partial", "reason": reason}
+    # A pinned replay reproduces the original evidence scope byte for byte.
+    predecessor = cached or precision_base
+    volume = ("development_fields" in predecessor["acquisition"]["coverage"].get("personal_daily", {})
+              if predecessor else private_precision and personal_history)
     normalized, fingerprint, binding = _normalized_input(
-        report, license_info, request_id, raw, candidate, coverage, precision_origin=precision_origin,
+        report, license_info, request_id, raw, candidate, coverage, precision_origin=precision_origin, volume=volume,
     )
     if cached:
         if (
@@ -558,7 +567,7 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
         **binding,
     )
     if write_receipt and personal_field_scope(plan, license_info["reference"]):
-        cells = _personal_cells(candidate, coverage, binding["capture_sha256"])
+        cells = _personal_cells(candidate, coverage, binding["capture_sha256"], volume=volume)
     if cells is not None and write_receipt:
         try:
             if "etf_storage" in version:

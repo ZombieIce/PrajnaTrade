@@ -27,6 +27,7 @@ from prajna_core.data.market_objects import market_object as _object
 from prajna_core.data.market_objects import read_daily_version_header as read_daily_version_header
 from prajna_core.data.market_objects import read_market_object as _checked
 from prajna_core.data.market_objects import read_pack_receipt as read_pack_receipt
+from prajna_core.data.market_objects import read_pinned_market_object
 from prajna_core.data.market_objects import read_version_header as read_version_header
 from prajna_core.data.market_objects import validate_market_file as validate_market_file
 from prajna_core.data.market_objects import validate_market_path as validate_market_path
@@ -165,10 +166,6 @@ def _parquet(records: list[dict], data_kind: str) -> bytes:
     return buffer.getvalue().to_pybytes()
 
 
-# Disabled until the default consumer can use independently verified member files.
-# Only isolated synthetic rehearsals override this writer policy.
-WRITE_MEMBER_ONLY = False
-WRITE_CONTIGUOUS_MEMBERS = False
 _MEMBER_STORAGE = "personal_etf_member_v1"
 
 
@@ -264,8 +261,9 @@ def read_version_manifest(data_root: Path, version_id: str) -> dict:
     return manifest
 
 
-def _partition_rows(lake, part, columns, symbols=None, *, use_threads=False):
-    raw = _checked(lake, "daily_parquet", part["sha256"])
+def _partition_rows(lake, part, columns, symbols=None, *, use_threads=False, pin=None):
+    raw = (_checked(lake, "daily_parquet", part["sha256"]) if pin is None
+           else read_pinned_market_object(lake, "daily_parquet", part["sha256"], pin))
     table = pq.ParquetFile(pa.BufferReader(raw)).read(columns=columns, use_threads=use_threads)
     if symbols is not None and part["table"] != "calendar":
         table = table.filter(pc.is_in(table["symbol"], value_set=symbols))
@@ -391,6 +389,39 @@ def _pack_receipts(data_root, *, strict):
                     raise ValueError("Cannot verify receipt inventory; inspect storage") from None
                 continue
             yield receipt
+
+
+def receipt_directory_stamp(data_root):
+    """Detect additions in the bounded two-hex shard directory, never attest to object contents."""
+    from prajna_core.data.market_objects import file_identity
+
+    root = market_lake(data_root) / "pack_receipts"
+    safe_directory(root)
+    signature = {"": file_identity(root.lstat())}
+    for shard in root.iterdir():
+        safe_directory(shard)
+        if not re.fullmatch("[0-9a-f]{2}", shard.name):
+            raise ValueError("Unexpected receipt shard; inspect storage")
+        signature[shard.name] = file_identity(shard.lstat())
+    return signature
+
+
+def minimal_etf_receipts(data_root, *, reference, symbols, data_kind, after):
+    """Find exact later ordinary acquisitions. A hit is only a locator for a checked day read."""
+    codes = sorted(("sh." if s.startswith("5") else "sz.") + s for s in symbols)
+    for receipt in _pack_receipts(data_root, strict=True):
+        if not is_acquisition_receipt(receipt) or receipt.get("data_kind") != data_kind:
+            continue
+        plan = receipt["plan"]
+        if (receipt["retention"] != {"reference": reference, "scope": "private_research_and_archive"}
+                or plan["asset"] != "etf" or plan["profile"] != "minimal" or plan["upstream"] != "exact_etfs"
+                or plan["price_basis"] != "unadjusted" or plan["codes"] != codes
+                or plan["interval"]["end"] <= after):
+            continue
+        interval = DateRange(**plan["interval"])
+        if interval.start <= after:
+            raise ValueError("Overlapping original and later ETF acquisitions")
+        yield interval, receipt["version_id"], digest(receipt), receipt["collected_at"]
 
 
 def precision_successor_manifests(data_root, predecessors):
@@ -695,7 +726,7 @@ def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_s
         if capture_id != acquisition["capture_sha256"] or len(capture) != acquisition["capture_bytes"]:
             raise PackRejected("Capture integrity mismatch")
         manifest.update(acquisition=acquisition, source_sha256s=sorted({capture_id, expected_sha256}))
-    if WRITE_MEMBER_ONLY and personal_history:
+    if personal_history:
         manifest["etf_storage"] = _MEMBER_STORAGE
         member_source(manifest)
     approval = None
@@ -998,7 +1029,8 @@ def read_discovery_open_pins(data_root: Path, pins: dict, symbols, before_read) 
 
 
 def read_native_etf_partition(data_root, version_id, day, table, symbols, columns, before_read, kind, index,
-                              *, discovery_cached_header=False, expected_partition_sha256=None):
+                              *, discovery_cached_header=False, expected_partition_sha256=None, recheck_header=False,
+                              physical_pin=None):
     """Pin a header once per operator read; recheck authority and bytes for every eligible partition."""
     # A Discovery index hit only consults metadata already verified in this
     # read. There is still a fresh checkpoint directly before every payload.
@@ -1012,6 +1044,10 @@ def read_native_etf_partition(data_root, version_id, day, table, symbols, column
             if part["table"] in ("daily", "status"):
                 partitions.setdefault((part["table"], part["date"]), []).append(part)
         index[version_id] = (header, partitions)
+    elif recheck_header:
+        # Validation re-observes the content-addressed manifest before every
+        # payload. Only its decode and partition lookup are shared.
+        _checked(market_lake(data_root), "daily_versions", version_id)
     header, partitions = index[version_id]
     if (kind not in ("synthetic", "real") or header["data_kind"] != kind
             or header["acquisition"]["plan"]["asset"] != "etf"
@@ -1030,4 +1066,6 @@ def read_native_etf_partition(data_root, version_id, day, table, symbols, column
     if expected_partition_sha256 is not None and parts[0]["sha256"] != expected_partition_sha256:
         raise ValueError("Authorized native ETF partition fingerprint changed")
     before_read()
+    if physical_pin is not None:
+        return _partition_rows(market_lake(data_root), parts[0], columns, pin=physical_pin)
     return _partition_rows(market_lake(data_root), parts[0], columns)

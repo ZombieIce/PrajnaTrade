@@ -439,7 +439,8 @@ receipt. Neither diagnostics nor verification grants additional data rights.
 
 ## Multi-ETF descriptive cohorts (#394)
 
-Use an independently issued, live historical close/status research grant over
+For the legacy explicit fit commands, use an independently issued, live
+historical close/status research grant over
 exactly the original same-owner frozen Development calendar (including its
 original warmup, if any). The original cycle, Build, historical grant and
 projection reference are immutable provenance; an expired grant is never a
@@ -508,22 +509,32 @@ persisted collection is maintained.
 A researcher may use one operator entry, not manually assemble grant, cycle
 and receipt IDs:
 
-- Preview an existing uniquely matching live narrow Development scope:
+- Optionally preview an existing uniquely matching live Development scope:
   `research-etf-multi --factor NAME --scope workspace --parameters-list '[{"days":10},{"days":20}]' --symbols 511260 518880 --score-start YYYY-MM-DD --score-end YYYY-MM-DD --compare --preview`.
   It derives the pinned expression input union, causal history and evaluation
   policy, verifies only authorized source metadata and returns the scoring
   interval and actual necessary history bounds. Score endpoints must be sessions
   of the original frozen Development calendar. Missing or ambiguous active
   scopes (including distinct Builds/development snapshots) fail; no grant, dataset or cut is created or broadened.
-- Replace preview with explicit `--execute` to pin and fit those parameters
-  under the existing current grant. Real use requires the explicit personal
-  historical research flag; the framework acceptance uses synthetic fixtures.
-  For a single parameter omit compare. The authorized price fields and member
-  subset are narrowed before any materialization; volume independently needs
-  a compatible active extra field grant. Compatible same-window requests share a
-  physical projection across parameter calculations, each sliced back to its
-  own necessary history and score window. Raw values and labels never exceed the
-  original Development axis; exits must remain within the selected score window.
+- Use `--execute` directly for deterministic expressions. The stored receipt
+  binds the exact plan, factor dependencies, parameters, source and cut.
+  This path creates no per-parameter fit grant or one-hour timer. Explicit
+  legacy grants, their expiries and trained models keep their own rules.
+  Personal history requires `--personal-research`. When several datasets
+  match, specify `--dataset NAME` and scoring dates. Data uses the current
+  named Discovery view or rechecks the existing source and frozen cycle.
+  New personal history can bind the volume field in its original source
+  receipt. Check the exact Development window and signed cells, including
+  warmup. Price reads do not decode volume. A named price-only freeze
+  cannot supply volume. For an original personal
+  cycle a matching live Development volume scope can supply close, status
+  and volume together. A stored column alone confers no permission.
+- Price calculations request only close, status and their clocks. Compatible
+  parameters share a physical projection and each uses its own causal prefix
+  and score window. A subset of a multi-member daily object requires an
+  independently addressable member file. No label or exit may cross the
+  selected scoring end. A lookup after upgrade still requires verified
+  ownership. Source expiry, withdrawal and physical checks remain active.
 - A registered raw close Asset expression computes from the existing exact
   causal planner and pinned upstream closure, including independently validated
   input fields. Python, unsupported fields/shapes and missing dependencies fail.

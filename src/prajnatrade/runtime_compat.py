@@ -104,6 +104,18 @@ _ETF_SHADOW_RUNTIME = {
     "stock_dividends.py": "a0a857d29895478c14949d666ff7b7f3aa8d15aa1b05ff084e9d903c74f63453",
     "valuation.py": "319382e2972ae144ddce1bad93066d6b091b0b59c1bb263ab0e9a095f005835d",
 }
+# Personal stock history is an explicit, non-sealable research view. Its
+# clock, selection and account additions preserve the original formal paths.
+# Admit only this reviewed source tuple, not arbitrary changes to these files.
+_PERSONAL_STOCK_RUNTIME = {
+    **_ETF_SHADOW_RUNTIME,
+    "snapshot.py": "a49c30525bd3be00876631f95646665b68f0daf25e5b8810d0f6685c3b2f1f7e",
+    "decision_window.py": "18437b54ba223e67699c4fed5d517470432b0c11b823426a49e6438542d5663b",
+    "snapshot_baseline.py": "ca06cd7753f8d357b4ddcb1a08dc9a466471e038661a1d0bfd92c2c555fe1cf7",
+    "lot_execution.py": "e84ea57543c2948fff9dab54e6b5149e5ff0103732c7e4b036af92e447a79604",
+    "stock_dividends.py": "c3d2f4b628184c52ecd9b092a88cf30f32272e9751a334b3f3518e88163a4a58",
+    "valuation.py": "b877248ec2ade0eccd84bee89043783798d59e798287a3bd333c3649b32e5d09",
+}
 _PRE_ETF_SHADOW_VALUATION = "481e54a7222bd3a2e8556071496c56f44248ba41417eddc0e658239868945a65"
 _BEFORE_STOCK_EXECUTION = {
     "experiment.py": "31eec3070c2a0861fb66a2eeabc2c307e93ba7bad80fa1a8d76c51dd91fdaa7c",
@@ -133,7 +145,10 @@ def _pre_asset_class_dependencies(dependencies: dict[str, str]) -> dict[str, str
         for name in _ETF_SHADOW_RUNTIME
         if name != "lot_execution.py" or name in dependencies
     }
-    if all(actual.get(name, digest) == digest for name, digest in _ETF_SHADOW_RUNTIME.items()):
+    if any(
+        all(actual.get(name, digest) == digest for name, digest in expected.items())
+        for expected in (_ETF_SHADOW_RUNTIME, _PERSONAL_STOCK_RUNTIME)
+    ):
         return {
             name: _STOCK_EVIDENCE_RUNTIME.get(name, digest)
             if name != "valuation.py" else _PRE_ETF_SHADOW_VALUATION
@@ -160,10 +175,14 @@ def etf_runtime_dependencies(
         for expected in (
             _MERGED_STOCK_RUNTIME, _FORMAL_STOCK_RUNTIME, _STOCK_DAILY_STATE_RUNTIME,
             _STOCK_REVIEW_RUNTIME, _STOCK_PIT_DATA_RUNTIME, _STOCK_MARKET_RUNTIME,
-            _STOCK_EVIDENCE_RUNTIME, _ETF_POOL_RUNTIME, _ETF_SHADOW_RUNTIME,
+            _STOCK_EVIDENCE_RUNTIME, _ETF_POOL_RUNTIME, _ETF_SHADOW_RUNTIME, _PERSONAL_STOCK_RUNTIME,
         )
     ):
         return dependencies
+    # The personal-only transition preserves even components not remapped by
+    # the older ETF aliases; reconstruct the immediate predecessor first.
+    if all(actual.get(name, digest) == digest for name, digest in _PERSONAL_STOCK_RUNTIME.items()):
+        dependencies = {name: _ETF_SHADOW_RUNTIME.get(name, digest) for name, digest in dependencies.items()}
     return {
         name: _BEFORE_PURPOSE_RUNTIME.get(name, digest)
         if name != "valuation.py" else _PRE_ETF_SHADOW_VALUATION

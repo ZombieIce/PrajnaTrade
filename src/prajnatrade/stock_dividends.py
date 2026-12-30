@@ -19,7 +19,9 @@ def dividend_close(day: str) -> datetime:
     return datetime.combine(date.fromisoformat(day), time(15), tzinfo=CN_TZ)
 
 
-def dividend_cutoff(day: str, decision_policy: Mapping[str, Any] | None = None) -> datetime:
+def dividend_cutoff(day: str, decision_policy: Mapping[str, Any] | None = None, *, end_of_day: bool = False) -> datetime:
+    if end_of_day:
+        return datetime.combine(date.fromisoformat(day), time(23, 59, 59), tzinfo=CN_TZ)
     if decision_policy is None:
         return dividend_close(day)
     from prajnatrade.decision_window import decision_cutoff

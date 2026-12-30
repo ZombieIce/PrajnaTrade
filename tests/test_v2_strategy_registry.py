@@ -23,7 +23,6 @@ from prajna_core.registry import (
     strategies_root,
 )
 
-
 TEMPLATE = Path(__file__).resolve().parents[1] / "examples/strategies/demo_template"
 
 
@@ -412,3 +411,60 @@ os._exit(0)
         runner.decide(load_package(path.parent.parent), context(), None, history={"bars": [
             {"session": "2020-01-02"}, {"session": "2020-01-03"},
         ]})
+
+
+def test_sparse_history_replay_frame_is_detached_and_exact(workspace, monkeypatch):
+    import json
+
+    from prajna_core.registry import runner
+
+    package = load_package(workspace / "demo_template")
+    original = replace(context(), calendar_cursors={"observed_inputs": {"marks": [{"price": 2.0}]}})
+    row = {"symbol": "SYNTHETIC_ETF", "close": 1.0}
+    history = {"bars": [
+        {"session": "2019-12-31", "rows": [dict(row)]},
+        {"session": "2020-01-02", "rows": []},
+        {"session": "2020-01-03", "rows": [row]},
+    ]}
+    reference = inject_history(package, original, history, observed_sparse_bars=True).to_json()
+
+    def encode(value):
+        return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
+
+    def no_rebuild(*args, **kwargs):
+        pytest.fail("rebuilt an already validated decision context")
+
+    monkeypatch.setattr(runner, "replace", no_rebuild)
+    frame = runner._replay_context(package, original, history, observed_sparse_bars=True)
+    assert encode(frame) == encode(reference)
+    row["close"] = 77
+    assert frame["warmup_windows"]["bars"][-1]["rows"][0]["close"] == 1.0
+    frame["calendar_cursors"]["observed_inputs"]["marks"][0]["price"] = -1
+    assert original.calendar_cursors["observed_inputs"]["marks"][0]["price"] == 2.0
+    assert original.history_windows == original.warmup_windows == {}
+    bars = history["bars"]
+    for bad in ([*reversed(bars)], [bars[0], bars[0]], [{"session": "2020-01-06", "rows": []}],
+                [dict(bars[0], rows=[row, row])], [dict(bars[0], rows=[dict(row, symbol="OTHER")])],
+                [bars[0], dict(bars[1], rows=[row]), bars[2]], [dict(bars[0], rows=[dict(row, close=float("nan"))])]):
+        with pytest.raises(ValueError):
+            runner._replay_context(package, original, {"bars": bad}, observed_sparse_bars=True)
+    with pytest.raises(ValueError):
+        runner._replay_context(package, original, {}, observed_sparse_bars=True)
+
+
+@pytest.mark.isolation
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS sandbox required")
+def test_sparse_history_keeps_worker_input_budget(workspace):
+    from prajna_core.adapters.decision_runtime import PackageDecision
+    from prajna_core.registry import RunnerLimits
+
+    package = load_package(workspace / "demo_template")
+    limits = RunnerLimits(input_bytes=128 * 1024)
+    decision = PackageDecision(package, runner=RestrictedRunner(limits), observed_sparse_bars=True)
+    history = {"bars": [{"session": "2020-01-02", "rows": [
+        {"symbol": "SYNTHETIC_ETF", "value": "x" * limits.input_bytes}
+    ]}]}
+    with pytest.raises(PluginExecutionError, match="input_bytes") as error, decision.replay() as step:
+        step(context(), None, history=history)
+    assert error.value.detail["stage"] == "decision"
+    assert error.value.detail["used"] > error.value.detail["limit"] == limits.input_bytes

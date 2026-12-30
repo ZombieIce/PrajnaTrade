@@ -1,7 +1,7 @@
 """A logical research window reuses physical custody, never a clipped copy."""
 
 import pytest
-from test_v2_etf_history import END, FUNDS, START, history
+from test_v2_etf_history import END, FUNDS, START, history, legacy_daily
 from test_v2_etf_history import transfers as transfers
 
 from prajna_core.data.market_versions import read_pack_receipt
@@ -29,11 +29,12 @@ def test_prajnadata_reuses_full_archive_for_narrower_dates(tmp_path, capsys, tra
     assert history(tmp_path, capsys, "--offline", "--personal-research", end=START) == narrow
 
 
-def test_discovery_on_crossing_shard_opens_only_scoped_development_objects(tmp_path, capsys, transfers, monkeypatch):
+@pytest.mark.parametrize("member", [False, True], ids=("daily", "member"))
+def test_discovery_on_crossing_shard_opens_only_scoped_development_objects(tmp_path, capsys, transfers, monkeypatch, member):
     from cli_helpers import data_report
     from test_v2_factor_fixed import record_workspace
 
-    from prajna_core.data import etf_handoff, etf_research_builds
+    from prajna_core.data import etf_handoff, etf_members, etf_research_builds
 
     def add_later_session(packet):
         packet["calendar"]["rows"].append(["2024-05-01", "1"])
@@ -42,13 +43,27 @@ def test_discovery_on_crossing_shard_opens_only_scoped_development_objects(tmp_p
 
     record_workspace(tmp_path)
     transfers.amend = add_later_session
-    history(tmp_path, capsys, "--execute", "--personal-research", end="2024-05-01")
-    logical = history(tmp_path, capsys, "--execute", "--personal-research")
+    with monkeypatch.context() as writer:
+        if not member:
+            legacy_daily(writer)
+        history(tmp_path, capsys, "--execute", "--personal-research", end="2024-05-01")
+        logical = history(tmp_path, capsys, "--execute", "--personal-research")
     raw_dates = []
     native_read = etf_research_builds.read_native_etf_partition
+    member_read = etf_members._read_member
+    opened = []
+
+    def bounded_member(data, report, symbol, requested, check):
+        assert member and set(requested) == {START}
+        assert requested[START] == {"open", "close", "suspended", "available_at", "status_available_at"}
+        opened.append(symbol)
+        raw_dates.extend(requested)
+        return member_read(data, report, symbol, requested, check)
+
+    monkeypatch.setattr(etf_members, "_read_member", bounded_member)
 
     def bounded_read(root, version, day, *args, **kwargs):
-        assert day == START, "Validation or outside logical bounds"
+        assert not member and day == START, "Validation or outside logical bounds"
         raw_dates.append(day)
         return native_read(root, version, day, *args, **kwargs)
 
@@ -65,13 +80,16 @@ def test_discovery_on_crossing_shard_opens_only_scoped_development_objects(tmp_p
     assert raw_dates == []
     view = data_report(tmp_path, capsys, "project-daily", "--name", "funds", "--cycle", cycle["cycle_id"], *permission)
     assert view["dev_calendar"] == [START] and set(raw_dates) == {START}
+    assert sorted(opened) == (sorted(FUNDS) if member else [])
     assert len(transfers) == 3
 
 
-def test_bad_native_object_outside_view_is_not_ignored_or_fetched(tmp_path, capsys, transfers):
+def test_bad_native_object_outside_view_is_not_ignored_or_fetched(tmp_path, capsys, transfers, monkeypatch):
     from prajna_core.data.market_versions import read_daily_version_header
 
-    original = history(tmp_path, capsys, "--execute", "--personal-research")
+    with monkeypatch.context() as writer:
+        legacy_daily(writer)
+        original = history(tmp_path, capsys, "--execute", "--personal-research")
     lake = tmp_path / "PrajnaData"
     shard = read_pack_receipt(lake, original["etf_handoff_version"])["shards"][0]
     version = shard["version_id"]

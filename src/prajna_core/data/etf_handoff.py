@@ -3,6 +3,7 @@
 from argparse import Namespace
 from collections import Counter
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, timedelta
 from typing import NamedTuple
 
@@ -12,6 +13,7 @@ from prajna_core.contracts.schema import canonical_json, digest, session, sha256
 from prajna_core.data.acquisition import (
     acquire_daily,
     plan_archive_permission,
+    plan_daily_acquisition,
     verify_minimal_capture,
 )
 from prajna_core.data.calendar_preview import settlement_bound
@@ -24,6 +26,7 @@ from prajna_core.data.etf_evidence_refs import (
     evidence_plan,
     evidence_receipts,
     evidence_summary,
+    recorded_evidence,
     require_current_evidence,
     require_evidence_scope,
     verify_precision_parent,
@@ -39,6 +42,7 @@ from prajna_core.data.etf_personal_fixture import (
     fixture_windows,
 )
 from prajna_core.data.etf_research_preferences import PERSONAL_FIELDS
+from prajna_core.data.market_objects import file_identity, market_key, market_object
 from prajna_core.data.market_storage import validate_market_roots
 from prajna_core.data.market_versions import (
     ACQUISITION_BINDINGS,
@@ -49,11 +53,15 @@ from prajna_core.data.market_versions import (
     archive_pack_receipt,
     archive_pack_receipt_locked,
     archived_pack,
+    is_acquisition_receipt,
     market_lake,
     member_source,
     read_daily_version_header,
+    read_market_object,
+    read_native_etf_partition,
     read_pack_receipt,
     reject_etf_precision_outside_history,
+    require_retained_parquet_refs,
     source_assurance,
     verify_native_partitions,
 )
@@ -152,8 +160,15 @@ def _check_inventory(meta):
         raise ETFHandoffError("Inconsistent native ETF counts")
 
 
-def _preflight(roots, version, selection, *, direct_binding=False):
-    meta = read_daily_version_header(roots.data, version)
+def _check_acquisition_links(data, request_id, version):
+    linked = {r for group in ACQUISITION_BINDINGS if (r := acquisition_link(data, group, request_id)) is not None}
+    if linked != {version}:
+        raise ETFHandoffError("ETF acquisition does not match the native plan, grant and version")
+
+
+def _preflight(roots, version, selection, *, direct_binding=False, header_pin=None, bind_links=None):
+    meta = (read_daily_version_header(roots.data, version, pin=header_pin) if header_pin is not None
+            else read_daily_version_header(roots.data, version))
     check_publication_origin(meta, selection["data_kind"])
     if not _personal(selection):
         reject_etf_precision_outside_history(meta)
@@ -167,7 +182,7 @@ def _preflight(roots, version, selection, *, direct_binding=False):
             or interval.end < target["start"] or interval.start > target["end"]
             or (not _date_view_allowed(selection) and not target["start"] <= interval.start <= interval.end <= target["end"])):
         raise ETFHandoffError("ETF version outside approved symbols or interval")
-    native = acquire_daily(roots, Namespace(
+    native = plan_daily_acquisition(Namespace(
         mode="preview", asset="etf", profile="minimal", market=None, symbols=symbols,
         start=interval.start, end=interval.end, synthetic_sha256=plan["fixture_sha256"], synthetic_sdk=None,
         archive_reference=None, confirm_private_archive=None,
@@ -182,17 +197,84 @@ def _preflight(roots, version, selection, *, direct_binding=False):
             or acquisition_request(plan, grant, parent) != bound["request_id"]):
         raise ETFHandoffError("ETF acquisition does not match the native plan, grant and version")
     if direct_binding:
+        if bind_links is not None:
+            for group in ACQUISITION_BINDINGS:
+                bind_links(group, bound["request_id"])
         # The narrow Build route must not fall back to scanning unrelated receipts.
-        linked = {r for group in ACQUISITION_BINDINGS
-                  if (r := acquisition_link(roots.data, group, bound["request_id"])) is not None}
-        binding_matches = linked == {version}
-    else:
-        binding_matches = acquired_version_id(roots.data, bound["request_id"]) == version
-    if not binding_matches:
+        _check_acquisition_links(roots.data, bound["request_id"], version)
+    elif acquired_version_id(roots.data, bound["request_id"]) != version:
         raise ETFHandoffError("ETF acquisition does not match the native plan, grant and version")
     if parent is not None:
+        if bind_links is not None:
+            # A precision replay uses the same plan and grant as its predecessor.
+            # Bind both witnesses before verifying the legacy one-or-two link rule.
+            bind_links("daily_versions", parent)
+            bind_links("pack_receipts", bound["precision_parent_receipt"])
+            for group in ACQUISITION_BINDINGS:
+                bind_links(group, acquisition_request(plan, grant))
         _preflight(roots, verify_precision_parent(roots.data, meta), selection, direct_binding=direct_binding)
     return _Pin(interval.start, interval.end, version, symbols, meta)
+
+
+def read_acquired_etf_day(roots, version, receipt_id, *, day, symbols, expected_data_kind,
+                          archive_reference, before_read, expected_parts=None, physical_pins=None):
+    """Trusted operator only. The caller independently scopes and checks current use.
+
+    Verify the published receipt and exact native day. Do not run an acquisition,
+    open another session, or derive a new right from a private archive.
+    """
+    before_read()
+    validate_market_roots(roots)
+    owner = owner_workspace_reference(roots)
+    pins = physical_pins or {}
+    receipt = read_pack_receipt(roots.data, receipt_id, pin=pins.get("receipt_id"))
+    if (not is_acquisition_receipt(receipt) or receipt.get("version_id") != version
+            or receipt.get("data_kind") != expected_data_kind or digest(receipt) != receipt_id):
+        raise ETFHandoffError("Expected the exact committed Minimal ETF receipt")
+    plan = receipt["plan"]
+    selection = _selection(symbols, **plan["interval"], expected_data_kind=expected_data_kind,
+                           archive_reference=archive_reference)
+    day = session(day, "requested ETF day")
+    if not selection["interval"]["start"] <= day <= selection["interval"]["end"]:
+        raise ETFHandoffError("Requested ETF day outside publication")
+    before_read()
+    pin = _preflight(roots, version, selection, direct_binding=True, header_pin=pins.get("version_id"))
+    meta = pin.meta
+    if (member_source(meta) or sorted(pin.symbols) != selection["etf_symbols"]
+            or receipt["retention"] != meta["license"] or receipt["collected_at"] != meta["collected_at"]
+            or receipt["package_sha256"] != meta["package_sha256"]
+            or any(receipt.get(k) != v for k, v in meta["acquisition"].items())):
+        raise ETFHandoffError("Incompatible ETF receipt, membership or storage")
+    fields = {"daily": ["open", "close", "previous_close", "volume"], "status": ["suspended"]}
+    parts = {p["table"]: p for p in meta["partitions"] if p["date"] == day and p["table"] in fields}
+    if parts.keys() != fields.keys() or any(p["count"] != len(pin.symbols) for p in parts.values()):
+        raise ETFHandoffError(f"Missing complete ETF day or status partition for {day}")
+    if expected_parts is not None and expected_parts != {k: p["sha256"] for k, p in parts.items()}:
+        raise ETFHandoffError("Authorized ETF partition binding differs")
+    require_retained_parquet_refs(roots.data, [p["sha256"] for p in parts.values()])
+
+    def current():
+        if owner_workspace_reference(roots) != owner:
+            raise ETFHandoffError("ETF workspace changed during day read")
+        before_read()
+
+    # _check_inventory already proved uniqueness. Keep the verified header
+    # only for this call and only expose the two selected partitions.
+    # As in Discovery, the header itself is not read again. The payload
+    # checkpoint still runs immediately before each real partition access.
+    index = {version: (meta, {(table, day): [part] for table, part in parts.items()})}
+    result = {}
+    for table, columns in fields.items():
+        rows = read_native_etf_partition(roots.data, version, day, table, pin.symbols,
+                                         ["date", "symbol", "available_at", *columns],
+                                         current, expected_data_kind, index, discovery_cached_header=True,
+                                         physical_pin=pins.get(table))
+        if (sorted(row["symbol"] for row in rows) != selection["etf_symbols"]
+                or any(row["date"] != day or row["available_at"] != meta["collected_at"] for row in rows)):
+            raise ETFHandoffError("Native ETF day, receipt or members differ")
+        result[table] = rows
+    current()
+    return result
 
 
 def _personal(selection):
@@ -334,14 +416,34 @@ def _plan(versions, selection):
             "versions": sorted(sha256_text(v, "ETF version") for v in versions)}
 
 
-def _verified_rows(root, meta, before_read):
-    # A valid digest per file does not prove that the pinned partitions
-    # actually represent the normalized capture verified by acquisition.
+_INCREMENT_AUDITS = ContextVar("etf_increment_audits", default=None)
+
+
+@contextmanager
+def incremental_shard_checks():
+    """Share static facts only inside one synchronous update, never across jobs."""
+    facts = {}
+    token = _INCREMENT_AUDITS.set(facts)
+    try:
+        yield
+    finally:
+        facts.clear()
+        _INCREMENT_AUDITS.reset(token)
+
+
+def _normalized_package(root, meta, before_read):
     if before_read is not None:
         before_read()
     normalized = archived_pack(root, meta["package_sha256"])
     if not normalized:
         raise ETFHandoffError("Missing normalized Minimal ETF input")
+    return normalized
+
+
+def _verified_rows(root, meta, before_read):
+    # A valid digest per file does not prove that the pinned partitions
+    # actually represent the normalized capture verified by acquisition.
+    normalized = _normalized_package(root, meta, before_read)
     warnings = meta["acquisition"]["coverage"].get("precision_warnings", ())
     expected, records = decode_daily(normalized, precision_warnings=warnings)
     if digest({k: meta[k] for k in expected}) != digest(expected):
@@ -350,12 +452,17 @@ def _verified_rows(root, meta, before_read):
     return records
 
 
-def _compose(roots, plan, before_read, *, members=None):
+def _compose(roots, plan, before_read, *, members=None, bind_members=False):
     pins = sorted(_preflight(roots, v, plan) for v in plan["versions"])
     closed = _closed_days(roots, plan, before_read)
     gaps = _holes(plan, pins, closed)
     headers = {pin.version: pin.meta for pin in pins}
     evidence = evidence_receipts(roots.data, plan, headers, before_read)
+    compact = any(member_source(meta) for meta in headers.values())
+    if compact and not _personal(plan):
+        raise ETFHandoffError("Expected a personal ETF field handoff")
+    if compact and bind_members:
+        members = {}
     refs = {ref["version_id"]: ref for ref in plan.get("field_references", [])}
     shards, calendar, identities, field_summaries = [], {d.isoformat(): [] for d in closed}, {}, []
     deadline = evidence_deadline(evidence.values())
@@ -375,40 +482,60 @@ def _compose(roots, plan, before_read, *, members=None):
             field_summaries.append(evidence_summary(
                 pin.meta, refs[pin.version], evidence[pin.version], cells, purpose=plan["evidence_purpose"],
             ))
+    # _preflight has re-established the exact version digest, current grant,
+    # selection and acquisition binding. Every SDK capture was checked above.
+    # Reuse only ordinary full-shard facts, never a prior permission or read.
+    audits = _INCREMENT_AUDITS.get() if members is None and plan["scope"] == _SCOPE else None
     for pin in pins:
         version, symbols = pin.version, pin.symbols
         meta = pin.meta
-        with _native_view_check(plan, pin):
-            rows = _verified_rows(roots.data, meta, checkpoint)
-        if members is not None:
-            from prajna_core.data.etf_members import collect
-            collect(members, rows, plan)
-        local = []
-        proof, days, active = audit_daily_rows(meta, rows, version, "etf", local)
-        if _personal(plan):
-            # The release checks the union of authenticated status partitions
-            # above. Only ignore precisely the empty slots already accounted for.
-            absent = sum(map(len, active.values())) - len(rows["status"])
-            quarantined = meta["acquisition"]["coverage"].get("quarantined", [])
-            if absent or quarantined:
-                fields = {"daily": absent + len(quarantined)}
-                if absent:
-                    fields["suspended"] = absent
-                local = [item for item in local if item != {
-                    "code": "missing_daily_fields", "version_id": version, "fields": fields,
-                }]
+        reuse = audits is not None and not member_source(meta)
+        repeated = reuse and version in audits
+        if repeated:
+            # Exact same normalized and Parquet bytes as the first verified
+            # decode. Reopen in the original order with each live checkpoint.
+            _normalized_package(roots.data, meta, checkpoint)
+            lake = market_lake(roots.data)
+            for part in meta["partitions"]:
+                checkpoint()
+                read_market_object(lake, "daily_parquet", part["sha256"])
+            proof, days, local, securities, funds = audits[version]
+        else:
+            with _native_view_check(plan, pin):
+                rows = _verified_rows(roots.data, meta, checkpoint)
+            if members is not None:
+                from prajna_core.data.etf_members import collect
+                collect(members, rows, plan)
+            local = []
+            proof, days, active = audit_daily_rows(meta, rows, version, "etf", local)
+            if _personal(plan):
+                # The release checks the union of authenticated status partitions
+                # above. Only ignore precisely the empty slots already accounted for.
+                absent = sum(map(len, active.values())) - len(rows["status"])
+                quarantined = meta["acquisition"]["coverage"].get("quarantined", [])
+                if absent or quarantined:
+                    fields = {"daily": absent + len(quarantined)}
+                    if absent:
+                        fields["suspended"] = absent
+                    local = [item for item in local if item != {
+                        "code": "missing_daily_fields", "version_id": version, "fields": fields,
+                    }]
+            securities = rows["securities"]
         gaps.extend(local)
         for day, markets in days.items():
             if not plan["interval"]["start"] <= day <= plan["interval"]["end"]:
                 continue
             if calendar.setdefault(day, markets) != markets:
                 raise ETFHandoffError("Inconsistent ETF calendar")
-        if sorted(item["symbol"] for item in rows["securities"]) != sorted(symbols):
+        if sorted(item["symbol"] for item in securities) != sorted(symbols):
             raise ETFHandoffError("Unexpected ETF identity")
-        for item in rows["securities"]:
+        for item in securities:
             if identities.setdefault(item["symbol"], item) != item:
                 raise ETFHandoffError("Inconsistent ETF identity across shards")
-        funds = summarize_etfs(symbols, pin.start, meta["collected_at"], rows)
+        if not repeated:
+            funds = summarize_etfs(symbols, pin.start, meta["collected_at"], rows)
+            if reuse:
+                audits[version] = proof, days, local, securities, funds
         shards.append({**proof, "securities": funds, "acquisition_plan_id": meta["acquisition"]["plan_id"],
                        "package_sha256": meta["package_sha256"], "source_assurance": source_assurance(meta)})
     context = {"scope": plan["scope"], "requests": 0, "data_kind": plan["data_kind"], "decision_ready": False,
@@ -429,6 +556,13 @@ def _compose(roots, plan, before_read, *, members=None):
                 "recovery": "Verify missing prices independently and preview a new set of authorized versions"}
     result = {**context, "status": "recorded", "plan": plan, "plan_id": digest(plan),
               "calendar_sha256": digest(calendar), "shards": shards}
+    if compact and bind_members:
+        from prajna_core.data.etf_layout_component import supported_target
+        from prajna_core.data.etf_members import publish
+
+        checkpoint()
+        result["member_indexes"] = publish(roots.data, members, column_layout=supported_target())
+        checkpoint()
     if members is not None and plan.get("evidence_purpose") == FIXTURE_EVIDENCE_PURPOSE:
         from prajna_core.data.etf_personal_fixture import fixture_member_coverage
 
@@ -562,23 +696,43 @@ def preflight_etf_increment(roots, version, *, through, additions, as_of, **scop
     return plan["versions"]
 
 
-def read_field_handoff_headers(roots, version, before_read, *, purpose=FIELD_EVIDENCE_PURPOSE):
+def read_field_handoff_headers(roots, version, before_read, *, purpose=FIELD_EVIDENCE_PURPOSE, price_bindings=None):
     """Authenticated operator metadata only. Never recompose an unsplit payload."""
     before_read()
-    stored = read_pack_receipt(roots.data, sha256_text(version, "ETF field handoff"))
+    version = sha256_text(version, "ETF field handoff")
+    if price_bindings is not None:
+        lake = market_lake(roots.data)
+        receipt_pin = _object_binding(lake, "pack_receipts", version)
+        stored = read_pack_receipt(roots.data, version, pin=receipt_pin)
+    else:
+        stored = read_pack_receipt(roots.data, version)
+    bind_links = None
+    if price_bindings is not None and "member_indexes" not in stored:
+        from prajna_core.data.etf_members import layout
+
+        plan = stored["plan"]
+        parents = plan.get("date_view", {}).get("parents", [version])
+        if len(parents) == 1 and layout(roots.data, parents[0]) is not None:
+            price_bindings["pack_receipts", version] = receipt_pin
+            if parents[0] != version:
+                price_bindings["pack_receipts", parents[0]] = _object_binding(lake, "pack_receipts", parents[0])
+            bind_links = _bind_price_plan(lake, plan, price_bindings)
     if "date_view" in stored["plan"]:
         if purpose != FIELD_EVIDENCE_PURPOSE:
             raise ETFHandoffError("Expected the exact bundled ETF fixture handoff")
-        return _read_date_view_headers(roots, stored, before_read)
-    return _read_recorded_headers(roots, stored, before_read, purpose=purpose)
+        return _read_date_view_headers(roots, stored, before_read, bind_links=bind_links)
+    return _read_recorded_headers(roots, stored, before_read, purpose=purpose, bind_links=bind_links)
 
 
-def _read_recorded_headers(roots, stored, before_read, *, purpose=FIELD_EVIDENCE_PURPOSE):
+def _read_recorded_headers(roots, stored, before_read, *, purpose=FIELD_EVIDENCE_PURPOSE,
+                           date_view=None, bind_links=None):
     plan = stored["plan"]
     selected = _selection(plan["etf_symbols"], **plan["interval"], expected_data_kind=plan["data_kind"],
                           archive_reference=plan["archive_reference"])
     expected = evidence_plan(_plan(plan["versions"], selected), purpose, plan.get("field_references"))
     expected = _with_closures(expected, plan.get("closed_calendar_refs"))
+    if date_view is not None:
+        expected["date_view"] = date_view
     if (stored["scope"] != FIELD_HANDOFF_SCOPE or stored["data_kind"] != plan["data_kind"] or plan != expected
             or stored["status"] != "recorded" or stored["gaps"] != []
             or digest(plan) != stored["plan_id"] or stored["decision_ready"] is not False
@@ -590,7 +744,8 @@ def _read_recorded_headers(roots, stored, before_read, *, purpose=FIELD_EVIDENCE
     pins = []
     for v in plan["versions"]:
         before_read()
-        pins.append(_preflight(roots, v, plan, direct_binding=True))
+        bind = bind_links.get(v) if bind_links is not None else None
+        pins.append(_preflight(roots, v, plan, direct_binding=True, bind_links=bind))
     pins.sort()
     if _personal(plan) and (stored["exchange_sessions"] != _personal_sessions(pins, plan["interval"])
                             or stored["quarantined"] != _view_findings(pins, plan["interval"], "quarantined")
@@ -605,13 +760,13 @@ def _read_recorded_headers(roots, stored, before_read, *, purpose=FIELD_EVIDENCE
     identities = {}
     for pin, shard in zip(pins, stored["shards"], strict=True):
         _check_shard_header(pin, shard, identities)
-    receipts = evidence_receipts(roots.data, plan, bare, before_read)
-    references = {ref["version_id"]: ref for ref in plan["field_references"]}
-    summaries = [evidence_summary(bare[key], references[key], receipts[key], receipts[key]["field_evidence"]["cells"],
-                                  purpose=purpose)
-                 for key in bare]
+    receipts, summaries = recorded_evidence(roots.data, plan, bare, before_read)
     if digest(summaries) != digest(stored["field_evidence"]):
         raise ETFHandoffError("Frozen ETF evidence summaries do not match their references")
+    if date_view is not None:
+        # The frozen projection hashes facts in _derive_date_view's shard
+        # order. Field references alone are sorted by version ID.
+        receipts = {pin.version: receipts[pin.version] for pin in pins}
     return stored, bare, receipts
 
 
@@ -641,12 +796,12 @@ def _date_view_checkpoint(roots, owner, before_read, *, allow_previous=False):
     return checkpoint
 
 
-def _date_view_parent(roots, key, checkpoint):
+def _date_view_parent(roots, key, checkpoint, bind_links):
     try:
         original = read_pack_receipt(roots.data, key)
         if "date_view" in original["plan"] or not _personal(original["plan"]):
             raise ETFHandoffError("Not an original fully verified personal handoff")
-        return _read_recorded_headers(roots, original, checkpoint)
+        return _read_recorded_headers(roots, original, checkpoint, bind_links=bind_links)
     except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError):
         raise ETFHandoffError(f"Cannot verify ETF date-view parent {key}; restore the original custody") from None
 
@@ -655,7 +810,7 @@ def _overlaps(left, right):
     return left["start"] <= right["end"] and right["start"] <= left["end"]
 
 
-def _derive_date_view(roots, selected, sources, owner, before_read, *, allow_previous=False):
+def _derive_date_view(roots, selected, sources, owner, before_read, *, allow_previous=False, bind_links=None):
     """Verify prior custody metadata only. Never check current raw package integrity here."""
     parents = _date_view_parents(sources)
     if (selected["data_kind"], selected["archive_reference"]) != ("real", PERSONAL_ARCHIVE):
@@ -666,7 +821,7 @@ def _derive_date_view(roots, selected, sources, owner, before_read, *, allow_pre
     members, closures, outside_objects = {}, set(), set()
     for key in parents:
         checkpoint()
-        original, headers, receipts = _date_view_parent(roots, key, checkpoint)
+        original, headers, receipts = _date_view_parent(roots, key, checkpoint, bind_links)
         parent_plan = original["plan"]
         refs = {r["version_id"]: r for r in parent_plan["field_references"]}
         summaries = {r["version_id"]: r for r in original["field_evidence"]}
@@ -709,7 +864,11 @@ def _derive_date_view(roots, selected, sources, owner, before_read, *, allow_pre
     plan = evidence_plan(_plan(list(members), selected), FIELD_EVIDENCE_PURPOSE,
                                  [r for _, _, r, _, _ in members.values()])
     plan = _with_closures(plan, sorted(closures))
-    plan["date_view"] = {"scope": _DATE_VIEW_SCOPE, "parents": parents, "owner": owner, "fields": list(PERSONAL_FIELDS)}
+    fields = list(PERSONAL_FIELDS)
+    if all("etf_volume" in pin.meta["acquisition"]["coverage"]["personal_daily"].get("development_fields", ())
+           for pin in pins):
+        fields = sorted([*fields, "etf_volume"])
+    plan["date_view"] = {"scope": _DATE_VIEW_SCOPE, "parents": parents, "owner": owner, "fields": fields}
     closed = _closed_days(roots, plan, checkpoint)
     gaps = _holes(plan, pins, closed)
     if gaps:
@@ -741,13 +900,99 @@ def _derive_date_view(roots, selected, sources, owner, before_read, *, allow_pre
     return report, {p.version: members[p.version][0] for p in pins}, {p.version: members[p.version][1] for p in pins}
 
 
-def _read_date_view_headers(roots, stored, before_read):
+def _object_binding(lake, group, key):
+    path = market_object(lake, market_key(group, key))
+    try:
+        return file_identity(path.lstat())
+    except FileNotFoundError:
+        # Older intakes may have only one witness. Bind absence too, so the
+        # original pair cannot silently degrade or change during this run.
+        if group in ACQUISITION_BINDINGS:
+            return None
+        raise
+
+
+def _bind_price_plan(lake, plan, bindings):
+    """Keep only the selected dependencies when the full parent is verified."""
+    def bind(group, key):
+        identity = _object_binding(lake, group, key)
+        if bindings.setdefault((group, key), identity) != identity:
+            raise ETFHandoffError("Changed admitted ETF source object")
+
+    for ref in plan["field_references"]:
+        bind("daily_versions", ref["version_id"])
+        bind("pack_receipts", ref["receipt_id"])
+    for key in plan.get("closed_calendar_refs", ()):
+        bind("pack_receipts", key)
+    return dict.fromkeys(plan["versions"], bind)
+
+
+def read_migrated_view(roots, version, parent, current):
+    """Admit only the exact shards named by a sealed single-parent date view."""
+    lake = market_lake(roots.data)
+    current()
+    bindings = {("pack_receipts", version): _object_binding(lake, "pack_receipts", version)}
+    child = read_pack_receipt(roots.data, version)
+    plan = child["plan"]
+    view = plan["date_view"]
+    if (not _personal(plan) or view["scope"] != _DATE_VIEW_SCOPE or view["parents"] != [parent]
+            or not set(PERSONAL_FIELDS) <= set(view["fields"])):
+        raise ETFHandoffError("Expected the exact personal ETF date view")
+    check_date_view_owner(roots, view["owner"])
+    current()
+    bindings["pack_receipts", parent] = _object_binding(lake, "pack_receipts", parent)
+    original = read_pack_receipt(roots.data, parent)
+    base = original["plan"]
+    if ("date_view" in base or not _personal(base) or base["interval"] != plan["interval"]
+            or digest(base) != original["plan_id"] or original["status"] != "recorded"
+            or not set(plan.get("closed_calendar_refs", ())) <= set(base.get("closed_calendar_refs", ()))):
+        raise ETFHandoffError("Invalid original ETF archive binding")
+    # The receipt digests commit to the complete intake checks. A sibling's
+    # historical capture is not an input to this basket's price projection.
+    wanted = set(plan["etf_symbols"])
+    selected = [row for row in original["shards"] if wanted.intersection(row["securities"])]
+    refs = {row["version_id"]: row for row in base["field_references"]}
+    if selected != child["shards"] or any(refs.get(r["version_id"]) != r for r in plan["field_references"]):
+        raise ETFHandoffError("Changed original ETF shard selection")
+    bind_links = _bind_price_plan(lake, plan, bindings)
+    result = _read_recorded_headers(roots, child, current, date_view=view, bind_links=bind_links)
+    current()
+    pins = tuple(bindings.items())
+    check_view_bindings(roots, pins, result[1], plan)
+    return result, original, pins
+
+
+def check_view_bindings(roots, bindings, headers, plan):
+    """Observe admitted objects and live acquisition links, without decoding archives again."""
+    lake = market_lake(roots.data)
+    for (group, key), identity in bindings:
+        if _object_binding(lake, group, key) != identity:
+            raise ETFHandoffError("Changed admitted ETF source object")
+    for key, header in headers.items():
+        acquisition = header["acquisition"]
+        if acquisition.get("precision_replay_of") is not None:
+            # Also recheck predecessor evidence and its current use conditions.
+            _preflight(roots, key, plan, direct_binding=True)
+        else:
+            _check_acquisition_links(roots.data, acquisition["request_id"], key)
+
+
+def read_independent_headers(roots, version, parent, before_read):
+    """Require the exact one-parent date view before deriving its headers."""
+    before_read()
+    stored = read_pack_receipt(roots.data, version)
+    if stored["plan"].get("date_view", {}).get("parents") != [parent]:
+        raise ETFHandoffError("Independent ETF history requires the exact direct parent")
+    return _read_date_view_headers(roots, stored, before_read)
+
+
+def _read_date_view_headers(roots, stored, before_read, *, bind_links=None):
     plan = stored["plan"]
     view = plan["date_view"]
     selected = _selection(plan["etf_symbols"], **plan["interval"], expected_data_kind=plan["data_kind"],
                                   archive_reference=plan["archive_reference"])
     report, headers, receipts = _derive_date_view(roots, selected, view["parents"], view["owner"], before_read,
-                                                 allow_previous=True)
+                                                 allow_previous=True, bind_links=bind_links)
     if digest(report) != digest(stored):
         raise ETFHandoffError("ETF date view no longer matches its exact approved custody")
     return report, headers, receipts
@@ -851,7 +1096,7 @@ def initialize_etf_handoff(roots, args, emit, *, before_read=None):
             plan = evidence_plan(plan, purpose, field_refs)
         if args.confirm_private_archive != (None if args.preview else digest(plan)):
             raise ETFHandoffError("Confirm the exact ETF handoff plan")
-        result = _compose(roots, plan, before_read)
+        result = _compose(roots, plan, before_read, bind_members=args.execute)
     except FieldEvidencePermissionError as exc:
         raise ETFHandoffError(str(exc)) from None
     except (KeyError, AttributeError, TypeError, RecursionError) as exc:
@@ -879,7 +1124,16 @@ def preflight_personal_shards(roots, refs, start, end, *, symbols):
                 raise ETFHandoffError("Restore the previously approved ETF acquisition")
 
 
-def publish_personal_history(roots, refs, start, end, closed=(), *, symbols):
+def member_inputs(report, symbol):
+    """Same member, logical window and exact physical source and evidence references."""
+    plan = report["plan"]
+    versions = {shard["version_id"] for shard in report["shards"] if symbol in shard["securities"]}
+    refs = sorted((ref["version_id"], ref["receipt_id"], ref["field_evidence_id"])
+                  for ref in plan["field_references"] if ref["version_id"] in versions)
+    return symbol, plan["interval"]["start"], plan["interval"]["end"], tuple(refs)
+
+
+def publish_personal_history(roots, refs, start, end, closed=(), *, symbols, candidates=None):
     """Run the same physical and evidence checks as an approved manual handoff."""
     selected = _selection(symbols, start, end, "real", PERSONAL_ARCHIVE)
     plan = evidence_plan(_plan([r["version_id"] for r in refs], selected), FIELD_EVIDENCE_PURPOSE, refs)
@@ -888,10 +1142,23 @@ def publish_personal_history(roots, refs, start, end, closed=(), *, symbols):
     members = {}
     report = _compose(roots, _with_closures(plan, sorted(closed)), None, members=members)
     if report["status"] == "recorded":
-        from prajna_core.data import market_versions
+        from prajna_core.data.etf_layout_component import supported_target
 
-        contiguous = market_versions.WRITE_MEMBER_ONLY and market_versions.WRITE_CONTIGUOUS_MEMBERS
-        report["member_indexes"] = publish(roots.data, members, column_layout=contiguous)
+        contiguous = supported_target()
+        # Candidate indexes are hints. Recheck against the newly authenticated
+        # rows before accepting a single pin. Never re-encode unchanged history.
+        retained = {}
+        if candidates:
+            from prajna_core.data.etf_members import verify_members
+
+            for symbol in members:
+                pin = candidates.get(member_inputs(report, symbol))
+                if pin is not None:
+                    retained[symbol] = pin
+            if retained:
+                verify_members(roots.data, retained, {s: members[s] for s in retained}, for_publication=True)
+        changed = {s: days for s, days in members.items() if s not in retained}
+        report["member_indexes"] = {**retained, **publish(roots.data, changed, column_layout=contiguous)}
         report["etf_handoff_version"] = archive_pack_receipt(roots.data, report)
     return report
 

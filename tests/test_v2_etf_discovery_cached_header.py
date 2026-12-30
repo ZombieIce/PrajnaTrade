@@ -102,19 +102,27 @@ def test_only_portfolio_discovery_materialization_opts_in(tmp_path, monkeypatch,
     from prajna_core.data import etf_research_builds as builds
 
     calls = []
-    objects = object()
+    version = "a" * 64
+    fields = {_CODE: {"open"}}
+    objects = {(version, _DAY, "daily"): fields}
     access = builds.ETFResearchAccess(
         roots=SimpleNamespace(data=tmp_path), key="synthetic", grant={"data_kind": "synthetic", "purpose": purpose},
-        stored={}, headers={}, receipts={}, deadline=None, portfolio=portfolio,
+        stored={}, headers={version: _HEADER}, receipts={}, deadline=None, portfolio=portfolio,
     )
 
     def read(root, requests, checkpoint, kind, *, discovery_cached_header):
-        assert root == tmp_path and requests is objects and kind == "synthetic"
-        assert checkpoint == access.checkpoint
+        assert root == tmp_path and requests == objects and kind == "synthetic"
+        assert requests[version, _DAY, "daily"] is fields
+        # The shared reader wraps the live check to support an additional
+        # consumer guard. Invoke it at the read boundary, not just on entry.
+        checkpoint()
         calls.append(discovery_cached_header)
         return ["allowed-payload"]
 
     monkeypatch.setattr(builds.ETFResearchAccess, "checkpoint", lambda self: calls.append("checkpoint"))
     monkeypatch.setattr(builds, "materialize_native_etf_cells", read)
     assert access.materialize(objects) == ["allowed-payload"]
-    assert calls == ["checkpoint", expected, "checkpoint"]
+    assert calls == ["checkpoint", "checkpoint", expected, "checkpoint"]
+    calls.clear()
+    assert access.materialize(objects, before_read=lambda: calls.append("guard")) == ["allowed-payload"]
+    assert calls == ["checkpoint", "guard", "checkpoint", "guard", expected, "checkpoint", "guard"]

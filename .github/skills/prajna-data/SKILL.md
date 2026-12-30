@@ -5,6 +5,10 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
 
 # V2 data requirements
 
+**Current source policy** under [#454](https://github.com/ZombieIce/PrajnaTrade/issues/454)
+allows only offline reuse of authorized BaoStock archives. Do not use it for
+new requests, calendars, retries or fallback. This applies to all examples below.
+
 For **personal ETF portfolio Discovery in a fresh managed workspace**, start
 with an existing named dataset if one matches. Its source permission and
 freeze are checked on use; do not request a separate study Grant, silently
@@ -78,15 +82,10 @@ explicit `--max-age-days`. Unknown timing is review-only, never a trading
 signal. No weights or strict eligibility. Keep the [operator reports
 private](../../../docs/contracts/membership.md).
 
-For **selected Mainboard daily initialization** with no hand-written catalog,
-use `prajna-data init-packs --workspace <outer> --source baostock-public-daily
---market cn_main_board --pack daily --start <date> --end <date> --preview`.
-Inspect all-security directory and all-A upstream scope, 1–40 calendar days,
-serial estimate, license and the exact **range** plan. No implicit access or
-retention: only with explicit rights for the entire SDK capture and normalized
-archive use the [range execution and recovery contract](../../../docs/contracts/init-packs.md#selected-mainboard-daily-range).
-A zero-retention grant does **not** authorize this publication. Report individual
-version IDs and gaps; a partial halt set must never imply full bars or PIT.
+For existing **selected Mainboard daily** archives, check the original
+[range and recovery contract](../../../docs/contracts/init-packs.md#selected-mainboard-daily-range).
+Use only the authorized version offline. A partial halt set cannot establish
+full bar coverage or point-in-time eligibility.
 
 For **catalog-based Standard, Full or selected initialization** without a strategy, use
 `prajna-data init-packs --workspace <outer> --catalog <trusted-plan> --preview`.
@@ -256,12 +255,8 @@ clock/rights distinctions. This is a partial reference set, not automatic
 Standard collection, a Build, a proof of historical/PIT coverage or a
 research grant.
 
-To [prepare a no-catalog Standard source plan](../../../docs/contracts/init-packs.md#prepare-a-governed-standard-source-plan),
-preview `init-packs --standard-source baostock-public-daily --start ...
---end ... --etf-symbols ...`. Separate verified stock and ETF grants change
-the confirmation. A separately authorized real run needs a new preview with
-`--standard-transport isolated-baostock`, and the same transport and exact
-plan ID at execution. Do not run on unknown rights or zero-retention authority.
+For a [legacy no-catalog Standard plan](../../../docs/contracts/init-packs.md#prepare-a-governed-standard-source-plan),
+keep the original plan identity and independent stock and ETF permissions.
 Reopen only the exact original collection/version with `--offline`, not a
 newer version; no worker starts during preview or offline replay. Report the
 execution mode, observed requests versus reserved query allowance, and the

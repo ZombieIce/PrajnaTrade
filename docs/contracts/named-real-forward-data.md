@@ -585,6 +585,40 @@ A stable authorized incremental source/calendar lineage with immutable daily
 versions and verifiable successors is also missing: never replace sealed
 inputs/orders, silently cross a missing day, or backfill decisions.
 
+### Minimal ETF references for B
+
+An independently verified Data adapter may return a
+`real_delayed_acquired_day_v1` locator in place of a new price body.
+It must authenticate the exact original version, receipt, partition hashes,
+archive licence, source rule, purpose, calendar day, members, original
+readback and facts digest. Inside the existing account and provider leases
+`verify_entry` must verify that binding, the external original evidence,
+current source permissions and the independent receipt, readback and
+provenance digests. Only then may it return a reader of those exact facts.
+The ordinary acquisition receipt alone cannot implement that contract.
+The installed real adapter remains unavailable.
+
+Data validates the projection before writing a reference. The entry binds
+the original files, timestamps, predecessor and projected packet digest.
+It stores no additional prices. The same date cannot be silently rebound.
+Opening or checking a committed reference verifies metadata and physical
+identity. Resolving the eligible date verifies the opened objects and their
+hashes, reprojects the day and checks the original packet digest. Existing
+pinned packet entries keep their original read path. No fallback follows
+a broken reference. The seed still needs the complete ordered release.
+
+The first referenced seed date needs its predecessor in calendar metadata.
+No extra price session is opened. Compare adjacent actual closes already
+in the seed before handing it to B. Refuse any contradiction.
+
+Use a separate actual prior close with original session, version, receipt
+and availability between that close and the exclusive 09:10 decision
+cutoff. A differing vendor reference requires an authenticated vendor
+reference rule. Require an explicit 09:30 status and complete share-event
+coverage through the session, including affirmative evidence for no events.
+Positive volume after a halt does not establish opening eligibility.
+Ordinary private research, synthetic drills and B remain distinct.
+
 ### Daily proxy economics and report
 
 Let D be the current eligible decision session selected from the bound

@@ -238,6 +238,7 @@ def render(report, *, comparison, display_views=()):
     ]:
         raise ValueError("ETF report view does not match compared trials")
     views = display_views if comparison or display_views else [project(report)]
+    in_sample = report.get("in_sample")
     panel = dashboard(views, report.get("execution_policy", {}).get("return_basis"))
     status = {"completed": "完整", "partial": "部分", "failed": "失败"}[report["status"]]
     return (
@@ -247,6 +248,7 @@ def render(report, *, comparison, display_views=()):
         'content="default-src \'none\'; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">'
         f'<title>ETF 研究报告</title><style>{_STYLE}</style></head><body><main>'
         '<header><h1>ETF 研究报告</h1><p>仅限本机个人研究，不可公开发布。</p>'
+        f"{'<p>自由探索 · 样本内，不能作为独立验证。</p>' if in_sample else ''}"
         f"<p>数据：{'合成样例' if report['data_kind'] == 'synthetic' else '真实历史'} · "
         f"状态：{status}。</p>{income_note}</header>{panel}"
         f"<details><summary>回执摘要与口径说明（原字段）</summary><section>{metadata}{warnings}"

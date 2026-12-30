@@ -272,3 +272,66 @@ def test_valid_status_only_halt_and_reported_zero_survive_update_preflight(tmp_p
     assert audit["audit_sessions"] == [FIRST, LAST]
     executed = update(tmp_path, capsys, original, LAST, "--execute", "--confirm-private-archive", audit["plan_id"])
     assert executed["etf_handoff_version"] == original["etf_handoff_version"]
+
+
+def test_one_update_audits_each_static_shard_once_and_rechecks_actual_inputs(tmp_path, capsys, monkeypatch):
+    from prajna_core.data import etf_handoff as handoff
+
+    old = baseline(tmp_path, capsys)
+    new = invented(tmp_path, capsys, "2024-04-03", "2024-04-04")
+    clock = data_report(tmp_path, capsys, "version", "--version", new)["collected_at"]
+    options = ("--add-versions", new)
+    plan = update(tmp_path, capsys, old, "2024-04-04", *options, "--preview", clock=clock)
+    execute = (*options, "--execute", "--confirm-private-archive", plan["plan_id"])
+    audits, captures = [], []
+    original, verify = handoff.audit_daily_rows, handoff.verify_minimal_capture
+
+    def audit(meta, rows, version, *args):
+        audits.append(version)
+        return original(meta, rows, version, *args)
+
+    def capture(data, meta):
+        captures.append(meta["package_sha256"])
+        return verify(data, meta)
+
+    monkeypatch.setattr(handoff, "audit_daily_rows", audit)
+    monkeypatch.setattr(handoff, "verify_minimal_capture", capture)
+    result = update(tmp_path, capsys, old, "2024-04-04", *execute, clock=clock)
+    assert len(captures) == 5  # Original, then two shards at preview and final publication.
+    assert audits == [*old["plan"]["versions"], new]
+    audits.clear()
+    checked = replay(tmp_path, capsys, result["etf_handoff_version"], "2024-04-04")
+    assert audits == [*old["plan"]["versions"], new]
+    assert checked["shards"][0] == old["shards"][0]
+
+
+@pytest.mark.parametrize("damage", ["daily_sources", "daily_parquet"])
+def test_changed_shard_after_audit_blocks_increment_commit(tmp_path, capsys, monkeypatch, damage):
+    from prajna_core.data import etf_increment
+    from prajna_core.data.market_versions import market_lake, read_daily_version_header
+
+    old = baseline(tmp_path, capsys)
+    new = invented(tmp_path, capsys, "2024-04-03", "2024-04-04")
+    data = tmp_path / "PrajnaData"
+    meta = read_daily_version_header(data, old["plan"]["versions"][0])
+    digest = meta["package_sha256"] if damage == "daily_sources" else meta["partitions"][-1]["sha256"]
+    lake = market_lake(data)
+    path = lake / damage / digest[:2] / digest
+    clock = data_report(tmp_path, capsys, "version", "--version", new)["collected_at"]
+    options = ("--add-versions", new)
+    plan = update(tmp_path, capsys, old, "2024-04-04", *options, "--preview", clock=clock)
+    before = set((lake / "pack_receipts").rglob("*"))
+    original = etf_increment._verified_sessions
+    changed = []
+
+    def switch(*args):
+        sessions = original(*args)
+        path.write_bytes(b"changed after preview")
+        changed.append(True)
+        return sessions
+
+    monkeypatch.setattr(etf_increment, "_verified_sessions", switch)
+    update(tmp_path, capsys, old, "2024-04-04", *options, "--execute",
+           "--confirm-private-archive", plan["plan_id"], clock=clock, code=2)
+    assert changed == [True]
+    assert set((lake / "pack_receipts").rglob("*")) == before

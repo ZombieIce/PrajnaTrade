@@ -119,9 +119,9 @@ def main(argv=None):
         elif args.command == "report":
             result = store.report(args.receipt)
             if result["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
-                from .named_validation import read_named_report
+                from .named_validation import verify_named_report_view
 
-                result = read_named_report(roots, store, args.receipt)
+                verify_named_report_view(roots, store, result["candidate_digest"])
         else:
             if args.command == "admit":
                 bundle = store.bundle(args.candidate)

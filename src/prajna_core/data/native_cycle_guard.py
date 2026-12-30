@@ -33,8 +33,12 @@ def native_daily_records(lake: Path, *, before_read=None) -> list[dict]:
 
 def _dataset_cut(record):
     warmup, development, validation = (record[key] for key in ("warmup", "development", "validation"))
+    split = record.get("split", {})
+    exploring = isinstance(split, dict) and set(split) == {"explore"} and split["explore"] is True
     if (not all(isinstance(days, list) for days in (warmup, development, validation))
-            or len(development) < 2 or not validation):
+            or len(development) < 2 or (not validation) != exploring
+            or record.get("in_sample", False) is not exploring
+            or not isinstance(split, dict) or ("explore" in split and not exploring)):
         raise CycleProtectionError("Cannot verify the personal ETF freeze record")
     dates = warmup + development + validation
     if dates != sorted({session(day, "frozen ETF session") for day in dates}):
@@ -67,6 +71,8 @@ def _verify_personal_family(personal):
 
 def inherited_personal_split(first):
     """Use the original declared cutoff (even on a holiday), or its frozen effective session."""
+    if first.get("in_sample"):
+        return {"explore": True}
     return {"discovery_end": first["split"].get("discovery_end", first["development"][-1])}
 
 
@@ -78,6 +84,22 @@ def shared_native_cycle_records(lake: Path, *, before_read=None, confirming=None
         before_read()
     origin = personal_dataset_origin_record(lake)
     commitment = origin["freeze"] if origin is not None else None
+    personal = [record for record in records if record.get("scope") == PERSONAL_DATASET_CYCLE]
+    if commitment is None and personal:
+        raise CycleProtectionError("Cannot verify personal ETF freeze protection")
+    if commitment is not None:
+        if (not personal or personal[-1]["cycle_id"] != commitment["cycle_id"]
+                or personal[-1]["split_confirmation"] != commitment["confirmation"]
+                or (commitment["state"] == "pending" and confirming != commitment["confirmation"])):
+            # The independent origin commitment survives a partial restore
+            # of the market index. Never reinterpret missing data as fresh.
+            raise CycleProtectionError("Cannot verify personal ETF freeze protection")
+    verify_archived_personal_cycles(directory, records, before_read=before_read)
+    return records
+
+
+def verify_archived_personal_cycles(directory, records, *, before_read=None):
+    """Check only the archive pins and cycle family. Never grant access to a restored copy."""
     pins = {}
     for path in directory.glob("personal-*.pin"):
         if before_read is not None:
@@ -88,22 +110,12 @@ def shared_native_cycle_records(lake: Path, *, before_read=None, confirming=None
             raise CycleProtectionError("Cannot verify personal ETF freeze protection")
         pins[pin["cycle_id"]] = sha256_text(pin["confirmation"], "ETF cut confirmation")
     personal = [record for record in records if record.get("scope") == PERSONAL_DATASET_CYCLE]
-    if commitment is None and (personal or pins):
-        raise CycleProtectionError("Cannot verify personal ETF freeze protection")
-    if commitment is not None:
-        if (not personal or personal[-1]["cycle_id"] != commitment["cycle_id"]
-                or personal[-1]["split_confirmation"] != commitment["confirmation"]
-                or (commitment["state"] == "pending" and confirming != commitment["confirmation"])):
-            # The independent origin commitment survives a partial restore
-            # of the market index. Never reinterpret missing data as fresh.
-            raise CycleProtectionError("Cannot verify personal ETF freeze protection")
     _verify_personal_family(personal)
     for record in personal:
         if pins.pop(record["cycle_id"], None) != record["split_confirmation"]:
             raise CycleProtectionError("Cannot verify personal ETF freeze protection")
     if pins:
         raise CycleProtectionError("Cannot verify personal ETF freeze protection")
-    return records
 
 
 def append_personal_dataset_cycle(lake, records, body, *, before_write):

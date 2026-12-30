@@ -301,7 +301,7 @@ supply real forward observation or satisfy production onboarding blockers.
 Run the ETF CLI file alongside `test_shadow_opening_cli.py`,
 `test_asset_class_runtime_compat.py`, and `test_plugin_progress.py`; then use the
 opt-in legacy cross-revision check above. Changes to guarded source files require
-new **exact** tuples in `runtime_compat.py`, not broad hash exceptions.
+new **exact** tuples in `runtime_compat.py`, not broad hash exceptions. The personal stock-history transition preserves the previous formal ETF and stock runtime tuples only for the exact reviewed source revisions; `test_asset_class_runtime_compat.py` checks both identities and rejects a changed hash for each guarded source.
 
 ## Custom ETF operator read model (#145)
 
@@ -1202,7 +1202,7 @@ installed and `uv` available. Never point these commands at a research workspace
   exposes a generic intake error on unsupported platforms, not a specific repair diagnosis.
 * **Native writer acceptance** (macOS 26+ arm64, CPython 3.12, matching Arrow):
   `python -m pytest -q tests/test_layout_install.py tests/test_etf_layout_binding.py tests/test_etf_upgrade_layout.py tests/acceptance_etf_layout_native.py`.
-  The final file explicitly enables the candidate writer only in its own test process.
+  The final file checks the native layout on the supported host.
   Its two cases exercise contiguous range reads, integrity and recovery without a
   second transfer. Calling it on an unsupported host fails; that is not a native pass.
 * **Installed lock/withdrawal acceptance**:
@@ -1212,3 +1212,7 @@ installed and `uv` available. Never point these commands at a research workspace
   run, a skip, or a collection-only run is not proof either acceptance ran.
   Record the matching host, actual command and result separately. No changes to
   standard CI selectors, macOS isolation assignment or receipt allowlists.
+
+### Personal historical stock research
+
+`tests/test_stock_personal_history.py` uses invented daily response records. It checks the original strict coverage versus the separate personal after-close view, explicit late observations, pre-close refusal, missing prices, full-day suspension bridge with explicit-late status contrast, the same verified account loop and future-opening-price perturbation, and refusal to seal a personal projection. Run with the existing stock coverage/snapshot suites. The same test covers independent daily stock selection across confirmed suspension and risk-warning sessions, held restrictions and valuation-only marks, existing account-loop cash and fills, missing held valuation versus independent fixed amounts, future status invariance, after-close status/mark perturbations leaving prior-order opening basis and independent cash fills unchanged, verified known-at-open frozen marks, late explicit price-reference alternatives (including both selections, same-as-prior reference and a near-limit opening), late rights/dividend disputes through 23:59:59 and separate decision-versus-day-end NAV, incomplete mixed weight/cash targets when equity is unknown, no-candidate calendar continuity, and daily/common all-normal economic equivalence. No live provider or account is used.

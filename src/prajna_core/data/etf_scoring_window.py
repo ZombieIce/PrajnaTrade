@@ -5,13 +5,20 @@ class ScoringWindowError(ValueError):
     """Safe operator guidance for selecting a strict subset of an authorized calendar."""
 
 
+def development_sessions(warmup, development, start, end, prefix_length):
+    """Take the exact scoring sessions and only the available preceding history."""
+    if start not in development or end not in development or start > end or prefix_length < 0:
+        raise ScoringWindowError("Score window must use ordered sessions within frozen Development")
+    first, last = development.index(start), development.index(end)
+    prefix = [*warmup, *development[:first]]
+    return prefix[max(0, len(prefix) - prefix_length):], list(development[first:last + 1])
+
+
 def scoring_sessions(warmup, development, start, end):
     """Both inclusive endpoints must actually exist on this dataset's frozen scoring calendar."""
     if start not in development or end not in development or start >= end:
         raise ScoringWindowError("Choose two ordered scoring sessions inside this dataset's frozen Development.")
-    first, last = development.index(start), development.index(end)
-    prefix = [*warmup, *development[:first]]
-    return prefix[len(prefix) - len(warmup):], list(development[first:last + 1])
+    return development_sessions(warmup, development, start, end, len(warmup))
 
 
 def window_spec(start, end):

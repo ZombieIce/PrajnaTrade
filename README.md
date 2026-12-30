@@ -2,6 +2,8 @@
 
 English | [简体中文](README.zh-CN.md)
 
+See [current and planned workflows](docs/architecture/v2-overview.md#scope-and-transition) for the installed system, independent daily catalog and four-module design.
+
 **[Current capabilities and limits (中文)](docs/CAPABILITIES.md)** · Check supported workflows and evidence before planning changes. The private ETF history path and the general observed strategy package have different inputs.
 
 **Autonomous Quantitative Research & Multi-Strategy Simulated Tracking System**
@@ -64,7 +66,9 @@ the freeze for parameter changes. Replay legacy studies with their original
 Grant. Main includes the 513500 split (#442), scoring windows and research
 income (#444). Real income acceptance is pending. The [member-file layout](docs/contracts/etf-history.md)
 indexes complete legacy hits without downloads during intake. Pinned offline
-replay stays read-only. Only synthetic checks have run. On supported Apple silicon installations, the locked writer
+replay stays read-only. New personal ETF history stores daily prices and status
+in one immutable Parquet per member content. Existing daily archives keep
+their original checks. Only synthetic checks have run. On supported Apple silicon installations, the locked writer
 can organize an existing freeze offline. Portfolio reads reuse that layout.
 Personal research needs no compilation, download or new cut.
 

@@ -1,5 +1,10 @@
 # ADR conflict index / 冲突索引
 
+See [scope and transition](../architecture/v2-overview.md#scope-and-transition)
+for the current source policy and future architecture. A fixed 70/30 cut
+applies to the cycles that require it. Personal ETF research can select its
+boundary. Earlier decisions retain their original scope.
+
 Resolve by **version and selected policy**, not by replacing every older
 decision. [ADR 0004](0004-v2-architecture-and-boundaries.md) remains the V2
 baseline. [ADR 0005](0005-v2-observed-daily.md) changes only the #196 daily

@@ -21,7 +21,7 @@ def register(commands, single):
     actions = parser.add_subparsers(dest="action", required=True)
     for action, help_text in (
         ("preview", "Read-only coverage, portfolio, cost and schedule preview"),
-        ("run", "Execute the exact preview, storing a new private trial"),
+        ("run", "Run a named price portfolio directly or confirm a preview, storing a new private trial"),
         ("compare", "Compare named trials without rerunning strategies"),
         ("resume", "List trials or reopen one without rerunning strategies"),
         ("freeze-cut", "Legacy Grant only. Preview or confirm a first custom cut. Named datasets use prajna-data etf-dataset"),
@@ -65,10 +65,14 @@ def register(commands, single):
         if action == "preview":
             _register_split(command, single)
         if action == "run":
-            command.add_argument("--preview-id", required=True, action=single)
+            command.add_argument("--preview-id", action=single,
+                                 help="Confirm the exact preview. Optional only for a price-only --dataset run "
+                                      "without Validation evidence.")
             command.add_argument("--run", required=True, action=single)
         if action == "resume":
             command.add_argument("--run", action=single)
+            command.add_argument("--verify-inputs", action="store_true",
+                                 help="With --dataset, also reopen and verify the original input metadata")
         if action == "compare":
             command.add_argument("--robustness", action="store_true",
                                  help="Report period returns and recorded parameter coverage")
@@ -235,6 +239,7 @@ def _plan_for_schedule(roots, args, schedule, split, pin):
         return _split_advisory(schedule), None
     plan = {
         "scope": "development", "status": "planned", "name": schedule["name"],
+        **({"in_sample": True} if schedule.get("in_sample") else {}),
         "strategy_id": args.strategy, "label": args.label or args.strategy, "symbols": symbols,
         "package": package.identity(parameters).to_json(), "parameters": parameters,
         "coverage": schedule["coverage"],
@@ -388,6 +393,8 @@ def _run(roots, args, view, meta, selection, binding, plan, package):
             if current.identity(plan["parameters"]).to_json() != plan["package"]:
                 raise TrialError("Strategy changed during execution")
             view.checkpoint()
+        if "dataset_id" in binding and named_price_request(args):
+            view.check_admitted_inputs()
 
     report = {
         **plan, "run_name": args.run, "dev_calendar": plan["development"],
@@ -507,6 +514,11 @@ def _consume_discovery(roots, args, name, cycle, view, meta, selection, binding,
     else:
         raw = canonical_json(report)
     view.checkpoint()
+    if args.action == "resume" and getattr(view, "prior_owner", False):
+        import sys
+
+        print("The dataset was registered under an earlier workspace installation. "
+              "Showing the saved version without rerunning it.", file=sys.stderr)
     print(raw)
     return 0 if report["status"] == "completed" else 3
 
@@ -720,6 +732,14 @@ def _cross_basket(roots, args):
 
 
 
+def named_price_request(args):
+    """Only ordinary price Discovery on an explicit frozen dataset supports direct execution."""
+    return (args.action in ("preview", "run") and bool(args.dataset)
+            and not getattr(args, "validation_evidence", False)
+            and getattr(args, "validation_original_run", None) is None
+            and getattr(args, "dividends", None) is None and getattr(args, "income_version", None) is None)
+
+
 def _dataset_discovery(roots, args):
     """Run, reopen, or compare an explicitly selected first-party dataset."""
     if (args.name or args.cycle or args.symbols or getattr(args, "from_study", None)
@@ -731,18 +751,27 @@ def _dataset_discovery(roots, args):
         personal_view_inputs,
         restore_personal_trial,
     )
-    from prajna_core.data.etf_personal_dataset import open_personal_discovery, open_price_portfolio
+    from prajna_core.data.etf_personal_dataset import (
+        open_personal_discovery,
+        open_personal_report,
+        open_price_portfolio,
+    )
 
-    price_only = (args.action in ("preview", "run") and not getattr(args, "validation_evidence", False)
-                   and not getattr(args, "validation_original_run", None)
-                   and getattr(args, "dividends", None) is None)
+    price_only = named_price_request(args)
     whole_price = price_only and getattr(args, "score_start", None) is None
-    scope = (open_price_portfolio(roots, args.dataset, version_id=args.dataset_version,
-                                  preview=whole_price and args.action == "preview")
-             if price_only else open_personal_discovery(roots, args.dataset, version_id=args.dataset_version))
+    report_only = args.action == "resume" and not getattr(args, "verify_inputs", False)
+    if report_only:
+        scope = open_personal_report(roots, args.dataset, version_id=args.dataset_version)
+    elif price_only:
+        scope = open_price_portfolio(roots, args.dataset, version_id=args.dataset_version,
+                                     preview=whole_price and args.action == "preview")
+    else:
+        scope = open_personal_discovery(roots, args.dataset, version_id=args.dataset_version)
     with scope as view:
         meta, selection, binding = personal_view_inputs(view)
         name, cycle = meta["name"], meta["cycle_id"]
+        if meta.get("in_sample") and getattr(args, "validation_evidence", False):
+            raise TrialError("Cannot request Validation evidence for in-sample exploration")
         original_run = getattr(args, "validation_original_run", None)
         original = restore_personal_trial(roots, view, meta, selection, binding, original_run) if original_run else None
         if original is not None and (original["status"] != "completed"
@@ -764,6 +793,7 @@ def _dataset_discovery(roots, args):
             "warmup": list(meta["warmup"]), "development": list(meta["dev_calendar"]),
             "score_start": meta["dev_calendar"][0], "reused_cycle": True,
             "boundary_source": "personal_dataset", "inherited_cycle_id": None,
+            **({"in_sample": True} if meta.get("in_sample") else {}),
             **{key: meta[key] for key in _OVERLAP},
         }
         if explicit:
@@ -791,7 +821,7 @@ def _dataset_discovery(roots, args):
             view.checkpoint()
             print(canonical_json(plan))
             return 0
-        if args.preview_id != plan["preview_id"]:
+        if (args.preview_id is not None or not price_only) and args.preview_id != plan["preview_id"]:
             raise TrialError("Plan, package or assumptions changed. Preview the current request again.")
         if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", args.run):
             raise TrialError("Use a distinct lower-case trial name")
@@ -806,6 +836,8 @@ def dispatch(args):
     from prajna_core.data.etf_research_grants import IncompleteGrantRecord
 
     try:
+        if getattr(args, "verify_inputs", False) and not args.dataset:
+            raise TrialError("--verify-inputs requires a named --dataset")
         if args.action == "resume" and getattr(args, "format", None) == "html" and not args.run:
             raise TrialError("Name one saved run to generate an HTML report")
         if getattr(args, "validation_original_run", None) and not getattr(args, "validation_evidence", False):

@@ -35,12 +35,21 @@ def instant_by(value: object, cutoff: datetime) -> bool:
     return parsed is not None and parsed <= cutoff
 
 
-def available_by(row: Mapping[str, Any], cutoff: datetime) -> bool:
+def availability_timestamp(row: Mapping[str, Any], field: str, *, personal_history: bool = False) -> Any:
+    """Keep actual archive clocks unless explicitly reading a personal research view."""
+    if personal_history:
+        key = f"personal_{field}"
+        if key in row:
+            return row[key]
+    return row.get(field)
+
+
+def available_by(row: Mapping[str, Any], cutoff: datetime, *, personal_history: bool = False) -> bool:
     """Return whether ``row`` has non-empty availability_evidence and available_at <= cutoff."""
     evidence = row.get("availability_evidence")
     if not isinstance(evidence, str) or not evidence.strip():
         return False
-    return instant_by(row.get("available_at"), cutoff)
+    return instant_by(availability_timestamp(row, "available_at", personal_history=personal_history), cutoff)
 
 
 def valid_price(value: object) -> bool:
@@ -53,18 +62,19 @@ def valid_price(value: object) -> bool:
     )
 
 
-def close_available(row: Mapping[str, Any], cutoff: datetime, data_kind: str) -> bool:
+def close_available(row: Mapping[str, Any], cutoff: datetime, data_kind: str, *, personal_history: bool = False) -> bool:
     """Return whether the row's close price is available by ``cutoff``."""
+    stamp = availability_timestamp(row, "close_available_at", personal_history=personal_history)
     if data_kind == "real":
-        return instant_by(row.get("close_available_at"), cutoff)
+        return instant_by(stamp, cutoff)
     if row.get("close_available_at") is not None:
         evidence = row.get("availability_evidence")
         return (
             isinstance(evidence, str)
             and bool(evidence.strip())
-            and instant_by(row.get("close_available_at"), cutoff)
+            and instant_by(stamp, cutoff)
         )
-    return available_by(row, cutoff)
+    return available_by(row, cutoff, personal_history=personal_history)
 
 
 def close_source_evidence(row: Mapping[str, Any], *, data_kind: str) -> dict[str, Any]:
@@ -107,6 +117,7 @@ def classify_no_trade_for_valuation(
     *,
     data_kind: str,
     schema_version: int | None = None,
+    personal_history: bool = False,
 ) -> tuple[bool, str | None]:
     """Return whether ``row`` confirms full-day no-trade by ``close_cutoff``.
 
@@ -120,6 +131,8 @@ def classify_no_trade_for_valuation(
         row, data_kind=data_kind, schema_version=schema_version
     )
     if confirmed_shape:
+        if personal_history and instant_by(row.get("personal_suspension_bridge_at"), close_cutoff):
+            return True, None
         if not available_by(row, close_cutoff):
             available_at = parse_instant(row.get("available_at"))
             if available_at is not None and available_at > close_cutoff:
@@ -283,6 +296,8 @@ def value_carry_forward_session(
     *,
     data_kind: str = "synthetic",
     schema_version: int | None = None,
+    personal_history: bool = False,
+    valuation_cutoff: datetime | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Value holdings under ``carry-forward-suspended-v1`` (ADR 0003).
 
@@ -297,7 +312,7 @@ def value_carry_forward_session(
     allow_partial_halt = data_kind == "real" or (
         schema_version is not None and schema_version >= 3
     )
-    close_cutoff = datetime.combine(
+    close_cutoff = valuation_cutoff or datetime.combine(
         datetime.fromisoformat(day).date(), time(23, 59, 59), tzinfo=CN_TZ
     )
     symbols = ETF_SYMBOLS if set(shares) == set(ETF_SYMBOLS) else tuple(shares)
@@ -326,8 +341,14 @@ def value_carry_forward_session(
             and markable
             and not close_conflict
             and valid_price(raw_close)
-            and close_available(row, close_cutoff, data_kind)
+            and close_available(row, close_cutoff, data_kind, personal_history=personal_history)
         )
+
+        restricted_mark = bool(personal_history and row and valid_price(row.get("personal_valuation_close"))
+                               and instant_by(row.get("personal_valuation_available_at"), close_cutoff))
+        if restricted_mark:
+            raw_close = row["personal_valuation_close"]
+            has_trusted_close = True
 
         if quantity <= EPSILON:
             state.reset()
@@ -354,7 +375,11 @@ def value_carry_forward_session(
             state.anchor = {
                 "source_close_date": day,
                 "source_close_price": actual_close,
-                "source_close_evidence": close_source_evidence(row, data_kind=data_kind),
+                "source_close_evidence": ({"source": row.get("personal_valuation_source"),
+                    "available_at": row.get("personal_valuation_source_available_at"),
+                    "personal_close_available_at": row.get("personal_valuation_available_at")}
+                    if restricted_mark else {**close_source_evidence(row, data_kind=data_kind),
+                    **({"personal_close_available_at": row.get("personal_close_available_at")} if personal_history else {})}),
                 "valuation_price": actual_close,
                 "carried_sessions": 0,
                 "adjustments": [],
@@ -375,12 +400,12 @@ def value_carry_forward_session(
                     "close": actual_close,
                     "market_value": value,
                     "valuation_price": actual_close,
-                    "valuation_basis": "actual_close",
+                    "valuation_basis": "restricted_security_close_only" if restricted_mark else "actual_close",
                 }
             continue
 
         confirmed_no_trade, non_trade_reason = classify_no_trade_for_valuation(
-            row, close_cutoff, data_kind=data_kind, schema_version=schema_version
+            row, close_cutoff, data_kind=data_kind, schema_version=schema_version, personal_history=personal_history,
         )
         if confirmed_no_trade:
             if unresolved.get(symbol):
@@ -437,7 +462,8 @@ def value_carry_forward_session(
                     "valuation_price": valuation_price,
                     "carried_sessions": anchor["carried_sessions"],
                     "adjustments": [dict(item) for item in anchor["adjustments"]],
-                    "status_evidence": status_source_evidence(row),
+                    "status_evidence": {**status_source_evidence(row),
+                        **({"personal_suspension_bridge_at": row.get("personal_suspension_bridge_at")} if personal_history else {})},
                 },
             }
             continue

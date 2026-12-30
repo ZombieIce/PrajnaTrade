@@ -92,6 +92,23 @@ def _real_forward_phase_receipt(roots, args):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="prajna-shadow", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    board = commands.add_parser("dashboard", help="Open the local strategy dashboard for isolated sample accounts")
+    mode = board.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--demo", action="store_true", help="Use only the dated example ledgers")
+    mode.add_argument("--tracking", action="store_true", help="Use dated real marks for example lots only")
+    board.add_argument("--price-sample", help="Private working directory for one fixed monthly comparison")
+    board.add_argument("--exercise", help="Private directory for the independent, dated synthetic journals")
+    board.add_argument("--follow-published", action="store_true", help="Follow later exact receipts in a dedicated ordinary ETF archive")
+    board.add_argument("--workspace")
+    board.add_argument("--version")
+    board.add_argument("--receipt")
+    board.add_argument("--dataset", help="Named in-sample personal history for the ordinary price sample only")
+    board.add_argument("--archive-reference")
+    board.add_argument("--port", type=int, default=0)
+    board.add_argument("--open-browser", action="store_true")
+    output = board.add_mutually_exclusive_group(required=True)
+    output.add_argument("--export", metavar="NEW_HTML")
+    output.add_argument("--serve", action="store_true", help="Serve locally in the foreground until interrupted")
     inspect = commands.add_parser("inspect-release", help="Check a named ETF release without opening a Shadow account")
     inspect.add_argument("--candidate", required=True, help="Exact approved immutable candidate digest")
     forward_inspect = commands.add_parser("inspect-forward-release", help="Read-only real release preflight; no forward activation")
@@ -212,6 +229,10 @@ def main(argv=None):
     account = None
     provenance = {}
     try:
+        if args.command == "dashboard":
+            from .dashboard import open_board
+
+            return open_board(args)
         roots = resolve_workspace(args.workspace)
         if args.command == "inspect-forward-release":
             from .forward_release import inspect_forward_release

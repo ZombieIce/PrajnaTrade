@@ -86,8 +86,9 @@ completed counts separately; use the new exact run name on a retry.
    plugin execution: `run_discovery` cannot spawn a `RestrictedRunner` worker.
    If the host cannot provide both isolation boundaries, stop.
 3. **Explore with ML4T.** Use native `ml4t-strategy-workflow` and the relevant
-   installed `ml4t-*` skills for methodology. For ML4T replay, use
-   `ML4TBacktestAdapter` with `ML4TResearchAdapter.ml4t_prices()` and `dev_calendar`.
+   installed `ml4t-*` skills for methodology. Preserve existing Discovery
+   replays using `ML4TBacktestAdapter`. Avoid new dependencies on this adapter
+   pending its planned retirement under [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414).
    ML4T results are Discovery evidence, not A-share execution evidence.
 4. **Precheck A-share rules before submission.** Use
    `PrajnaTradeAShareAdapter(decision).run(..., partition_name="discovery")`
@@ -335,8 +336,8 @@ skip isolation or change a frozen lock to fix a timeout. See the
 
 ## ETF portfolio preview
 
-For a whole-window, price-only named dataset with a committed column layout,
-use the same preview and run commands. The preview pins that publication.
+A named price-only run plans and executes under one lease. An optional
+preview pins the selected publication for a later confirmed run.
 After an upgrade or layout change, use a fresh preview if the plan differs.
 Keep the existing dataset, cut and saved runs. Do not reimport data or change
 source permissions to resolve a stale plan. A blocked control or damaged
@@ -349,16 +350,27 @@ Keep organization in Data intake. Never rebuild the layout during research.
 在外部工作区核对 `prajna-setup verify --require-isolation` 和 `prajna-discovery etf --help`。
 命令缺失先核对固定版本，不静默升级。以下变量是操作者本机引用，不让用户编写清单、手工 Build 或切分。
 
-**独立个人工作区优先按数据集恢复。** 已知数据集名时先用
+**独立个人工作区优先按数据集操作。** 仅在查找已有研究或旧结果时用
 `prajna-discovery etf resume --dataset NAME`，需要一份旧结果则加 `--run RUN`。
+普通查看核对当前查看条件和已存回执，不打开原行情。要复核原输入元数据和字段证据才加
+`--verify-inputs`。查看失败时说明缺口，不自动重算。保留有关早期工作区登记的提示。
 同名或同来源多解时核对版本，不猜最新。尚无冻结数据集时，按
 [个人数据集契约](../../../docs/contracts/etf-personal-dataset.md)预览并确认边界；不申请单独研究 Grant。
 月度或季度等权使用 `--template fixed`（不把现金当成分），参数分别为
-`{"frequency":"monthly"}`、`{"frequency":"quarterly"}`。先 `etf preview --dataset NAME
---strategy ID` 核对成员、预热、计分区间、参数和实际费用；首次建策略同时指定模板，
-正式 `etf run` 重用相同参数和预览 ID、另取运行名。已有策略省略 `--template`。
-只想在冻结 Development 内的一段**重新建仓**时，在 preview 和 run 同时传
-`--score-start YYYY-MM-DD --score-end YYYY-MM-DD`。两端必须是该数据集的计分交易日；
+`{"frequency":"monthly"}`、`{"frequency":"quarterly"}`。
+
+**用户明确要求在已有命名冻结上做普通价格回测时，直接运行一次。** 不要自动先调 resume 或 preview。
+已有策略省略 `--template`，首次建策略同时指定已商定的模板。每次用新运行名。
+
+```bash
+prajna-discovery etf run --dataset basket --strategy monthly --run trial_01
+```
+
+需要先核对成员、日期、参数和费用时才用 `etf preview --dataset NAME --strategy ID`。
+按该预览执行时保留相同选项并传 `--preview-id "$PREVIEW"`。编号失配时停止，不去掉编号重试。
+旧安装若仍要求编号，沿用其预览确认流程。含息、Validation 取证和下方旧 Grant 仍需预览确认。
+只想在冻结 Development 内的一段**重新建仓**时，在 run 加
+`--score-start YYYY-MM-DD --score-end YYYY-MM-DD`，如需预览也传相同日期。两端必须是该数据集的计分交易日；
 使用等长的冻结预热，从原始初始资金、零持仓开始。日期或覆盖不符就报阻塞，不替换为一个相近窗口。
 这不同于下述从已有净值对齐日期的比较。不传日期仍跑原全窗。
 复读不重跑。篮内改参用 `etf compare --dataset NAME --run A B`；不同篮子只比较同频的已保存结果：

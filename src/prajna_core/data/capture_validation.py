@@ -38,12 +38,12 @@ def inspect_capture(plan, raw, collected, *, normalize=normalize_sdk, successful
         raise
 
 
-def personal_cells(candidate, coverage, capture):
+def personal_cells(candidate, coverage, capture, *, volume=False):
     rows = transient_daily_rows(candidate, precision_warnings=coverage.get("precision_warnings", ()))
-    return personal_field_cells(rows, candidate, capture, coverage.get("quarantined", ()))
+    return personal_field_cells(rows, candidate, capture, coverage.get("quarantined", ()), volume=volume)
 
 
-def normalized_input(report, license_info, request_id, raw, candidate, coverage, *, precision_origin=None):
+def normalized_input(report, license_info, request_id, raw, candidate, coverage, *, precision_origin=None, volume=False):
     plan = report["plan"]
     candidate.update(source=plan["source"], data_kind=plan["data_kind"], license=license_info)
     check_local_origin(candidate, plan["source"], license_info["reference"], plan["data_kind"])
@@ -62,8 +62,11 @@ def normalized_input(report, license_info, request_id, raw, candidate, coverage,
         binding.update(precision_replay_of=precision_origin["version_id"],
                        precision_parent_receipt=precision_origin["receipt_id"])
     if personal_field_scope(plan, license_info["reference"]):
-        cells = personal_cells(candidate, coverage, binding["capture_sha256"])
-        binding["coverage"] = {**coverage, "personal_daily": personal_metadata(candidate, cells)}
+        cells = personal_cells(candidate, coverage, binding["capture_sha256"], volume=volume)
+        metadata = personal_metadata(candidate, cells)
+        if volume:
+            metadata["development_fields"] = ["etf_close", "etf_open", "etf_volume", "suspended"]
+        binding["coverage"] = {**coverage, "personal_daily": metadata}
     return normalized, fingerprint, binding
 
 
@@ -82,11 +85,12 @@ def verify_minimal_capture(data_root, manifest):
         bound["plan"], raw, manifest["collected_at"], personal=personal,
         precision=recorded_precision_policy(bound["coverage"].get("precision_warnings")),
     )
+    volume = "development_fields" in bound["coverage"].get("personal_daily", {})
     _, fingerprint, expected = normalized_input(
         bound, manifest["license"], bound["request_id"], raw, candidate, coverage,
         precision_origin={"version_id": bound["precision_replay_of"], "receipt_id": bound["precision_parent_receipt"]}
-        if "precision_replay_of" in bound else None,
+        if "precision_replay_of" in bound else None, volume=volume,
     )
     if digest(expected) != digest(bound) or fingerprint != manifest["package_sha256"]:
         raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
-    return personal_cells(candidate, coverage, bound["capture_sha256"]) if personal else cells
+    return personal_cells(candidate, coverage, bound["capture_sha256"], volume=volume) if personal else cells

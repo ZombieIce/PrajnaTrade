@@ -103,6 +103,16 @@ class ShadowLedger:
         return ledger
 
     @classmethod
+    def for_price_sample(cls, data, identity):
+        """Isolated starting holdings, never a release or an actual forward account."""
+        if (identity.get("mode") != "sample_marks" or identity.get("strategy_id") != "dashboard_fixed"
+                or identity.get("data_kind") not in ("real", "synthetic") or "release_id" in identity):
+            raise ValueError("Expected a price-only sample journal")
+        ledger = cls.__new__(cls)
+        ledger._open_namespace(data, identity, "shadow_price_samples", identity["fixture_key"])
+        return ledger
+
+    @classmethod
     def for_named_account(cls, data, identity, *, create=False):
         if identity.get("data_kind") != "synthetic" or identity.get("mode") != "replay":
             raise ValueError("Only named synthetic replay accounts are supported")

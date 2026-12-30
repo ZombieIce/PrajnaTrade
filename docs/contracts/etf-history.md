@@ -1,17 +1,33 @@
 # Personal daily ETF history and Discovery preparation
 
+> [Current source policy](../architecture/v2-overview.md#scope-and-transition)
+> limits BaoStock to authorized offline archives. Any live BaoStock examples
+> below describe legacy syntax only. Do not request data, calendars, retries
+> or fallback from that source.
+
 For a fresh [personal dataset](etf-personal-dataset.md), use named intake and
 confirm the boundary once. Grant issuance and study commands below apply
 only to the older study route.
 
 <a id="member-files-430-local-candidate"></a>
 
+## Incremental maintenance
+
+For a single offline `update-packs --etf-handoff` operation, each ordinary
+Minimal ETF shard undergoes one full static decode and quality assessment.
+On subsequent uses of the same version within that update, Data rechecks
+the native plan, source binding, raw capture, normalized package and each
+physical partition in order. It reuses only the audited facts for identical
+bytes. Changed or unavailable bytes block publication. The next command or
+job starts with no such results. This does not relax the distinct checks
+for member-only history, field handoffs or protected research reads.
+
 ## Member files and daily partitions
 
 See [the shared reading boundary](../architecture/v2-overview.md#named-etf-data-reuse).
 Reusing an existing layout does not change a frozen cut or grant permission
-for Validation or forward tracking. The single-writer rehearsal below has
-a narrower evidence scope than the supported reads.
+for Validation or forward tracking. The new personal writer has been exercised with isolated
+synthetic inputs. Existing installations and historical receipts are unchanged.
 
 Provider windows are acquisition units. At personal history publication Data
 joins verified daily and status rows by member and session, preserves capture
@@ -21,6 +37,16 @@ An immutable index pins the footer and column byte ranges by digest. The
 handoff receipt commits all member indexes last. Failed stages may leave
 unreferenced objects for idempotent retry. Corrections with changed content
 get new objects. Historical receipts without indexes retain their old reader.
+
+For an unchanged member during basket expansion or an offline precision
+correction, the ordinary writer considers a prior index only when the symbol,
+logical dates, source versions and field-evidence receipts match exactly.
+It checks the referenced bytes, index, schema, rows and clocks against the
+newly authenticated input before reusing that index. Missing or damaged
+references fail publication. Conflicting historical encodings, a different
+window or no earlier pin use the normal
+writer. No extra store or index scan is required. A changed member gets a
+complete immutable file, not a patch to its predecessor.
 
 An authorized `etf-history --execute --personal-research` hit on a complete
 original publication reuses verified source rows. For named intake retain
@@ -40,11 +66,13 @@ only adjacent authorized column chunks. It verifies each chunk independently.
 Darwin disables descriptor read-ahead and Linux requests random access.
 Application byte traces cannot establish device-level reads.
 
-### Independent format rehearsal
+### New personal ETF publications
 
-Only isolated tests select the candidate writer. No CLI option or environment
-variable enables it. The default still writes the daily partitions until the
-consumer and subset compatibility work is complete. No existing file is removed.
+The ordinary personal history writer uses member files without a switch.
+On supported hosts it uses the pinned native writer for contiguous columns.
+A missing or incompatible required component blocks publication. Other
+hosts use standard Parquet day row groups and can require more reads.
+The frozen reader accepts both arrangements. No existing file is removed.
 
 A single-symbol personal acquisition marked `etf_storage=personal_etf_member_v1`
 retains the original capture, normalized package, calendar and security metadata.
@@ -67,6 +95,54 @@ No file is recreated or copied. Missing files never signal a format change.
 The general metadata-only date view remains unchanged. Full consumer acceptance
 is pending before changing the writer policy. Twenty-day blocks remain historical evidence.
 
+### Offline organization of the original archive
+
+An operator maintaining one exact original personal history runs the Data
+command below. This is a one-time storage operation. Researchers keep using
+the existing dataset name and the original split.
+
+```sh
+prajna-data etf-history --offline --organize-source --personal-research --dataset NAME --version ORIGINAL --symbols CODE... --start START --end END
+```
+
+Use the complete registered archive selection. The original local archive
+permission, source registration, current field receipts and independent
+source custody remain required. A child selection cannot stand in for its
+parent. No data is downloaded or returned. Data compares the signed inputs
+and the retained normalized rows with each original partition. It reopens
+each proposed member to compare all dates, prices, volume, amount, nulls,
+suspensions and observation clocks before publishing the source link.
+The writer first stages a hidden pending link and records the matching
+commitment. It activates the link by renaming it under the owner lock.
+An interruption before that rename leaves the old selection in place.
+The member layout remains readable by the preceding release. A new
+publication marks its commitment as required. Loss of either reference
+blocks the current reader. Repeating maintenance can restore a missing
+reference after verifying the original version and all retained member
+data. A conflicting link or damaged file blocks the operation.
+A retry after staging can reuse the immutable objects. Keep the original
+evidence and pre-maintenance backup for recovery.
+
+A matching version, interval and field receipt set can supply an existing
+index only after comparison against the target's verified rows. Native
+member releases are checked in place. Development and independent Validation
+continue to select their own allowed fields and dates. An archived volume
+value cannot confer volume access. The independent supply comes from the
+original version, never a narrower Development publication.
+
+An explicitly in-sample price series may also have registered appends
+without a second freeze. Data checks the same name, original source, exact
+members, start, purpose, preserved field receipts and calendar prefix.
+An append names its sample origin separately. It grants no new scoring
+authority. Corrections cannot be presented as a continuation.
+
+The existing storage backup includes the numbered cycle records and personal
+freeze pins, Build and source receipts. Restore verifies the expected snapshot
+digest, references and member data in a new archive. This recovery copy
+does not contain the workspace registration, grants, reports or account.
+Do not swap the managed directory with a restored copy. The original
+workspace checks the physical lake identity. Keep it intact during recovery.
+
 ### Offline organization of one existing named freeze
 
 For an explicitly authorized upgrade, the operator can issue the following
@@ -77,7 +153,7 @@ prajna-data etf-history --offline --personal-research --dataset NAME --symbols C
 ```
 
 This form without a version requires one existing named freeze. It does not
-register a new dataset. With an explicit parent version the command still
+register a new dataset. With an explicit parent version and no maintenance flag the command still
 derives a strict subset. Pinned history replay without a dataset stays read-only.
 
 The [locked writer](../../native/layout430/README.md) groups column chunks
@@ -92,8 +168,21 @@ reference after comparing the original authorized observations to the
 committed files. Never replace conflicting or damaged objects.
 
 Preview and run report `data_layout` as `daily_partitions`, `member_file`
-or `frozen_columns`. When an independent price selection starts earlier than
-the committed columns, the plan reports `daily_partitions+frozen_columns` or
+or `frozen_columns`. Once the original archive or the verified direct parent
+has an active migration commitment, its member indexes supply the entire
+authorized window. The price preview binds the original version and indexes.
+A narrower selection keeps that binding and its own cut. Missing or damaged
+members cannot trigger a fallback to Development columns or daily partitions.
+Explicit maintenance can still verify an earlier Development commitment.
+
+For a migrated independent price view, the same locked command uses the
+authenticated parent headers collected while deriving the child. Layout and
+projection still check the current parent registration, freeze, Build, version
+and evidence objects, acquisition links, rights and deadlines. No command
+inherits an earlier permission decision.
+
+For archives without that migration, when an independent price selection
+starts earlier than the committed columns, the plan reports `daily_partitions+frozen_columns` or
 `member_file+frozen_columns` in chronological order. A changed layout
 invalidates the preview. Without
 a binding or independent commitment, complete legacy archives retain their
@@ -103,7 +192,8 @@ Identical encoded members share storage by digest. Different authorized
 dates, clocks or values can produce different files.
  Retry the same request after interruption. Existing daily files,
 receipts and cuts remain untouched. A bound reader rejects corruption.
-The independent single-write policy remains disabled by default.
+When original pins already reference continuous columns, a new frozen
+binding can reference those same files. Its visible window stays unchanged.
 The frozen reader neither runs this encoder nor requires it to be installed.
 Physical changes produce new index and receipt hashes. Keep prior receipts
 and freezes intact.
@@ -140,7 +230,32 @@ has no authority to read protected price data.
 Confirmation records only a new source. Use the normal `etf-dataset --name NAME`
 preview and its confirmation with the returned source version, original
 `--warmup 120` and original `--discovery-end` to freeze that independent dataset.
-Price-only Discovery can use committed columns of the original parent or
+
+For price-only Discovery a completed migration of the direct parent takes
+precedence over Development columns for every scoring window. The locked
+reader checks the sealed parent and child handoffs and their exact shard
+references. It reads the child basket's version headers and field receipts
+once for its frozen calendar, observation times and field permissions.
+This does not read bars for the parent basket. The complete intake audit of
+unselected historical copies belongs to publication, update and deep review.
+
+The reader verifies installation ancestry around the metadata batch, while
+checking the active owner, private roots, source controls and deadlines within
+it. Layout, projection and publication recheck both freezes and Builds, current
+acquisition links and physical bindings of the admitted evidence. A missing or
+changed dependency stops the operation. Preflight and projection bind the
+selected member files and indexes. Publication checks their identities again
+without reading prices or decoding indexes. For precision corrections, this
+includes the predecessor header, receipt and acquisition witnesses. A source
+admitted with a single witness remains valid, but a pair losing a witness
+during the run is rejected. Migrated direct baskets and subsets that inherit
+their parent's cut retain their full admission checks. Publication also
+rechecks their selected source links, freezes and Builds, including the
+original cut for an inherited subset. The requested warmup and scoring range
+still constrain every price read. No admission survives the command.
+
+Only when the parent has no migration commitment can price-only Discovery
+use committed columns of the original parent or
 another basket derived directly from it. Data checks the existing freeze
 index, owner, handoff versions, shard and field references. The chosen
 layout must cover all requested members and fields for a continuous suffix

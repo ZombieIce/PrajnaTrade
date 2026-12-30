@@ -110,7 +110,11 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
             files[source.relative_to(src).as_posix()] = source.read_text()
         # Mirror the platform's declared non-Python package resources.
         # The installed runtime inventory must match the pinned checkout exactly.
-        for resource in ("layout430-macos26-arm64.bin", "etf_multi_board.html"):
+        for resource in (
+            "layout430-macos26-arm64.bin", "etf_multi_board.html",
+            "shadow/board/index.html", "shadow/board/board.css",
+            "shadow/board/model.js", "shadow/board/board.js",
+        ):
             for component in src.rglob(resource):
                 files[component.relative_to(src).as_posix()] = component.read_bytes()
         scripts = json.loads(src.with_name("scripts.json").read_text())
@@ -175,6 +179,28 @@ def initialize(workspace, platform, *extra):
         *extra,
         env=env,
     )
+
+
+@pytest.mark.parametrize("platform", [True], indirect=True)
+def test_installed_package_includes_declared_resources(tmp_path, platform):
+    workspace = tmp_path / "research"
+    result = initialize(workspace, platform)
+    assert result.returncode == 0, result.stdout or result.stderr
+    root = repo_root()
+    declared = tomllib.loads((root / "pyproject.toml").read_text())["tool"]["setuptools"]["package-data"]
+    installed = subprocess.run(
+        [str(workspace / ".venv/bin/python"), "-I", "-c",
+         "from pathlib import Path; import prajna_core; print(Path(prajna_core.__file__).parent.parent)"],
+        cwd=workspace, check=True, capture_output=True, text=True, timeout=30,
+    )
+    packages = Path(installed.stdout.strip())
+    assert packages.is_relative_to(workspace / ".venv")
+    for package, patterns in declared.items():
+        for pattern in patterns:
+            files = list((root / "src" / package.replace(".", "/")).glob(pattern))
+            assert files, (package, pattern)
+            for file in files:
+                assert (packages / file.relative_to(root / "src")).read_bytes() == file.read_bytes()
 
 
 def test_bootstrap_installs_locked_environment_and_reuses_private_assets(tmp_path, platform):

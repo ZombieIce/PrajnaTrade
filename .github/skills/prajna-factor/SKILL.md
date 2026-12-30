@@ -125,8 +125,7 @@ Training proxies need separate registered synthetic opening evidence,
 `authorize-fit` and `fit-fixed`. Never use their results as decision fields.
 
 For [multi-ETF descriptive cohorts](../../../docs/contracts/factor-fixed.md#multi-etf-descriptive-cohorts-394),
-use the exact frozen Development bounds and independently live narrow close/status
-grant, not an expired broad grant. Pin and authorize each factor, use
+use the existing frozen Development scope. For an explicitly granted legacy fit use
 `study-etf-multi-batch` for shared identical projections, `read-etf-multi` for
 zero-price-read saved receipt access, and `etf-multi-collection` for reversible
 favorites and explicit manual evaluation. Distinguish same-horizon intersections
@@ -136,8 +135,14 @@ owner-local collection as the CLI. It is an explicit loopback-only session,
 not a service reservation, additional database, or market access route.
 
 For the generic framework, use `research-etf-multi --factor NAME --parameters-list
-JSON --symbols ... --score-start DAY --score-end DAY --preview`, then
-`--execute` only for the authorized existing scope. Use `--compare` explicitly
+JSON --symbols ... --score-start DAY --score-end DAY --execute`. Use
+`--preview` in place of execution only to inspect assumptions. Data matches
+the current named dataset or original Discovery cycle. Resolve ambiguity by
+name with `--dataset` and dates. Personal history needs `--personal-research`.
+Reuse an existing permitted volume scope when needed. Report a missing field
+without issuing grants or broadening a price-only freeze. Deterministic
+expressions save plans and results without a new fit permission per parameter.
+Use `--compare` explicitly
 for saved common-window comparisons. The ordinary board discovers saved reports
 within one frozen source, or offers a chooser for multiple distinct frozen
 sources by name, symbols, scoring interval and version; no manual receipt ID

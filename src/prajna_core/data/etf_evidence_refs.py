@@ -1,6 +1,8 @@
 """Read-only native ETF references, never a research grant or a source adapter."""
 
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 
 from prajna_core.contracts.schema import digest, sha256_text
@@ -143,6 +145,40 @@ def require_current_evidence(deadline, instant=None):
         raise FieldEvidencePermissionError("Synthetic fixture evidence permission revoked or expired")
 
 
+_READBACKS = ContextVar("etf_field_readbacks", default=None)
+
+
+@contextmanager
+def field_read_scope():
+    """Only digest-bound readback facts, never receipts, handles or live permissions."""
+    checked = {}
+    token = _READBACKS.set(checked)
+    try:
+        yield
+    finally:
+        checked.clear()
+        _READBACKS.reset(token)
+
+
+def _read_receipt(root, header, ref, now, purpose):
+    # Always read the current object and authenticate its bytes against receipt_id.
+    receipt = read_pack_receipt(root, ref["receipt_id"])
+    checked = _READBACKS.get()
+    if checked is None:
+        return checked_evidence_receipt(header, ref, receipt, now, purpose=purpose)
+    key = root, purpose, digest(ref), digest(_source_report(header, ref, purpose))
+    if key not in checked:
+        checked_evidence_receipt(header, ref, receipt, now, purpose=purpose)
+        stamp = receipt["field_evidence_observation"]["system"]["queryable_observed_by"]
+        checked[key] = package_instant(stamp, "readback observation"), evidence_deadline((receipt,))
+    else:
+        observed, deadline = checked[key]
+        if observed > now:
+            raise ValueError("Inconsistent actual field evidence receipt clocks")
+        require_current_evidence(deadline, now)
+    return receipt
+
+
 def evidence_receipts(root, plan, headers, before_read=None):
     """Bind all receipt metadata and present scope/liveness before opening a capture."""
     if "field_references" not in plan:
@@ -157,9 +193,7 @@ def evidence_receipts(root, plan, headers, before_read=None):
         version = ref["version_id"]
         if before_read is not None:
             before_read()
-        receipts[version] = checked_evidence_receipt(
-            headers[version], ref, read_pack_receipt(root, ref["receipt_id"]), now, purpose=plan["evidence_purpose"],
-        )
+        receipts[version] = _read_receipt(root, headers[version], ref, now, plan["evidence_purpose"])
     return receipts
 
 
@@ -167,9 +201,22 @@ def evidence_summary(meta, ref, receipt, cells, *, purpose=PURPOSE):
     expected = _source_report(meta, ref, purpose)
     if cells is None or digest(field_contract(expected, cells)) != ref["field_evidence_id"]:
         raise ValueError("Field evidence no longer matches the exact native capture")
+    return _summary(meta, ref, receipt, cells)
+
+
+def recorded_evidence(root, plan, headers, before_read):
+    """Use the exact cells just authenticated, never a caller's reconstructed capture."""
+    receipts = evidence_receipts(root, plan, headers, before_read)
+    refs = {ref["version_id"]: ref for ref in plan["field_references"]}
+    summaries = [_summary(meta, refs[key], receipts[key], receipts[key]["field_evidence"]["cells"])
+                 for key, meta in headers.items()]
+    return receipts, summaries
+
+
+def _summary(meta, ref, receipt, cells):
     observation = receipt["field_evidence_observation"]
     telemetry = {}
-    if expected["data_kind"] == "real":
+    if meta["data_kind"] == "real":
         telemetry = {"source_requests": receipt["requests"], "source_rows": receipt["coverage"]["upstream_daily_rows"],
                      "reused": receipt["reused"]}
     return {

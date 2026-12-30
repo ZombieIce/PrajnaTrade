@@ -74,7 +74,7 @@ def compare_trials(reports, *, robustness=False, frozen_scoring=None):
         basis = {key: report[key] for key in _COMMON}
         # Old trials can still be reopened and compared together, but have
         # no proof of which share events (if any) were applied.
-        basis.update({k: report[k] for k in ("share_events", "valuation_policy", "dividend_evidence") if k in report})
+        basis.update({k: report[k] for k in ("in_sample", "share_events", "valuation_policy", "dividend_evidence") if k in report})
         if common is None:
             common = basis
         if report["run_name"] in names or common != basis:

@@ -5,11 +5,10 @@ from datetime import UTC, datetime
 
 import pytest
 from cli_helpers import data_report
-from test_etf_independent import independent
 from test_personal_etf_shared_cut import CUT, END
 from test_v2_etf_basket_continuity import START, invented_basket_history
 from test_v2_etf_builds import no_payload
-from test_v2_etf_history import history
+from test_v2_etf_history import history, legacy_daily
 from test_v2_etf_history import transfers as transfers
 from test_workspace_setup import initialize
 from test_workspace_setup import platform as platform
@@ -34,9 +33,11 @@ def test_frozen_subset_storage(tmp_path, capsys, platform, transfers, monkeypatc
         return history(ws, capsys, "--personal-research", *args, start=START, end=END, code=code)
 
     if storage == "mixed":
-        intake("--execute", "--dataset", "seed", "--symbols", symbols[0])
-    if storage != "daily":
-        independent(monkeypatch)
+        with monkeypatch.context() as old_writer:
+            legacy_daily(old_writer)
+            intake("--execute", "--dataset", "seed", "--symbols", symbols[0])
+    if storage == "daily":
+        legacy_daily(monkeypatch)
     parent = intake("--execute", "--dataset", "parent", "--symbols", *symbols)["etf_handoff_version"]
     report = mv.read_pack_receipt(roots.data, parent)
     headers = [mv.read_daily_version_header(roots.data, v) for v in report["plan"]["versions"]]
@@ -56,6 +57,15 @@ def test_frozen_subset_storage(tmp_path, capsys, platform, transfers, monkeypatc
                 for p in (lake / group).glob("*/*")}
 
     before = objects()
+    # A bound original (including one with mixed historical shards) is verified in place.
+    with monkeypatch.context() as already:
+        from prajna_core.data import etf_members
+
+        already.setattr(etf_members, "_encode", lambda *a, **kw: pytest.fail("rewrote an existing member"))
+        organized = intake("--offline", "--organize-source", "--dataset", "parent", "--version", parent,
+                           "--symbols", *symbols)
+        assert organized["etf_handoff_version"] == parent and organized["requests"] == 0
+    assert objects() == before
 
     def subset(name, selected, code=0):
         return intake("--offline", "--dataset", name, "--version", parent, "--symbols", *selected, code=code)
@@ -76,8 +86,8 @@ def test_frozen_subset_storage(tmp_path, capsys, platform, transfers, monkeypatc
     assert objects() == before and len(transfers) == 3
     assert mv.read_pack_receipt(roots.data, parent) == report
 
+    assert data_report(ws, capsys, "storage", "space")["status"] == "completed"
     if storage != "daily":
-        from prajna_core.data import etf_members
 
         pin = report["member_indexes"][symbols[1]]
         index_path = lake / "etf_indexes" / pin[:2] / pin

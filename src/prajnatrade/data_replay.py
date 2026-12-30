@@ -295,6 +295,12 @@ def normalize_dividends(
         _dividend_observation(item, data_kind, security_class)
         for item in evidence if item.metadata["kind"] == "dividend_announcement"
     ]
+    actions, ex_terms = cash_events_from_facts(facts, security_class=security_class)
+    return facts, actions, ex_terms
+
+
+def cash_events_from_facts(facts: list[dict], *, security_class: str = "A_share") -> tuple[list[dict], list[CashEvent]]:
+    """Reuse the same time-qualified economics for a verified research view."""
     actions, ex_terms = [], []
     for (symbol, event_id), group in sorted(_dividend_events(facts).items()):
         for ex_date in sorted(_reported_ex_dates(group)):
@@ -308,7 +314,7 @@ def normalize_dividends(
             if (action := _cash_action(symbol, event_id, group, ex_date, security_class)) is not None:
                 actions.append(action)
             break
-    return facts, actions, ex_terms
+    return actions, ex_terms
 
 
 def normalize_shares(evidence: list[Evidence]) -> list[dict]:
@@ -477,12 +483,12 @@ def _payment_day(sessions: list[str], day: str) -> str | None:
     return sessions[index] if index < len(sessions) else None
 
 
-def _available_session(sessions: list[str], fact: dict, decision_policy: dict | None) -> str | None:
+def _available_session(sessions: list[str], fact: dict, decision_policy: dict | None, *, end_of_day: bool = False) -> str | None:
     day = fact["date"]
     index = bisect_left(sessions, day)
     if (
         index < len(sessions) and sessions[index] == day
-        and evidence_instant(fact["available_at"], "available_at") > dividend_cutoff(day, decision_policy)
+        and evidence_instant(fact["available_at"], "available_at") > dividend_cutoff(day, decision_policy, end_of_day=end_of_day)
     ):
         index += 1
     return sessions[index] if index < len(sessions) else None
@@ -490,7 +496,7 @@ def _available_session(sessions: list[str], fact: dict, decision_policy: dict | 
 
 def dividend_gaps(
     facts: list[dict], sessions: list[str], decision_policy: dict | None = None, *,
-    security_class: str = "A_share",
+    security_class: str = "A_share", end_of_day: bool = False,
 ) -> list[dict]:
     """Qualify entitlement at the effective close and payment at historical decision cutoffs."""
     gaps = []
@@ -504,7 +510,7 @@ def dividend_gaps(
                 ))
                 continue
 
-            terms, conflicts, evidence = _visible_terms(group, dividend_cutoff(ex_date, decision_policy))
+            terms, conflicts, evidence = _visible_terms(group, dividend_cutoff(ex_date, decision_policy, end_of_day=end_of_day))
             issue = _economic_gap(terms, conflicts, ex_date, security_class) or _payment_gap(terms, conflicts, ex_date)
             ex_issue = issue
             action = _cash_action(symbol, event_id, group, ex_date, security_class)
@@ -518,7 +524,7 @@ def dividend_gaps(
             if action is not None:
                 pay_day = _payment_day(sessions, action["pay_date"])
                 if pay_day is not None and pay_day > ex_date:
-                    cutoff = dividend_cutoff(pay_day, decision_policy)
+                    cutoff = dividend_cutoff(pay_day, decision_policy, end_of_day=end_of_day)
                     terms, conflicts, evidence = _visible_terms(group, cutoff)
                     issue = _economic_gap(terms, conflicts, ex_date, security_class) or _payment_gap(terms, conflicts, ex_date)
                     if issue == "dividend_pay_date_unverified":
@@ -532,10 +538,10 @@ def dividend_gaps(
             # visible, even when the original payment was never verified.
             prior_issue = ex_issue
             subsequent_sessions = {
-                _available_session(sessions, row, decision_policy) for row in group
+                _available_session(sessions, row, decision_policy, end_of_day=end_of_day) for row in group
             }
             for day in sorted(day for day in subsequent_sessions if day is not None and day > ex_date):
-                cutoff = dividend_cutoff(day, decision_policy)
+                cutoff = dividend_cutoff(day, decision_policy, end_of_day=end_of_day)
                 terms, conflicts, evidence = _visible_terms(group, cutoff)
                 economic_issue = _economic_gap(terms, conflicts, ex_date, security_class)
                 issue = economic_issue or _payment_gap(terms, conflicts, ex_date)

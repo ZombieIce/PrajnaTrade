@@ -13,6 +13,7 @@ from prajna_core.data.etf_evidence_refs import PURPOSE
 from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE, personal_field_scope
 from prajna_core.data.etf_handoff import (
     UnsafeETFDateView,
+    member_inputs,
     preflight_personal_shards,
     publish_personal_history,
     read_etf_handoff,
@@ -51,6 +52,8 @@ def add_options(command, once):
     command.add_argument("--dataset", action=once, metavar="NAME",
                          help="Pin a new source. Offline with exact symbols and dates organizes the existing frozen dataset. Add --version to derive a strict parent subset")
     command.add_argument("--version", action=once, help="Exact published ETF history (offline); with --dataset, the frozen parent source")
+    command.add_argument("--organize-source", action="store_true",
+                         help="Data maintenance only. Offline, verify and organize one original archive version")
     command.add_argument("--independent-history", action="store_true",
                          help="Metadata-only preview of independent history within an exact frozen parent")
     command.add_argument("--effective-start", action=once,
@@ -134,6 +137,13 @@ def history(roots, args):
         confirmation = getattr(args, "confirm_independent_history", None)
         if (effective_start is not None or confirmation is not None) and not getattr(args, "independent_history", False):
             raise HistoryError("Independent ETF history options require the independent entry")
+        if getattr(args, "organize_source", False):
+            from prajna_core.data.etf_personal_dataset import organize_named_source
+
+            if (args.mode != "offline" or not args.personal_research or not args.dataset or not args.version
+                    or not args.symbols or args.replay_precision is not None or args.independent_history):
+                raise HistoryError("Expected the exact original offline personal ETF archive selection")
+            return organize_named_source(roots, args.dataset, args.version, args.symbols, DateRange(args.start, args.end))
         if getattr(args, "independent_history", False):
             from prajna_core.data.etf_personal_dataset import (
                 DatasetIntakeError,
@@ -221,12 +231,18 @@ def _history(roots, args, *, before_sync=None):
         os.close(lock)
 
 
+def _member_candidates(receipt, symbols):
+    return {member_inputs(receipt, symbol): pin for symbol, pin in receipt.get("member_indexes", {}).items()
+            if symbol in symbols}
+
+
 def _inventory(roots, interval, symbols, *, recover):
     versions, releases, listings, windows = {}, {}, {}, {}
     required, observed = {}, {}
     required_closed, closed = set(), {}
     expected, actual = set(), set()
     selected_symbols = set(symbols)
+    candidates = {}
     for key, receipt in personal_etf_inventory(roots.data, PERSONAL_ARCHIVE):
         plan = receipt["plan"]
         if "date_view" in plan:
@@ -240,8 +256,12 @@ def _inventory(roots, interval, symbols, *, recover):
             span = plan["interval"]
             if selected_symbols.isdisjoint(plan["etf_symbols"]):
                 continue
-            if plan["etf_symbols"] == symbols and span == interval.to_json():
-                releases[key] = set(plan["versions"])
+            if span == interval.to_json():
+                if plan["etf_symbols"] == symbols:
+                    releases[key] = set(plan["versions"])
+                for inputs, pin in _member_candidates(receipt, selected_symbols).items():
+                    if candidates.setdefault(inputs, pin) != pin:
+                        candidates[inputs] = None  # Incompatible historical encodings are not interchangeable.
             if span["end"] >= interval.start and span["start"] <= interval.end:
                 if interval.start <= span["start"] <= span["end"] <= interval.end:
                     required_closed.update(plan.get("closed_calendar_refs", []))
@@ -311,7 +331,7 @@ def _inventory(roots, interval, symbols, *, recover):
     current = [key for key, refs in releases.items() if refs == selected]
     if len(current) > 1 or any({successors.get(v, v) for v in refs} != selected for refs in releases.values()):
         raise HistoryError("Conflicting ETF releases; use an explicit version offline")
-    return versions, next(iter(current), None), listings, expected - actual, closed
+    return versions, next(iter(current), None), listings, expected - actual, closed, candidates
 
 
 def _select_native_window(alternatives):
@@ -432,7 +452,7 @@ def _replay_precision(roots, interval, predecessor, symbols):
     if not changed:
         return _summary(_history_report(interval, symbols), prior)
     new = publish_personal_history(roots, refs, interval.start, interval.end, plan.get("closed_calendar_refs", ()),
-                                   symbols=symbols)
+                                   symbols=symbols, candidates=_member_candidates(prior, symbols))
     return _summary(_history_report(interval, symbols), new)
 
 
@@ -445,9 +465,11 @@ def _read_release(roots, interval, version, symbols, *, legacy_members=None):
 
 def _sync(roots, args, interval, symbols, *, checkpoint=None):
     report = _history_report(interval, symbols)
-    versions, published, listings, absent, closed = {}, args.version, {}, set(), {}
+    versions, published, listings, absent, closed, candidates = {}, args.version, {}, set(), {}, {}
     if not published and args.personal_research:
-        versions, published, listings, absent, closed = _inventory(roots, interval, symbols, recover=args.mode == "execute")
+        versions, published, listings, absent, closed, candidates = _inventory(
+            roots, interval, symbols, recover=args.mode == "execute",
+        )
     if not published and (prefix := _unverified_prefix(interval, versions, listings, closed, symbols)):
         return {**report, "status": "partial", "reason": "unverified_prelisting_calendar",
                 "missing_intervals": prefix}
@@ -524,4 +546,6 @@ def _sync(roots, args, interval, symbols, *, checkpoint=None):
         completed.append(part)
     if not refs:
         return {**report, "status": "partial", "reason": "no_open_session", "missing_intervals": []}
-    return _summary(report, publish_personal_history(roots, refs, interval.start, interval.end, closed, symbols=symbols))
+    return _summary(report, publish_personal_history(
+        roots, refs, interval.start, interval.end, closed, symbols=symbols, candidates=candidates,
+    ))

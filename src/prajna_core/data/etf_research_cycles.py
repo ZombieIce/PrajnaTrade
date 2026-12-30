@@ -785,15 +785,17 @@ class NarrowNativeETFDiscovery(NativeETFDiscovery):
 
 @contextmanager
 def narrow_native_etf_discovery(roots, name, cycle_id, research_grant, *,
-                                consumer_deadline=None, allow_real_prices=False):
+                                consumer_deadline=None, allow_real_prices=False, requested_fields=None):
     """Read only close/status on the original, exact frozen Development axis."""
     _check_name(name)
-    grant = check_legacy_research_grant(roots, research_grant, consumer_deadline=consumer_deadline)
+    grant = check_legacy_research_grant(roots, research_grant, consumer_deadline=consumer_deadline,
+                                        portfolio=requested_fields is not None)
     if grant["purpose"] != "historical_discovery" or (grant["data_kind"] == "real" and not allow_real_prices):
         raise ResearchBuildError("Expected explicitly authorized narrow historical ETF exploration")
     lake = market_lake(roots.data)
     with legacy_v1.writer_lock(lake), research_grant_lock(roots):
-        access = authorize_research_access(roots, research_grant, consumer_deadline=consumer_deadline)
+        access = authorize_research_access(roots, research_grant, consumer_deadline=consumer_deadline,
+                                           portfolio=requested_fields is not None)
         shared = shared_native_cycle_records(lake, before_read=access.checkpoint)
         record = next((r for r in shared if r.get("scope") == NATIVE_CYCLE
                        and r["name"] == name and r["cycle_id"] == cycle_id), None)
@@ -801,7 +803,13 @@ def narrow_native_etf_discovery(roots, name, cycle_id, research_grant, *,
             raise ResearchBuildError("Original frozen ETF cycle is unavailable")
         auth = record["authorization"]
         days = record["warmup"] + record["development"]
-        selected = grant["selection"]
+        selected = {**grant["selection"], "fields": ["etf_close", "suspended"]}
+        supplemental = requested_fields is not None and "etf_volume" in requested_fields
+        granted = grant["selection"]["fields"]
+        if (requested_fields is None and selected != grant["selection"]
+                or requested_fields is not None and (not set(requested_fields) <= set(granted)
+                                                     or granted not in (selected["fields"], ["etf_close", "etf_volume", "suspended"]))):
+            raise ResearchBuildError("Current Development field scope does not cover the requested fields")
         if (not days or auth["workspace_ref"] != grant["workspace_ref"]
                 or auth["grant_id"] == research_grant or "inherit_cycle" in auth
                 or record["data_kind"] != grant["data_kind"]
@@ -830,7 +838,8 @@ def narrow_native_etf_discovery(roots, name, cycle_id, research_grant, *,
         # source plan and assessment hashes. No market value is opened here.
         _current_projection(access, record)
         access.checkpoint()
-        yield NarrowNativeETFDiscovery(access, record, selected, cycle_id)
+        base = NarrowNativeETFDiscovery(access, record, selected, cycle_id)
+        yield NativeETFVolumeDiscovery(base, access, narrow_basket=True) if supplemental else base
 
 
 @contextmanager

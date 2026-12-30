@@ -28,33 +28,31 @@ override generic templates**, including `implement-spec`, PR helpers and
 
 ## Execution ownership
 
-Use the current division of work in the body of #350, even after closure.
-It covers product, engineering, CI, documentation and all reviews, from
-feature PRs through first release, stage and overall clearance. The special
-assignments for #346, #350 and #400 ended. Their records are evidence only.
+Follow [#350](https://github.com/ZombieIce/PrajnaTrade/issues/350#当前分工与防重复派工规则)
+even after closure. Determine ownership by the actual change.
 
-- **User:** decides business tradeoffs and manual acceptance. Only the user
-  can accept the exact candidate and authorize Ready and merge into main.
-  Publishing needs separate permission. Non-Dot execution requires the
-  user to open a separate session and explicitly specify the task and
-  boundaries. Record that scope at handoff to prevent overlap.
-- **Project lead (主 Agent):** sets architecture, priorities and scope.
-  Send execution goals only to Dot, never directly to workers. Read status
-  and evidence, consolidate findings and make the final technical decision.
-  Do not execute work, verify CI or conduct independent reviews. Request missing
-  evidence through Dot. Technical decisions do not grant permission.
-- **Dot:** sole execution coordinator. Assign subagents for research, PoCs,
-  implementation, reproduction, tests, evidence, trial preparation and
-  independent reviews. Manage PRs, track CI, verify the actual tested
-  candidate and post-merge regression, and return the evidence. Organize
-  rechecks for fixes, base drift, candidate changes and review disagreements
-  under the [delivery gates](#delivery-gates).
+- **Project lead (总工)** maintains Specs, issues, project standards, task
+  sheets and documentation-only PRs directly. This includes editing or
+  removing obsolete guidance, resolving documentation conflicts, arranging
+  independent review, following checks and verifying the landed tree.
+  This work needs no Dot assignment, acknowledgment or availability.
+- **Dot** coordinates product engineering, tests, CI and release delivery,
+  including reproduction, fixes and independent checks. A PR touching product
+  code, tests, dependencies, builds, CI configuration or runtime operations
+  follows this path even if it also updates documentation. The lead sets
+  scope and adjudicates engineering evidence without taking over implementation.
+- **User-designated specialists** can deliver independently within the
+  assigned scope. Check existing owners before starting and avoid duplicate work.
+
+The user decides business changes, human acceptance, Ready, merge and release.
+An ownership change alone grants none of those permissions. Keep existing
+review and CI requirements. Authors cannot supply their own independent review.
 
 ## Assignment checklist
 
 ### 每次派工、接单和验收必核的八条
 
-总工派给 Dot、Dot 拆给执行者、续办、修复和改派均适用。派工人写清目标与边界，接单人开工前对照实际入口逐条核对，交付时在原任务上回填实证与差距。子任务可引用父单的具体结论，只补差异。无关项写明原因，不能用八个勾或“沿用全部”代替判断。
+总工直办、工程派工、续办、修复和改派均适用。纯文档由总工在原记录核对范围和结果，无需接单回执。派工人写清目标与边界，接单人开工前对照实际入口逐条核对，交付时在原任务上回填实证与差距。子任务可引用父单的具体结论，只补差异。无关项写明原因，不能用八个勾或“沿用全部”代替判断。
 
 | 项 | 派工与交付要回答的问题 |
 |---|---|
@@ -71,22 +69,22 @@ assignments for #346, #350 and #400 ended. Their records are evidence only.
 
 ## Personal research and Data reuse
 
-Apply [the agreed scope](https://github.com/ZombieIce/PrajnaTrade/issues/414#prajna-data-架构精简定稿) and
-[acceptance criteria](https://github.com/ZombieIce/PrajnaTrade/issues/430)
-within the existing checklist. Record what the researcher can do now and
-which changes still need implementation.
+Apply [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414#四模块最小架构)
+using the [installed capabilities](../CAPABILITIES.md). Keep source, version,
+scope and timing checks. Within coverage, reuse ingested facts when changing
+dates, strategies or parameters. Never require manual repacking or registration.
 
-- Reuse existing Data versions, preferences, readers and result stores.
-  Identify the missing fact before adding any storage or asking the user
-  for a new decision. Avoid repeated preparation, technical IDs and
-  artificial time limits within the same effective scope.
-- Separate checks performed at ingestion from live checks at read and commit.
-  Show that changing parameters, members or dates within coverage preserves
-  source limits, protected dates, decision times and reproducibility.
-- Measure direct execution through saved, readable output and process exit,
-  including waits. Report optional preview, opening an existing report and
-  detailed verification separately. Compare equivalent inputs and ledgers.
-  Separate synthetic, real and unverified results.
+Measure new runs through saved output and process exit. Report installation,
+first ingestion, updates, optional preview, ordinary viewing and explicit input
+verification separately. Compare equal inputs and independent ledgers.
+Record cold and subsequent results, failures, access bounds and actual costs.
+The 30 s run and 2 s ordinary view targets do not establish measured performance.
+
+For retirements, check direct, conditional, installed and recovery consumers.
+Remove superseded implementations and dedicated tests together after equivalent
+behavior is verified. Retain shared assertions and historical evidence. Count
+product changes net of replacements against the 125,690-line baseline in #350.
+The target is at most 62,845 product lines. Report tests, tools and docs separately.
 
 ## Current delivery: ETF research
 
@@ -96,8 +94,10 @@ Use the current [#218 order](https://github.com/ZombieIce/PrajnaTrade/issues/218
 and the assigned issue for sequencing. #415 records preview delivery and
 outstanding evidence. Each review includes 个人研究 under #350, covering
 user steps, ingestion versus run work, checks performed and remaining gaps.
-No long-lived integration branch or separate review ticket. The later stages need their own assignments. Keep #413 Draft and
-out of this work. Do not infer any permission to download, retain, validate,
+Keep [#413](https://github.com/ZombieIce/PrajnaTrade/pull/413) closed for
+traceability. Use #393 and #394 for factor scope and #465 for the shipped work.
+
+Do not infer any permission to download, retain, validate,
 trade or publish from the technical plan.
 
 Use the current issue bodies. Earlier plans, comments, test names and archived
@@ -184,10 +184,10 @@ strategy, main-board history, purchase or main merge is required for #247.
 Before scoping a feature, compare the [capability guide](../CAPABILITIES.md)
 with current main. Describe the user task, reusable workflow, verified data
 scope, remaining gap and smallest user-visible acceptance case.
-For every PR into main, Dot updates affected sections and adds one log entry
+For every PR into main, the owner updates affected sections and adds one log entry
 in the same PR. For unchanged behavior, record what was checked and why
 there is no capability change. Independent review checks the claims against
-the candidate and distinguishes synthetic evidence from real use. Dot
+the candidate and distinguishes synthetic evidence from real use. The owner
 confirms the record against the landed tree after merge. Include changes
 from any intermediate integration branches. Keep private artifacts local.
 

@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 from cli_helpers import data_report
-from test_etf_independent import independent
 from test_etf_price_admission import organize_for_reader
 from test_v2_etf_basket_continuity import invented_basket_history
 from test_v2_etf_builds import no_payload
@@ -32,7 +31,7 @@ from prajna_core.workspace.roots import resolve_workspace
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
 
-def _fixture_days():
+def independent_fixture_days():
     start = date(2026, 1, 5)
     return [(start + timedelta(days=i)).isoformat() for i in range(210)
             if (start + timedelta(days=i)).weekday() < 5][:140]
@@ -52,7 +51,9 @@ def _scoped_projection_reads(data, parent_version, symbol, selected_days, compac
                               if part["table"] == "daily" and part["date"] in (earlier or selected_days))
     pins = dict.fromkeys((frozen or release.get("member_indexes", {})).values(), selected_days)
     if earlier and compact:
-        pins.update(dict.fromkeys(release["member_indexes"].values(), earlier))
+        # The native writer can bind both logical ranges to the same index.
+        for pin in release["member_indexes"].values():
+            pins[pin] = set(pins.get(pin, ())).union(earlier)
     for pin, allowed_days in pins.items():
         index = json.loads((lake / "etf_indexes" / pin[:2] / pin).read_bytes())
         path = lake / "etf_members" / index["file"][:2] / (index["file"] + ".parquet")
@@ -62,7 +63,7 @@ def _scoped_projection_reads(data, parent_version, symbol, selected_days, compac
             spans.update(tuple(index["locations"][day][field][:2])
                          for day in allowed_days for field in ("close", "available_at"))
         members[info.st_dev, info.st_ino] = sorted(spans)
-    read = {"partitions": set(), "member": 0, "files": set()}
+    read = {"partitions": set(), "member": 0, "files": set(), "footers": []}
     original_open, original_pread = Path.open, os.pread
 
     def guard_open(path, *args, **kwargs):
@@ -87,6 +88,8 @@ def _scoped_projection_reads(data, parent_version, symbol, selected_days, compac
                 if position >= end:
                     break
             assert position == end, "unexpected original member bytes"
+            if end == stat.st_size:
+                read["footers"].append((stat.st_dev, stat.st_ino))
             read["member"] += 1
             read["files"].add((stat.st_dev, stat.st_ino))
         return original_pread(fd, size, offset)
@@ -97,6 +100,45 @@ def _scoped_projection_reads(data, parent_version, symbol, selected_days, compac
         yield read, partitions
 
 
+def _check_live_parent_layout(roots, parent, view, days, monkeypatch):
+    # Admission already checked the independent evidence. The parent Build
+    # is still a live input even when the selected layout has not changed.
+    def repeated_digest(*args):
+        pytest.fail("original child history sorted again during layout lookup")
+
+    assess = etf_personal_dataset._PinnedSource.assess
+
+    def only_child(source, selection):
+        assert source.body["source_version_id"] != parent, "reassessed the same original parent freeze"
+        return assess(source, selection)
+
+    with monkeypatch.context() as unchanged:
+        unchanged.setattr(etf_personal_dataset._PinnedSource, "assess", only_child)
+        unchanged.setattr(etf_personal_dataset, "_independent_evidence_digest", repeated_digest)
+        assert view.portfolio_layout() == "member_file+frozen_columns"
+        _check_earlier_prefix(roots, parent, view, days, monkeypatch)
+    records = etf_personal_dataset.shared_native_cycle_records
+
+    def changed_coverage(lake):
+        return [dict(row, coverage={}) if row.get("version_id") == parent else row for row in records(lake)]
+
+    with monkeypatch.context() as changed, no_payload(monkeypatch):
+        changed.setattr(etf_personal_dataset, "shared_native_cycle_records", changed_coverage)
+        changed.setattr(os, "pread", lambda *args: pytest.fail("read before parent verification"))
+        with pytest.raises(ValueError, match="parent freeze"):
+            view.portfolio_projection()
+    read = etf_personal_dataset.read_build_manifest
+
+    def changed_build(data, key):
+        return dict(read(data, key), source_id="0" * 64)
+
+    with monkeypatch.context() as changed, no_payload(monkeypatch):
+        changed.setattr(etf_personal_dataset, "read_build_manifest", changed_build)
+        changed.setattr(os, "pread", lambda *args: pytest.fail("read before parent verification"))
+        with pytest.raises(ValueError, match="Build"):
+            view.portfolio_projection()
+
+
 def _check_earlier_prefix(roots, parent, view, days, monkeypatch):
     """Check one price column on both sides of the actual frozen file boundary."""
     selection = dict(symbols=["510880"], fields=["etf_close"], start=days[6], end=days[7])
@@ -104,7 +146,9 @@ def _check_earlier_prefix(roots, parent, view, days, monkeypatch):
     with _scoped_projection_reads(roots.data, parent, "510880", {days[7]}, True, monkeypatch,
                                   frozen=pins, earlier={days[6]}) as (reads, _):
         expected = view.portfolio_projection(expected_layout="member_file+frozen_columns", **selection)
-        assert len(reads["files"]) == 2 and not reads["partitions"]
+        source_pin = read_pack_receipt(roots.data, parent)["member_indexes"]["510880"]
+        assert len(reads["files"]) == len({source_pin, pins["510880"]})
+        assert len(reads["footers"]) == 2 and not reads["partitions"]
         assert view.member_observations(**selection) == expected["observations"]
     assert [row["session"] for row in expected["observations"]] == days[6:8]
     # Exercise the same admitted daily archive as a pre-member publication.
@@ -125,9 +169,11 @@ def _check_earlier_prefix(roots, parent, view, days, monkeypatch):
 def test_independent_history_preview_reuses_only_authorized_metadata(tmp_path, capsys, transfers, platform, monkeypatch, compact):
     workspace = tmp_path / "managed"
     assert initialize(workspace, platform).returncode == 0
-    if compact:
-        independent(monkeypatch)
-    days = _fixture_days()
+    if not compact:
+        from test_v2_etf_history import legacy_daily
+
+        legacy_daily(monkeypatch)
+    days = independent_fixture_days()
     first, end, cut = days[0], days[-1], days[134]
     four = ("510880", "513500", "511010", "518880")
     five = (*four, "511260")
@@ -293,9 +339,7 @@ def test_independent_history_preview_reuses_only_authorized_metadata(tmp_path, c
     roots = resolve_workspace(workspace)
     with _scoped_projection_reads(roots.data, parent, "510880", set(days[7:9]), compact, monkeypatch) as (reads, allowed):
         with etf_personal_dataset.open_personal_discovery(roots, "five-register", version_id=child_cut["dataset_id"]) as view:
-            # Current ordinary sources retain both native dated partitions and a member layout.
-            # The normal research portfolio chooses members, but the verified generic projection
-            # may still read native dated partitions when the source is not compact.
+            # Both paths must use the member once a bound original is available.
             assert view.portfolio_layout() == "member_file"
             project = view.portfolio_projection if compact else view.observations
             projection = project(symbols=["510880"], fields=["etf_close"], start=days[7], end=days[8])
@@ -322,7 +366,15 @@ def test_independent_history_preview_reuses_only_authorized_metadata(tmp_path, c
                     with parent_path.open("r+b") as f:
                         f.write(raw)
             assert parent_path.read_bytes() == raw
-        assert reads["member"] > 0 if compact else reads["partitions"] == allowed and len(allowed) == 2
+        assert reads["member"] > 0 and not reads["partitions"]
+        if not compact:
+            # A pre-organization archive still has exactly two authorized daily objects.
+            with monkeypatch.context() as patch:
+                patch.setattr(etf_personal_dataset, "_independent_original_pins", lambda *_: None)
+                with etf_personal_dataset.open_personal_discovery(roots, "five-register") as prior:
+                    assert prior.observations(symbols=["510880"], fields=["etf_close"],
+                                              start=days[7], end=days[8]) == projection
+            assert reads["partitions"] == allowed and len(allowed) == 2
     if not compact:
         proposal = preview("four-new", four)
         chosen = preview("four-new", four, "--confirm-independent-history", proposal["preview_id"], mode="--offline")
@@ -332,8 +384,7 @@ def test_independent_history_preview_reuses_only_authorized_metadata(tmp_path, c
         target = data_report(workspace, capsys, *options, "--confirm", plan["preview_id"])
         provider = organize_for_reader(roots, five, monkeypatch, "five-register", first, end)
         with etf_personal_dataset.open_price_portfolio(roots, "four-new", preview=False) as view:
-            assert view.portfolio_layout() == "member_file+frozen_columns"
-            _check_earlier_prefix(roots, parent, view, days, monkeypatch)
+            _check_live_parent_layout(roots, parent, view, days, monkeypatch)
 
             def changed_receipt(data, version):
                 other = read_pack_receipt(data, version)

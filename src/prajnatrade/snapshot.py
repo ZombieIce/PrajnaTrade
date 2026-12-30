@@ -818,6 +818,9 @@ def _prepare(
         if not isinstance(rows, list) or (kind != "corporate_actions" and not rows):
             raise ValueError(f"{kind} must be a nonempty array (actions may be empty).")
         for row in rows:
+            if ("personal_history_assumption" in row or "personal_available_at" in row
+                    or "personal_close_available_at" in row):
+                raise ValueError("A personal stock history projection cannot be sealed as a Snapshot.")
             _evidence(row, allow_unknown=True)
             _date(row.get("date"))
             if kind != "calendar" and row.get("symbol") not in symbols:

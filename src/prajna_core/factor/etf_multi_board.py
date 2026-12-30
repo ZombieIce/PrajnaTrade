@@ -14,7 +14,7 @@ from prajna_core.factor import etf_multi_collection, etf_multi_study
 from prajna_core.factor.storage import checked_file
 
 _VIEW_KEYS = ("factor", "parameters", "selection", "coverage", "horizons", "version_id", "frozen_id", "receipt_id")
-_VIEW_OPTIONAL = ("evaluation_mode", "factor_namespace", "factor_formula", "factor_display_name",
+_VIEW_OPTIONAL = ("in_sample", "evaluation_mode", "factor_namespace", "factor_formula", "factor_display_name",
                   "factor_version", "history", "signal_rule", "event_policy", "score_window",
                   "name", "build_id", "dev_snapshot_id")
 _TOKEN = "__PRAJNA_COLLECTION_TOKEN__"
@@ -23,8 +23,11 @@ _TOKEN = "__PRAJNA_COLLECTION_TOKEN__"
 
 def _source_identity(report):
     # A freeze identifies calendar/version, not necessarily the named Build.
-    return {key: report.get(key) for key in ("data_kind", "version_id", "frozen_id",
-                                            "build_id", "dev_snapshot_id")}
+    identity = {key: report.get(key) for key in ("data_kind", "version_id", "frozen_id",
+                                                "build_id", "dev_snapshot_id")}
+    if report.get("in_sample"):
+        identity["in_sample"] = True
+    return identity
 
 
 def render_reports(reports, comparisons=()):
@@ -36,12 +39,15 @@ def render_reports(reports, comparisons=()):
         raise ValueError("A factor board must share the same frozen source; each report keeps its own selected basket")
     data = [{key: r[key] for key in (*_VIEW_KEYS, *_VIEW_OPTIONAL) if key in r} for r in reports]
     html = Path(__file__).with_name("etf_multi_board.html").read_text(encoding="utf-8")
+    if first.get("in_sample"):
+        html = html.replace("冻结开发期", "自由探索 · 样本内")
     if first["data_kind"] == "synthetic":
         html = html.replace("真实原始收盘价", "合成测试样例（非真实行情）")
     if html.count("DATA_PLACEHOLDER") != 1 or html.count(_TOKEN) != 1:
         raise ValueError("ETF board template is damaged")
     serialized = json.dumps(data, ensure_ascii=False, allow_nan=False).replace("<", chr(92) + "u003c")
-    compared = json.dumps([{"reports": c["reports"], "results": c["results"]}
+    compared = json.dumps([{"reports": c["reports"], "results": c["results"],
+                            **({"in_sample": True} if c.get("in_sample") else {})}
                            for c in comparisons], ensure_ascii=False, allow_nan=False).replace("<", chr(92) + "u003c")
     return html.replace("DATA_PLACEHOLDER", serialized).replace("COMPARISON_PLACEHOLDER", compared)
 
@@ -102,6 +108,8 @@ def dataset_chooser(groups, *, prefix=""):
     cards = []
     for path, group in groups.items():
         kind = "合成测试" if group["data_kind"] == "synthetic" else "真实研究"
+        if group.get("in_sample"):
+            kind += " · 自由探索 · 样本内"
         names = " / ".join(sorted(group["names"]))
         symbols = " / ".join(sorted(group["symbols"]))
         windows = "；".join(f"{first} 至 {last}" for first, last in sorted(group["windows"]))
