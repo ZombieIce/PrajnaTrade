@@ -78,7 +78,7 @@ def prepare_window(
 
     if tdx:
         with lake.connect() as c:
-            head = c.execute("select max(snapshot_id) from dl.snapshots()").fetchone()[0]
+            head = lake.latest_snapshot(c)
             packets = packets_at(c, head, tdx)
         for day, sha in tdx.items():
             if day not in packets or packets[day][0] != sha:

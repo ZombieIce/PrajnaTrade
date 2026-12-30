@@ -331,7 +331,7 @@ def archive_year(
             lot_checks=lot_checks,
         )
         c.execute("commit")
-        return c.execute("select max(snapshot_id) from dl.snapshots()").fetchone()[0]
+        return lake.latest_snapshot(c)
 
 
 def ensure_market(c):

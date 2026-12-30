@@ -157,7 +157,7 @@ def publish(lake, symbols, days, coverage, facts, permit, *, limits=None, eviden
             )
         verify()
         c.execute("commit")
-        version = c.execute("select max(snapshot_id) from dl.snapshots()").fetchone()[0]
+        version = lake.latest_snapshot(c)
     return dict(id=key, snapshot=version)
 
 

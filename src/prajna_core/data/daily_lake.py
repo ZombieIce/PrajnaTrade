@@ -62,7 +62,7 @@ def _allow(scope, source, symbol, sessions, fields):
         raise PermissionError("Daily access denied")
 
 
-def _literal(path):
+def sql_literal(path):
     return "'" + str(path).replace("'", "''") + "'"
 
 
@@ -258,7 +258,7 @@ def audit_archive(lake, permit):
     objects = {stock: set(), refs: set()}
     origins = {}
     permissions = set()
-    with lake._connect() as c:
+    with lake.connect() as c:
         folder, seen, term_rights = audit_terms(lake, c, permit)
         objects[folder] = seen
         folder, seen = audit_tracked(lake, c)
@@ -323,9 +323,6 @@ def audit_archive(lake, permit):
     return objects
 
 
-sql_literal = _literal
-
-
 class DailyLake:
     _table, _coverage, _sql_type = "daily", "coverage", "date"
     _type = date
@@ -358,7 +355,7 @@ class DailyLake:
         return lake
 
     def _initialize(self):
-        with self._connect(create=True) as c:
+        with self.connect(create=True) as c:
             c.execute("begin")
             for layout in (DailyLake, MinuteLake, PriceLake):
                 c.execute(f"""
@@ -370,7 +367,7 @@ class DailyLake:
             c.execute("commit")
 
     @contextmanager
-    def _connect(self, *, create=False):
+    def connect(self, *, create=False):
         if not create and (
             not self.catalog.is_file()
             or self.catalog.is_symlink()
@@ -381,13 +378,13 @@ class DailyLake:
             raise ValueError("Unexpected lake path")
         with duckdb.connect(config={"threads": 1, "autoinstall_known_extensions": False}) as c:
             c.execute(f"""load sqlite; load ducklake;
-                attach {_literal("ducklake:sqlite:" + str(self.catalog))} as dl
-                (data_path {_literal(str(self.data) + "/")}, override_data_path true, meta_journal_mode 'WAL');
+                attach {sql_literal("ducklake:sqlite:" + str(self.catalog))} as dl
+                (data_path {sql_literal(str(self.data) + "/")}, override_data_path true, meta_journal_mode 'WAL');
                 use dl""")
             yield c
 
     @contextmanager
-    def _writer(self):
+    def writer(self):
         fd = os.open(self.root, os.O_DIRECTORY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -411,7 +408,7 @@ class DailyLake:
             raise ValueError("Stored object mismatch")
 
     def _own(self, part, incoming, block_rows):
-        return self._store(
+        return self.store_object(
             self.object_path(part.sha256),
             incoming,
             part.size,
@@ -421,7 +418,7 @@ class DailyLake:
             ),
         )
 
-    def _store(self, target, incoming, size, sha, inspect):
+    def store_object(self, target, incoming, size, sha, inspect):
         target.parent.mkdir(exist_ok=True, parents=True)
         if target.parent.resolve() != target.parent:
             raise ValueError("Unexpected shard path")
@@ -449,9 +446,19 @@ class DailyLake:
                 os.close(fd)
         return target, index
 
-    writer = _writer
-    connect = _connect
-    store_object = _store
+    @staticmethod
+    def latest_snapshot(c):
+        return c.execute("select max(snapshot_id) from dl.snapshots()").fetchone()[0]
+
+    @classmethod
+    def resolve_snapshot(cls, c, version):
+        if version is None:
+            version = cls.latest_snapshot(c)
+        if type(version) is not int or version < 1 or not c.execute(
+            "select 1 from dl.snapshots() where snapshot_id=?", [version]
+        ).fetchone():
+            raise ValueError("Invalid snapshot")
+        return version
 
     @property
     def coverage_table(self):
@@ -461,11 +468,11 @@ class DailyLake:
         return self.publish_batch([(part, incoming)], replaces=replaces)
 
     def publish_batch(self, items, *, replaces=None, permit=None):
-        with self._writer(), self._connect() as c:
+        with self.writer(), self.connect() as c:
             c.execute("begin")
             self.stage_batch(c, items, replaces=replaces, permit=permit)
             c.execute("commit")
-            return c.execute("select max(snapshot_id) from dl.snapshots()").fetchone()[0]
+            return self.latest_snapshot(c)
 
     def stage_batch(self, c, items, *, replaces=None, permit):
         """Validate and stage a delivery in a writer-owned transaction."""
@@ -701,16 +708,8 @@ class DailyLake:
         ):
             raise ValueError("Expected an ordered nonempty daily selection")
         keys = [(symbol, d) for symbol, days in plan.items() for d in days]
-        with self._connect() as c:
-            if version is None:
-                version = c.execute("select max(snapshot_id) from dl.snapshots()").fetchone()[0]
-            if (
-                type(version) is not int
-                or not c.execute(
-                    "select 1 from dl.snapshots() where snapshot_id=?", [version]
-                ).fetchone()
-            ):
-                raise ValueError("Invalid snapshot")
+        with self.connect() as c:
+            version = self.resolve_snapshot(c, version)
             symbols, dates = zip(*keys, strict=True)
             rows = c.execute(
                 f"""with request as (select unnest(?::varchar[]) symbol,unnest(?::{self._sql_type}[]) as session,unnest(range(?)) seq)
@@ -808,7 +807,7 @@ class DailyLake:
     def _audit(self):
         """Offline maintenance only. Check every retained snapshot before copying."""
         checked = set()
-        with self._connect() as c:
+        with self.connect() as c:
             for (version,) in c.execute(
                 "select snapshot_id from dl.snapshots() where snapshot_id>0"
             ).fetchall():
@@ -840,7 +839,7 @@ class DailyLake:
         destination = destination.resolve()
         if destination.exists() or destination.is_relative_to(self.root):
             raise ValueError("Expected a new independent destination")
-        with self._writer(), tempfile.TemporaryDirectory(dir=destination.parent) as temp:
+        with self.writer(), tempfile.TemporaryDirectory(dir=destination.parent) as temp:
             stage = Path(temp) / "copy"
             stage.mkdir(mode=0o700)
             tables = [cls(self.root, self.scope) for cls in (DailyLake, MinuteLake, PriceLake)]

@@ -175,7 +175,7 @@ def test_private_empty_root_retry_after_offline_extension_failure(tmp_path, monk
         raise RuntimeError("extension unavailable")
 
     with monkeypatch.context() as m:
-        m.setattr(PriceLake, "_connect", missing)
+        m.setattr(PriceLake, "connect", missing)
         with pytest.raises(RuntimeError, match="extension unavailable"):
             PriceLake.create(root, lambda *_: True)
     assert not list(root.iterdir())

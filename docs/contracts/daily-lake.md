@@ -12,8 +12,8 @@ live research or account root. A dedicated workspace with a private price window
   expected sessions, byte length, SHA-256 and observation clocks. A trusted
   caller supplies the live scope check (including expiry, revocation, retained
   rights and stage boundaries). Strategies never receive a connection.
-* Treat timestamps as timezone-aware instants. The initial format accepts one
-  original-price symbol per shard and one session per row group. CNY prices and
+* Treat timestamps as timezone-aware instants. Exact projections use one original-price symbol per shard. Stock market
+  files use one row group per session, ordered by symbol. CNY prices and
   amounts are integers in ten-thousandths, volume in shares or fund units.
   A daily bar must have positive turnover and valid OHLC bounds. Unsupported
   status or incomplete days cannot support order simulation. Retain verified
@@ -27,8 +27,16 @@ live research or account root. A dedicated workspace with a private price window
 
 ## Local verification
 
-Run `PYTEST_WORKERS=0 bash scripts/test.sh tests/test_daily_lake.py -q`
-in the isolated environment. Use DuckDB 2.0.1 with locally available matching
+The base install exercises discovery and pure observation logic. It cannot
+certify persistence. For that, install `.[test,daily]` in isolation, verify
+both extensions load offline, and require zero skips in the daily suite.
+
+```bash
+python -c 'import duckdb; c = duckdb.connect(config={"autoinstall_known_extensions": False}); c.execute("load sqlite; load ducklake")' &&
+python -m pytest -q -rs tests/test_{daily_lake,development_prices,event_visibility,market_daily,minute_intake,named_prices,named_stock_discovery,pool_minutes,stock_cash,stock_year,tdx_daily}.py
+```
+
+Use DuckDB 2.0.1 with locally available matching
 extensions and PyArrow 26.0.1 on the measured arm64 Mac. No extension download
 is requested by the library. Upstream code and provider data rights are separate.
 
@@ -195,6 +203,14 @@ Annual intake reports both binary turnover flags and decimal checks. The
 stock projection rounds decimal turnover half up to cents, stored in
 ten-thousandths. The source remains unchanged. Unexplained gaps, delisting dates, and estimated
 first bars are not proof of trading status or eligibility.
+
+Only the approved Quark annual projection rounds share volume to the nearest
+hundred (half up). A rounded zero does not imply suspension. For a source
+already in round lots, an out-of-range turnover equivalent to less than
+100 shares retains its reported quantity and rounded amount. At or above
+100 shares, require separately approved block-trade evidence and validate
+the residual against the day's price range. Quarantine unresolved keys.
+Keep the original unchanged. This rule never rounds TDX share volume.
 
 On first use the trusted source can stage an active 0600 control at
 `.prajna/price-windows/NAME.json` with an approved origin and no snapshot,

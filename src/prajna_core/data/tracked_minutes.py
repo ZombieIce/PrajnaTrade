@@ -127,7 +127,7 @@ def admit(lake, feed, day, cutoff, packet, *, pool, permit):
             )
         check()
         c.execute("commit")
-        return c.execute("select max(snapshot_id) from dl.snapshots()").fetchone()[0]
+        return lake.latest_snapshot(c)
 
 
 def read(lake, feed, end, fields, *, as_of):

@@ -70,6 +70,14 @@ def test_publish_reopen_and_retry(tmp_path):
     assert result.column("source").to_pylist() == ["feed", "feed"]
 
 
+@pytest.mark.parametrize("bad", [0, -1, True, "1", 9999])
+def test_invalid_snapshot_cannot_read_head(tmp_path, bad):
+    lake = DailyLake.create(tmp_path / "root", allowed)
+    lake.publish(*sample(tmp_path))
+    with pytest.raises(ValueError, match="Invalid snapshot"):
+        load(lake, version=bad)
+
+
 def test_increment_correction_and_overlapping_keys(tmp_path):
     lake = DailyLake.create(tmp_path / "root", allowed)
     a, p = sample(tmp_path)

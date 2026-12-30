@@ -186,8 +186,15 @@ def test_poll_stop_immediately_if_revoked_before_transport():
         )
 
 
-def test_tracked_receipt_time_and_replay(tmp_path):
+@pytest.fixture
+def lake_type():
+    pytest.importorskip("duckdb", reason="Persistence requires the daily extra and offline extensions")
     from prajna_core.data.daily_lake import DailyLake
+
+    return DailyLake
+
+
+def test_tracked_receipt_time_and_replay(tmp_path, lake_type):
     from prajna_core.data.tracked_minutes import admit, read
 
     live = True
@@ -195,7 +202,7 @@ def test_tracked_receipt_time_and_replay(tmp_path):
     def scope(*_):
         return live
 
-    lake = DailyLake.create(tmp_path / "lake", scope)
+    lake = lake_type.create(tmp_path / "lake", scope)
 
     def store(p):
         return admit(lake, QQ, DAY, OPEN, p, pool=POOL, permit=scope)
@@ -224,12 +231,11 @@ def test_tracked_receipt_time_and_replay(tmp_path):
     with pytest.raises(PermissionError):
         lake.backup(tmp_path / "denied")
     live = True
-    lake = DailyLake.restore(lake.root, tmp_path / "copy", scope)
+    lake = lake_type.restore(lake.root, tmp_path / "copy", scope)
     assert value(first) == 38000 and value(datetime.now(SH)) == 38100
 
 
-def test_poll_retains_prefix_changes_without_reissuing_decisions(tmp_path):
-    from prajna_core.data.daily_lake import DailyLake
+def test_poll_retains_prefix_changes_without_reissuing_decisions(tmp_path, lake_type):
     from prajna_core.data.pool_minutes import poll
     from prajna_core.data.tracked_minutes import admit, read
 
@@ -238,7 +244,7 @@ def test_poll_retains_prefix_changes_without_reissuing_decisions(tmp_path):
     def permit(*_):
         return allowed
 
-    lake = DailyLake.create(tmp_path / "lake", permit)
+    lake = lake_type.create(tmp_path / "lake", permit)
     versions = []
 
     def save(feed, day, cutoff, raw):
@@ -278,14 +284,13 @@ def test_poll_retains_prefix_changes_without_reissuing_decisions(tmp_path):
         save(QQ, DAY, OPEN, one)
 
 
-def test_day_receipt_boundary_and_revoked_group(tmp_path, monkeypatch):
+def test_day_receipt_boundary_and_revoked_group(tmp_path, monkeypatch, lake_type):
     from pathlib import Path
 
-    from prajna_core.data.daily_lake import DailyLake
     from prajna_core.data.tracked_minutes import admit
 
     blocked = None
-    lake = DailyLake.create(tmp_path / "lake", lambda src, s, t, f: t != blocked)
+    lake = lake_type.create(tmp_path / "lake", lambda src, s, t, f: t != blocked)
     ends = closes(DAY, 1)[:3]
 
     def save(n, seconds, price="3.8"):
@@ -314,14 +319,13 @@ def test_day_receipt_boundary_and_revoked_group(tmp_path, monkeypatch):
         lake.backup(tmp_path / "denied")
 
 
-def test_tracked_restart_after_interrupted_commit(tmp_path):
-    from prajna_core.data.daily_lake import DailyLake
+def test_tracked_restart_after_interrupted_commit(tmp_path, lake_type):
     from prajna_core.data.tracked_minutes import admit, read
 
     def allowed(*_):
         return True
 
-    lake = DailyLake.create(tmp_path / "lake", allowed)
+    lake = lake_type.create(tmp_path / "lake", allowed)
     v = admit(lake, QQ, DAY, OPEN, packet([OPEN]), pool=POOL, permit=allowed)
     later = packet([OPEN], received=OPEN + 2 * FIVE, price="3.81")
     count = 0
@@ -335,7 +339,7 @@ def test_tracked_restart_after_interrupted_commit(tmp_path):
 
     with pytest.raises(InterruptedError):
         admit(lake, QQ, DAY, OPEN, later, pool=POOL, permit=interrupted)
-    lake = DailyLake(lake.root, allowed)
+    lake = lake_type(lake.root, allowed)
     assert read(lake, QQ, OPEN, ("close_e4",), as_of=datetime.now(SH))["close_e4"] == 38000
     for _ in range(2):
         assert admit(lake, QQ, DAY, OPEN, later, pool=POOL, permit=allowed) == v + 1

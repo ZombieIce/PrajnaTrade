@@ -202,7 +202,7 @@ def publish_day(
                 if received != previous[2] or file_digest(path) != sha:
                     raise ValueError("Conflicting packet replay")
                 check()
-                return c.execute("select max(snapshot_id) from dl.snapshots()").fetchone()[0]
+                return lake.latest_snapshot(c)
             if previous[0] != replaces or received <= previous[2] or approved <= previous[3]:
                 raise ValueError("Expected a later same-source revision")
         elif replaces is not None:
@@ -260,7 +260,7 @@ def publish_day(
                 lake.stage_batch(c, batch, replaces=expected, permit=permit)
         check()
         c.execute("commit")
-        return c.execute("select max(snapshot_id) from dl.snapshots()").fetchone()[0]
+        return lake.latest_snapshot(c)
 
 
 def _projection(temp, bar, received, approved, origin):

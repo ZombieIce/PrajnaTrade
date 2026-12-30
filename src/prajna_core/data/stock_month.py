@@ -126,7 +126,7 @@ def publish_month(lake, days, *, permit):
         present = {r[0] for r in old}
         if set(days) <= present and len({r[1] for r in old}) == 1:
             authorized()
-            return c.execute("select max(snapshot_id) from dl.snapshots()").fetchone()[0]
+            return lake.latest_snapshot(c)
         if present - set(days):
             raise ValueError("Cannot partially replace a monthly file")
         origin, groups = _source(lake, objects, stats, days)
@@ -136,7 +136,7 @@ def publish_month(lake, days, *, permit):
         _check(lake.scope, members, FIELDS)
         authorized()
         c.execute("commit")
-        return c.execute("select max(snapshot_id) from dl.snapshots()").fetchone()[0]
+        return lake.latest_snapshot(c)
 
 
 def write_market(lake, c, groups, members, old, origin, approved, *, same_content=False):
@@ -380,7 +380,7 @@ def refresh_year(
             _check(lake.scope, members, FIELDS)
             permit_annual(permit, year, manifest_sha, stats)
         c.execute("commit")
-        return c.execute("select max(snapshot_id) from dl.snapshots()").fetchone()[0]
+        return lake.latest_snapshot(c)
 
 
 def read_stocks(lake, plan, fields, *, as_of, version=None, before_read=None):
@@ -395,16 +395,7 @@ def read_stocks(lake, plan, fields, *, as_of, version=None, before_read=None):
         raise ValueError("Invalid stock request")
     members = _days(plan)
     with lake.connect() as c:
-        if version is None:
-            version = c.execute("select max(snapshot_id) from dl.snapshots()").fetchone()[0]
-        if (
-            type(version) is not int
-            or version < 1
-            or not c.execute(
-                "select 1 from dl.snapshots() where snapshot_id=?", [version]
-            ).fetchone()
-        ):
-            raise ValueError("Invalid snapshot")
+        version = lake.resolve_snapshot(c, version)
         daily = packets_at(c, version, members)
         _check(lake.scope, members, fields, daily)
         rows = c.execute(
