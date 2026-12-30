@@ -321,6 +321,11 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         parser = argparse.ArgumentParser(prog="prajna-data", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     if discovery_only:
+        from prajna_core.market import stock_discovery
+
+        stock_discovery.register(commands, SingleSourceOption)
+        if (sys.argv[1:] if argv is None else argv)[:1] == ["stock"]:
+            return stock_discovery.dispatch(parser.parse_args(argv))
         from prajna_core.data import etf_research
 
         etf_research.register(commands, SingleSourceOption)

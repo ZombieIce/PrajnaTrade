@@ -56,7 +56,7 @@ def _summary(report):
     return row
 
 
-def compare_trials(reports, *, robustness=False, frozen_scoring=None):
+def compare_trials(reports, *, robustness=False, frozen_scoring=None, price_windows=False):
     """No cross-version ranking, survivor filtering, or reinterpretation of old fees."""
     common, policy, names, trials = None, None, set(), []
     if robustness:
@@ -71,7 +71,8 @@ def compare_trials(reports, *, robustness=False, frozen_scoring=None):
             or any(report[key] != frozen_scoring[key] for key in ("version_id", "data_kind", "frozen_id"))
         ):
             raise IncompatibleTrials("ETF receipt does not match the active frozen Development scope")
-        basis = {key: report[key] for key in _COMMON}
+        keys = (k for k in _COMMON if k not in {"cycle_id", "frozen_id"}) if price_windows else _COMMON
+        basis = {key: report[key] for key in keys}
         # Old trials can still be reopened and compared together, but have
         # no proof of which share events (if any) were applied.
         basis.update({k: report[k] for k in ("in_sample", "share_events", "valuation_policy", "dividend_evidence") if k in report})

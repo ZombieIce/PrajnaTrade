@@ -51,7 +51,7 @@ _SINA_FACTOR_TPL = "https://finance.sina.com.cn/realstock/company/{prefixed}/{ki
 
 _TDX_COD_RECORD = 150
 _TDX_MD1_BLOCK = 512
-_EXCHANGE_TO_TDX_MARKET = {"SSE": "sh", "SZSE": "sz"}
+_EXCHANGE_TO_TDX_MARKET = {"SSE": "sh", "SZSE": "sz", "BSE": "bj"}
 
 _HALT_TITLE_EXCLUDES = (
     "估值方法",
@@ -133,8 +133,9 @@ def parse_tdx_daily_package(
     content: bytes,
     day: str,
     targets: dict[str, set[str]],
+    *, inventory: bool = False,
 ) -> dict[tuple[str, str], dict]:
-    """Decode TDX .cod (150B/record) and .md1 (512B/block) for target ETFs, retaining suspensions."""
+    """Decode TDX .cod (150B/record) and .md1 (512B/block) for selected codes. Inventory retains gaps and unpriced observations."""
     day = parse_iso_date(day)
     ymd_short = day.replace("-", "")[2:]
     try:
@@ -142,12 +143,14 @@ def parse_tdx_daily_package(
     except zipfile.BadZipFile as error:
         raise ValueError(f"TDX post-close archive for {day} is not a valid zip file.") from error
     names = set(archive.namelist())
+    if len(names) != len(archive.namelist()):
+        raise ValueError("Duplicate TDX archive members")
     results: dict[tuple[str, str], dict] = {}
     for exchange, symbols in sorted(targets.items()):
         if not symbols:
             continue
         market = _EXCHANGE_TO_TDX_MARKET.get(exchange)
-        if market is None:
+        if market is None or (exchange == "BSE" and not inventory):
             raise ValueError(f"Unsupported exchange {exchange!r} for TDX package.")
         cod_name, md1_name = f"{market}{ymd_short}.cod", f"{market}{ymd_short}.md1"
         if cod_name not in names or md1_name not in names:
@@ -157,7 +160,7 @@ def parse_tdx_daily_package(
             raise ValueError(f"TDX {market} archive for {day} has truncated .cod/.md1 blocks.")
         total_records = len(cod) // _TDX_COD_RECORD
         total_blocks = len(md1) // _TDX_MD1_BLOCK
-        if total_records != total_blocks:
+        if not total_records or total_records != total_blocks:
             raise ValueError(f"TDX {market} archive for {day} record/block count mismatch.")
         seen_codes, seen_seqs = set(), set()
         for offset in range(0, len(cod), _TDX_COD_RECORD):
@@ -179,12 +182,22 @@ def parse_tdx_daily_package(
             amount = struct.unpack("<d", block[72:80])[0]
             if not all(math.isfinite(val) for val in (prev_close, open_, high, low, close, amount)):
                 raise ValueError(f"TDX {exchange} {code} on {day} contains non-finite numbers.")
-            if prev_close <= 0:
+            if prev_close <= 0 and not inventory:
                 raise ValueError(f"TDX {exchange} {code} on {day} lacks positive prev_close.")
             try:
-                record[40:72].split(b"\x00")[0].decode("gbk").strip()
+                name = record[40:72].split(b"\x00")[0].decode("gbk").strip()
             except UnicodeDecodeError as error:
                 raise ValueError(f"TDX {exchange} {code} on {day} has invalid GBK name.") from error
+            if inventory:
+                if not name:
+                    raise ValueError(f"Unnamed TDX security {exchange} {code}")
+                if min(prev_close, open_, high, low, close, volume, amount) <= 0:
+                    empty = not any((open_, high, low, close, volume, amount)) and prev_close >= 0
+                    results[exchange, code] = {
+                        "date": day, "price_reference": round(prev_close, 4),
+                        "status": "zero_block" if empty else "incomplete",
+                    }
+                    continue
             if open_ == 0 and high == 0 and low == 0 and close == 0 and volume == 0:
                 results[exchange, code] = {
                     "date": day,
@@ -211,7 +224,7 @@ def parse_tdx_daily_package(
                     "price_reference": round(prev_close, 4),
                 }
         missing = sorted(symbols - {symbol for ex, symbol in results if ex == exchange})
-        if missing:
+        if missing and not inventory:
             raise ValueError(f"TDX post-close archive for {day} is missing target {exchange} ETF(s): {', '.join(missing)}.")
     return results
 

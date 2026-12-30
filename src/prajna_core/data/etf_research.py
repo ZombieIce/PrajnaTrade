@@ -1,6 +1,7 @@
 """Operator-only ETF portfolio research using a fixed Development projection."""
 
 import json
+import os
 import re
 from contextlib import contextmanager
 
@@ -332,7 +333,7 @@ def _attempt(roots, args, plan, package, projection, checkpoint, *, decision_sco
         checkpoint()
         reason = "isolation_unavailable" if isinstance(error, IsolationUnavailable) else "decision_failed"
         return {"status": "failed", "reason": reason, "research_identity": digest({
-            "preview": plan["preview_id"], "cycle": projection["cycle_id"], "evidence": digest(projection),
+            "preview": plan["preview_id"], "cycle": projection.get("cycle_id", projection.get("version_id")), "evidence": digest(projection),
             "package": package.identity(plan["parameters"]).to_json(),
         })}
 
@@ -850,6 +851,21 @@ def dispatch(args):
         if getattr(args, "income_version", None) is not None and args.dividends != "research":
             raise TrialError("--income-version is only valid with --dividends research")
         roots = resolve_workspace(args.workspace)
+        backend = os.environ.get("PRAJNA_DATA_BACKEND")
+        if backend not in (None, "ducklake"):
+            raise TrialError("Unknown data backend")
+        if (backend == "ducklake"
+                or any((roots.state_path.parent / key).exists() for key in ("price-windows","price-reports"))
+                or (roots.data / "catalog.sqlite").exists()):
+            from prajna_core.data.local_evidence import daily_database_error
+
+            DatabaseError = daily_database_error(TrialError)
+            from prajna_core.market.price_discovery import dispatch as prices
+            try:
+                return prices(roots, args, plan_for_schedule=_plan_for_schedule, attempt=_attempt,
+                              split_options=_split_options, error=TrialError)
+            except DatabaseError:
+                raise TrialError("Check the private catalog, price files and offline database extensions.") from None
         if args.action == "freeze-cut":
             report = prepare_etf_cut(roots, name=args.name, research_grant=args.research_grant,
                                      warmup=120 if args.warmup is None else args.warmup, split=_split_options(args), preview_id=args.preview_id)

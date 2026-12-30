@@ -3,6 +3,8 @@
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
+from prajna_core.contracts.schema import digest
+
 # Versioned with the package. Only the original advance notice is evidence
 # here, not the subsequent confirmation, NAV or a retrospectively adjusted bar.
 _SHARE_TERMS = (
@@ -76,3 +78,42 @@ def session_issue(*, has_open, has_close, suspended, has_previous, event):
     if not has_close:
         return "missing_quote"
     return None if has_open else "missing_open"
+
+
+_DISCOVERY_FIELDS = {"etf_close", "etf_open", "suspended"}
+_FLAGS = {digest({"value": value, "unit": "flag"}): value for value in (False, True)}
+
+
+def _session_state(cells, event, has_previous):
+    # Use only previously admitted flag fingerprints; do not open partitions,
+    # infer a value from an absent status or count a mark as a price field.
+    issue = session_issue(
+        has_open="etf_open" in cells, has_close="etf_close" in cells,
+        suspended=_FLAGS.get(cells.get("suspended")), has_previous=has_previous, event=event,
+    )
+    return issue, issue in (None, "confirmed_halt", "missing_open")
+
+
+def native_etf_coverage(selected, admitted, days, data_kind):
+    """Only count already admitted fields. This is not a claim of tradability."""
+    present = {s: {f: {} for f in selected["fields"]} for s in selected["symbols"]}
+    for row in admitted:
+        present[row["symbol"]][row["field"]][row["session"]] = row["value_sha256"]
+    terms = share_events(selected["symbols"], days, data_kind=data_kind)
+    events = {(e["symbol"], e["effective_date"]): e for e in terms}
+    totals = {}
+    for symbol, fields in present.items():
+        complete = set.intersection(*(set(by_day) for by_day in fields.values()))
+        totals[symbol] = {
+            "first_session": min(complete, default=None), "last_session": max(complete, default=None),
+            "sessions": len(days), "complete_sessions": len(complete),
+            "missing_fields": {field: len(days) - len(found) for field, found in fields.items()},
+        }
+        if fields.keys() == _DISCOVERY_FIELDS:
+            has_previous = False
+            for day in days:
+                cells = {f: values[day] for f, values in fields.items() if day in values}
+                issue, has_previous = _session_state(cells, events.get((symbol, day)), has_previous)
+                if issue:
+                    totals[symbol].setdefault("session_issues", []).append({"session": day, "reason": issue})
+    return totals

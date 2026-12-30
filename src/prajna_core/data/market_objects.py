@@ -1,12 +1,13 @@
 """Private market object reads shared by capture and version validation."""
 
+import fcntl
 import json
 import os
 import stat
+import sys
 from hashlib import sha256
 from pathlib import Path
 
-from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import sha256_text
 from prajna_core.workspace.storage import validate_private_directory
 from prajna_core.workspace.upgrade import safe_directory
@@ -38,6 +39,8 @@ def validate_market_file(path: Path, *, missing_ok: bool = False) -> None:
 
 def market_lake(data_root: Path, *, create: bool = False) -> Path:
     """Resolve the private daily store before any trusted operator access."""
+    from prajna_core.adapters import legacy_v1
+
     validate_market_path(data_root)
     data = legacy_v1.store_root(data_root, create=create)
     lake = legacy_v1.store_root(data / "market_data", create=create)
@@ -100,6 +103,8 @@ def read_pinned_market_object(lake, group, fingerprint, pin):
 
 
 def _checked(lake: Path, group: str, fingerprint: str) -> bytes:
+    from prajna_core.adapters import legacy_v1
+
     target = _object(lake, _key(group, fingerprint))
     return legacy_v1.checked_bytes(target, fingerprint, group)
 
@@ -129,6 +134,8 @@ def read_daily_version_header(data_root: Path, version_id: str, *, pin=None) -> 
 
 
 def archived_pack(data_root: Path, package_sha256: str) -> bytes | None:
+    from prajna_core.adapters import legacy_v1
+
     lake = market_lake(data_root, create=True)
     path = _object(lake, _key("daily_sources", package_sha256))
     return legacy_v1.checked_bytes(path, package_sha256, "pack source") if path.exists() else None
@@ -145,3 +152,20 @@ market_object = _object
 market_key = _key
 read_market_object = _checked
 version_header_at = _version_header
+
+
+def disable_readahead(fd):
+    if sys.platform == "darwin":
+        # Darwin sys/fcntl.h defines F_RDAHEAD even when Python omits it.
+        fcntl.fcntl(fd, getattr(fcntl, "F_RDAHEAD", 45), 0)
+    elif hasattr(os, "posix_fadvise"):
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
+    else:
+        raise ValueError("Cannot disable object read-ahead")
+
+
+def direct_identity(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise PermissionError("Expected a direct local file")
+    return file_identity(info)

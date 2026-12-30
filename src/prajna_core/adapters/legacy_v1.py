@@ -77,6 +77,8 @@ from prajnatrade.stock_dividends import ISSUER_ANNOUNCEMENT as ISSUER_ANNOUNCEME
 from prajnatrade.stock_dividends import VENDOR as VENDOR
 from prajnatrade.stock_dividends import dividend_cutoff as dividend_cutoff
 from prajnatrade.stock_dividends import settle_stock_dividends as settle_stock_dividends
+from prajnatrade.strategies import momentum_strategy as momentum_strategy
+from prajnatrade.strategies import trend_filter_strategy as trend_filter_strategy
 from prajnatrade.trading_status import ACTUAL_OPEN_LOT_RULES as ACTUAL_OPEN_LOT_RULES
 from prajnatrade.trading_status import ACTUAL_OPEN_RULES as ACTUAL_OPEN_RULES
 from prajnatrade.trading_status import (
