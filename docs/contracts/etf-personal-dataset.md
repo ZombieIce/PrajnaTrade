@@ -17,8 +17,9 @@ subset can use that parent layout after checking its own scope and cut.
 A narrowed scoring window does not replace the original binding.
 The standard `observations` route still serves existing studies.
 
-Use an independent, fresh workspace initialized by `prajna-setup` with its
-own default private `PrajnaData`. This workflow does not open, upgrade,
+The original intake used a fresh workspace initialized by `prajna-setup`
+with its own private `PrajnaData`. Reuse that workspace for offline reads.
+This workflow does not open, upgrade,
 migrate, or reuse other workspaces' studies, grants, freezes or results. It does
 not change the existing grant-bound commands in their original workspaces.
 
