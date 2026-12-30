@@ -333,59 +333,57 @@ def test_recovery_requires_passing_boundary_and_still_rejects_failed_teardown(tm
 def test_protected_checks_and_no_event_path_filter():
     import yaml
 
-    # Byte equality against the accepted integration belongs to external
-    # release review. This test also runs in isolated instrumentation pilots
-    # with the same public check and event contracts.
-    assert sorted(f.name for f in (ROOT / ".github/workflows").glob("*.yml")) == [
-        "ml4t-research.yml", "package-imports.yml", "tests.yml",
-    ]
-    names = {}
-    workflows = set()
-    for filename in ("tests.yml", "ml4t-research.yml", "package-imports.yml"):
-        workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
-        assert workflow["name"].casefold() not in workflows
-        workflows.add(workflow["name"].casefold())
-        triggers = workflow[True]  # YAML 1.1 "on"
-        assert triggers == {"pull_request": None, "push": {"branches": ["main"]}}
-        # Protect both queued and running fixed candidates from supersession.
-        assert workflow["concurrency"] == {
-            "group": (
-                "${{ github.workflow }}-${{ github.event_name == 'pull_request' && "
-                "github.base_ref == 'codex/issue-218-v2' && github.run_attempt == '1' && "
-                "github.event.pull_request.number && github.event.pull_request.labels && "
-                "!contains(github.event.pull_request.labels.*.name, 'ci:full') && "
-                "format('pr-{0}', github.event.pull_request.number) || "
-                "format('run-{0}-{1}', github.run_id, github.run_attempt) }}"
-            ),
-            "cancel-in-progress": True,
-        }
-        assert workflow["permissions"] == {"contents": "read"}
-        for job_id, lane in (("test-fast", "fast"), ("ml4t-fast", "ml4t")):
-            if job_id not in workflow["jobs"]:
-                continue
-            steps = workflow["jobs"][job_id]["steps"]
-            checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
-            assert checkout["with"] == {"fetch-depth": 0, "persist-credentials": False}
-            assert steps[-1]["run"] == f"python -I scripts/ci.py {lane}"
-            env = steps[-1]["env"]
-            assert env["CI_BASE"] == "${{ github.event.pull_request.base.sha }}"
-            assert env["CI_HEAD"] == "${{ github.event.pull_request.head.sha }}"
-            assert env["CI_FORCE_FULL"] == (
-                "${{ github.event_name != 'pull_request' || !github.event.pull_request.number || "
-                "!github.event.pull_request.labels || github.run_attempt != '1' || "
-                "contains(github.event.pull_request.labels.*.name, 'ci:full') }}"
-            )
-        for key, job in workflow["jobs"].items():
-            if key in {"mac_plan", "mac_a", "mac_b", "test-isolation"}:
-                assert filename == "tests.yml"
-                for name, expression in workflow["jobs"]["test-fast"]["steps"][-1]["env"].items():
-                    assert job["env"][name] == expression
-                checkout = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
-                assert checkout["with"] == {"fetch-depth": 0, "persist-credentials": False}
-            if key not in {"mac_a", "mac_b", "test-isolation"}:
-                assert "if" not in job
-            names[job.get("name", key)] = job["runs-on"]
+    workflows = ROOT / ".github/workflows"
+    assert {p.name for p in workflows.glob("*.y*ml")} == {"tests.yml"}
+    workflow = yaml.safe_load((workflows / "tests.yml").read_text())
+    assert workflow[True] == {"push": {"branches": ["main"]}, "pull_request": {
+        "types": ["opened", "synchronize", "reopened", "ready_for_review", "labeled"]}}
+    assert workflow["concurrency"] == {
+        "group": ("${{ github.workflow }}-${{ github.run_attempt == '1' && github.event.pull_request.number && "
+                  "format('pr-{0}', github.event.pull_request.number) || "
+                  "format('run-{0}-{1}', github.run_id, github.run_attempt) }}"),
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}",
+    }
+    assert workflow["permissions"] == {"contents": "read"}
+    jobs = workflow["jobs"]
+    route = next(s for s in jobs["plan"]["steps"] if s.get("id") == "route")
+    assert route["run"] == "python -I scripts/ci.py route"
+    assert jobs["plan"]["outputs"]["mode"] == "${{ steps.route.outputs.mode }}"
+    assert route["env"]["CI_DRAFT"] == "${{ toJSON(github.event.pull_request.draft) }}"
+    assert route["env"]["CI_FORCE_FULL"] == (
+        "${{ github.event_name != 'pull_request' || !github.event.pull_request.number || "
+        "!github.event.pull_request.labels || github.run_attempt != '1' || "
+        "contains(github.event.pull_request.labels.*.name, 'ci:full') }}")
+    assert jobs["plan"]["steps"][-1]["if"] == "steps.route.outputs.mode == 'skills'"
+    assert jobs["plan"]["steps"][-1]["run"].strip().endswith("python -I scripts/ci.py skills")
+    fast = jobs["test-fast"]
+    assert fast["if"] == ("${{ !cancelled() && (needs.plan.result != 'success' || "
+                          "(needs.plan.outputs.mode != 'docs' && needs.plan.outputs.mode != 'skills')) }}")
+    assert fast["steps"][0]["run"] == "exit 1"
+    assert fast["steps"][-1]["run"] == "python -I scripts/ci.py ${{ needs.plan.outputs.mode == 'draft' && 'draft' || 'fast' }}"
+    assert fast["steps"][-1]["env"]["CI_FORCE_FULL"] == "${{ needs.plan.outputs.mode != 'draft' }}"
+    assert jobs["lint"]["if"] == "${{ needs.plan.outputs.mode == 'draft' || needs.plan.outputs.mode == 'full' }}"
+    assert jobs["lint"]["steps"][-1]["run"] == "ruff check ."
+    for job in ("package-imports", "ml4t-fast", "mac_plan"):
+        assert jobs[job]["if"] == "${{ needs.plan.outputs.mode == 'full' }}"
+    assert jobs["package-imports"]["strategy"]["matrix"]["install"] == ["editable", "wheel"]
+    assert jobs["ml4t-fast"]["steps"][-1]["run"] == "python -I scripts/ci.py ml4t --extras-only"
+    assert '.[test,ml4t]' in jobs["ml4t-fast"]["steps"][-2]["run"]
+    assert '.[test]' in fast["steps"][-2]["run"]
+    for key in ("package-imports", "ml4t-fast", "mac_plan", "test-fast", "lint"):
+        assert jobs[key]["needs"] == "plan"
+    for key in ("plan", "test-fast", "ml4t-fast", "mac_plan", "mac_a", "mac_b", "test-isolation"):
+        job = jobs[key]
+        checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+        assert checkout["with"] == {"fetch-depth": 0, "persist-credentials": False}
+        env = route["env"] if key == "plan" else fast["steps"][-1]["env"] if key == "test-fast" else job["env"]
+        assert env["CI_BASE"] == "${{ github.event.pull_request.base.sha }}"
+        assert env["CI_HEAD"] == "${{ github.event.pull_request.head.sha }}"
+        if key not in {"plan", "test-fast"}:
+            assert env["CI_FORCE_FULL"] == "true"
+    names = {job.get("name", key):job["runs-on"] for key,job in jobs.items()}
     assert names == {
+        "plan": "ubuntu-latest",
         "pytest (fast, ubuntu)": "ubuntu-latest", "pytest (isolation, macos)": "ubuntu-latest",
         "macOS isolation plan or single run": (
             "${{ vars.PRAJNA_MAC_ADAPTIVE == 'enabled' && !vars.PRAJNA_MAC_MODE && "
@@ -488,7 +486,8 @@ def test_low_risk_leaves_select_both_consumers(tmp_path, candidate):
 
 def test_mode_change_is_not_a_documentation_edit(tmp_path, candidate):
     (tmp_path / "README.md").chmod(0o755)
-    assert not plan(tmp_path, candidate("README.md"))["eligible"]
+    env = candidate("README.md")
+    assert not plan(tmp_path, env)["eligible"]
 
 
 def test_shadow_refuses_empty_consumers_even_when_a_boundary_passed(tmp_path, candidate):
@@ -1145,3 +1144,111 @@ def test_trace_rejects_ambiguous_xml_shape(native_etf_junit, capsys, mutation):
     log = capsys.readouterr().err
     assert stopped.value.code == 7 and digest in log
     assert _NATIVE_ETF_PREFIX not in log and _NATIVE_ETF_PRIVATE not in log
+
+
+@pytest.mark.parametrize(("files", "expected"), [
+    (["README.md", "docs/guide.md", "CODING_STANDARDS.md", "tests/README.md"], "docs"),
+    ([".github/skills/prajna-data/SKILL.md"], "skills"),
+    (["docs/a.md", "src/prajna_core/factor/trend.py"], "draft"),
+    (["docs/instructions.py"], "draft"),
+    ([".github/skills/new/SKILL.md"], "full"),
+    (["src/prajna_core/contracts/data.py"], "draft"),
+    ([".github/workflows/tests.yml"], "draft"),
+])
+def test_pr_modes_on_exact_main_merge(tmp_path, candidate, files, expected):
+    env = dict(candidate(*files), GITHUB_BASE_REF="main")
+    module = runpy.run_path(str(CI))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.chdir(tmp_path)
+        for k, v in env.items():
+            mp.setenv(k, v)
+        plan_for = module["plan"]
+        assert plan_for("unknown")["mode"] == "full"
+        trial = plan_for("draft")
+        assert trial["mode"] == expected
+        if expected == "draft":
+            assert "tests/test_import_boundaries.py" in trial["selected"]
+            assert trial["execute"] == "selected"
+        assert plan_for("ready")["mode"] == ("full" if expected == "draft" else expected)
+        mp.setenv("CI_FORCE_FULL", "true")
+        assert plan_for("draft")["mode"] == plan_for("ready")["mode"] == "full"
+        mp.setenv("CI_FORCE_FULL", "false")
+        mp.setenv("CI_HEAD", env["CI_BASE"])
+        assert plan_for("draft")["mode"] == "full"
+
+
+def test_doc_checks_reject_missing_local_links_and_bad_whitespace(tmp_path, candidate, monkeypatch):
+    env = candidate("README.md")
+    monkeypatch.chdir(tmp_path)
+    doc = tmp_path / "README.md"
+    check = runpy.run_path(str(CI))["check_docs"]
+    doc.write_text("[guide](missing.md)\n")
+    with pytest.raises(SystemExit):
+        check(env["CI_BASE"], ["README.md"])
+    doc.write_text("[guide](README.md#overview)\n")
+    check(env["CI_BASE"], ["README.md"])
+    doc.write_text("bad spacing   \n")
+    with pytest.raises(SystemExit):
+        check(env["CI_BASE"], ["README.md"])
+
+
+def test_extras_only_requires_both_modules_and_excludes_unrelated_suite(tmp_path):
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_other.py").write_text("def test_unrelated(): assert False\n")
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copy2(ROOT / "scripts/test.sh", scripts)
+    first = tests / "test_ml4t_research_extra.py"
+    other = tests / "test_ml4t_decision_runtime_extra.py"
+    first.write_text("def test_probe(): pass\n")
+
+    def run():
+        return subprocess.run([sys.executable, "-I", str(CI), "ml4t", "--extras-only"], cwd=tmp_path,
+                              env=exact_fixture_env(GITHUB_EVENT_NAME="push", GITHUB_SHA="", PYTEST_WORKERS="0"),
+                              capture_output=True, text=True)
+
+    assert run().returncode
+    other.write_text("import pytest\npytest.importorskip('missing_optional_fixture')\n")
+    failed = run()
+    assert failed.returncode and "passed_ids_sha256" not in failed.stdout
+    other.write_text(first.read_text())
+    success = run()
+    assert success.returncode == 0, success.stderr
+    assert json.loads(success.stdout.splitlines()[-1])["passed"] == 2
+
+
+@pytest.mark.parametrize("name", [
+    "test_compare_cli", "test_v2_shared_pinned_sdk", "test_container_executor",
+])
+def test_draft_does_not_guess_marker_or_optional_dependency_ownership(tmp_path, candidate, monkeypatch, name):
+    path = f"tests/{name}.py"
+    env = candidate(path)
+    monkeypatch.chdir(tmp_path)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    choose = runpy.run_path(str(CI))["plan"]
+    draft = choose("draft")
+    assert draft["mode"] == "draft" and path in draft["omitted"]
+    assert "tests/test_import_boundaries.py" in draft["selected"]
+    assert choose("ready")["execute"] == "full"
+
+
+def test_docs_fail_on_incoming_links_to_removed_files(tmp_path, candidate, monkeypatch):
+    env = candidate("docs/guide.md")
+    monkeypatch.chdir(tmp_path)
+    page = tmp_path / "docs/guide.md"
+    page.write_text("[root](../README.md#intro)\n")
+    (tmp_path / "README.md").unlink()
+    with pytest.raises(SystemExit, match="missing local"):
+        runpy.run_path(str(CI))["check_docs"](env["CI_BASE"], ["README.md"])
+
+
+def test_skill_check_rejects_a_skipped_installation(tmp_path):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_workspace_setup.py").write_text(
+        "def test_workspace_only_registers_v2_skills_and_retro_is_opt_in():\n"
+        "    import pytest; pytest.skip('synthetic')\n")
+    result = subprocess.run([sys.executable, "-I", str(CI), "skills"], cwd=tmp_path,
+                            env=exact_fixture_env(GITHUB_SHA=""), capture_output=True, text=True)
+    assert result.returncode and "no passing tests" in result.stderr

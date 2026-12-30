@@ -84,7 +84,7 @@ def test_public_mac_check_requires_successful_jobs_and_current_attempt_artifacts
     jobs = yaml.safe_load((Path(__file__).resolve().parents[1] / ".github/workflows/tests.yml").read_text())["jobs"]
     gate = jobs["test-isolation"]
     assert gate["name"] == "pytest (isolation, macos)"
-    assert gate["if"] == "${{ always() }}"
+    assert gate["if"] == "${{ !cancelled() && needs.mac_plan.result != 'skipped' }}"
     assert set(gate["needs"]) == {"mac_plan", "mac_a", "mac_b"}
     for job_id in (*gate["needs"], "test-isolation"):
         job = jobs[job_id]

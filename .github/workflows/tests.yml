@@ -4,32 +4,56 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
 
-# Only supersede ordinary first attempts on the same integration feature PR.
 concurrency:
-  group: >-
-    ${{ github.workflow }}-${{ github.event_name == 'pull_request' &&
-    github.base_ref == 'codex/issue-218-v2' && github.run_attempt == '1' &&
-    github.event.pull_request.number && github.event.pull_request.labels &&
-    !contains(github.event.pull_request.labels.*.name, 'ci:full') &&
-    format('pr-{0}', github.event.pull_request.number) ||
-    format('run-{0}-{1}', github.run_id, github.run_attempt) }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.run_attempt == '1' && github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 
 permissions:
   contents: read
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      mode: ${{ steps.route.outputs.mode }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v4
+        with: {fetch-depth: 0, persist-credentials: false}
+      - &python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - id: route
+        env:
+          CI_BASE: ${{ github.event.pull_request.base.sha }}
+          CI_HEAD: ${{ github.event.pull_request.head.sha }}
+          CI_DRAFT: ${{ toJSON(github.event.pull_request.draft) }}
+          CI_FORCE_FULL: >-
+            ${{ github.event_name != 'pull_request' || !github.event.pull_request.number ||
+            !github.event.pull_request.labels || github.run_attempt != '1' ||
+            contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+        run: python -I scripts/ci.py route
+      - name: Check skill installation
+        if: steps.route.outputs.mode == 'skills'
+        run: |
+          python -m pip install -e ".[test]"
+          python -I scripts/ci.py skills
+
   test-fast:
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || (needs.plan.outputs.mode != 'docs' && needs.plan.outputs.mode != 'skills')) }}
     timeout-minutes: 36
     name: pytest (fast, ubuntu)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Set up Python 3.12
+      - if: needs.plan.result != 'success' || (needs.plan.outputs.mode != 'draft' && needs.plan.outputs.mode != 'full')
+        run: exit 1
+      - *checkout
+      - &cached_python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -41,13 +65,28 @@ jobs:
         env:
           CI_BASE: ${{ github.event.pull_request.base.sha }}
           CI_HEAD: ${{ github.event.pull_request.head.sha }}
-          CI_FORCE_FULL: >-
-            ${{ github.event_name != 'pull_request' || !github.event.pull_request.number ||
-            !github.event.pull_request.labels || github.run_attempt != '1' ||
-            contains(github.event.pull_request.labels.*.name, 'ci:full') }}
-        run: python -I scripts/ci.py fast
+          CI_FORCE_FULL: ${{ needs.plan.outputs.mode != 'draft' }}
+        run: python -I scripts/ci.py ${{ needs.plan.outputs.mode == 'draft' && 'draft' || 'fast' }}
+
+  ml4t-fast:
+    needs: plan
+    if: &full ${{ needs.plan.outputs.mode == 'full' }}
+    timeout-minutes: 36
+    name: fast suite with ML4T research dependencies
+    env:
+      CI_BASE: ${{ github.event.pull_request.base.sha }}
+      CI_HEAD: ${{ github.event.pull_request.head.sha }}
+      CI_FORCE_FULL: "true"
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *cached_python
+      - run: python -m pip install -e ".[test,ml4t]"
+      - run: python -I scripts/ci.py ml4t --extras-only
 
   mac_plan:
+    needs: plan
+    if: *full
     name: macOS isolation plan or single run
     runs-on: ${{ vars.PRAJNA_MAC_ADAPTIVE == 'enabled' && !vars.PRAJNA_MAC_MODE && github.run_attempt == '1' && github.repository == 'ZombieIce/PrajnaTrade' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository)) && 'ubuntu-latest' || 'macos-latest' }}
     timeout-minutes: 45
@@ -58,10 +97,7 @@ jobs:
     env: &mac_env
       CI_BASE: ${{ github.event.pull_request.base.sha }}
       CI_HEAD: ${{ github.event.pull_request.head.sha }}
-      CI_FORCE_FULL: >-
-        ${{ github.event_name != 'pull_request' || !github.event.pull_request.number ||
-        !github.event.pull_request.labels || github.run_attempt != '1' ||
-        contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+      CI_FORCE_FULL: "true"
       MAC_ADAPTIVE: ${{ vars.PRAJNA_MAC_ADAPTIVE == 'enabled' && !vars.PRAJNA_MAC_MODE && github.run_attempt == '1' && github.repository == 'ZombieIce/PrajnaTrade' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository)) }}
       MAC_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
       MAC_MODE: ${{ vars.PRAJNA_MAC_MODE }}
@@ -176,7 +212,7 @@ jobs:
   test-isolation:
     name: pytest (isolation, macos)
     needs: [mac_plan, mac_a, mac_b]
-    if: ${{ always() }}
+    if: ${{ !cancelled() && needs.mac_plan.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env: *mac_env
@@ -203,16 +239,49 @@ jobs:
         run: python -I scripts/ci_mac.py
 
   lint:
+    needs: plan
+    if: ${{ needs.plan.outputs.mode == 'draft' || needs.plan.outputs.mode == 'full' }}
     timeout-minutes: 8
     name: ruff
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - *python
       - name: Install ruff
         run: python -m pip install ruff
       - name: Run ruff
         run: ruff check .
+
+  package-imports:
+    needs: plan
+    if: *full
+    timeout-minutes: 10
+    name: Python imports (${{ matrix.install }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        install: [editable, wheel]
+    defaults:
+      run:
+        working-directory: ..
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Create a clean environment
+        run: python -m venv "$GITHUB_WORKSPACE/.venv"
+      - name: Install editable project
+        if: matrix.install == 'editable'
+        run: '"$GITHUB_WORKSPACE/.venv/bin/python" -m pip install -e "$GITHUB_WORKSPACE"'
+      - name: Build and install wheel
+        if: matrix.install == 'wheel'
+        run: |
+          python="$GITHUB_WORKSPACE/.venv/bin/python"
+          wheels="$GITHUB_WORKSPACE/.venv/wheels"
+          "$python" -m pip wheel --no-deps --wheel-dir "$wheels" "$GITHUB_WORKSPACE"
+          "$python" -m pip install "$wheels/"*.whl
+      - name: Import both packages and the V1 bridge outside the checkout
+        run: >-
+          "$GITHUB_WORKSPACE/.venv/bin/python" -I -c
+          'import prajnatrade; import prajna_core; import prajna_core.adapters.legacy_v1'

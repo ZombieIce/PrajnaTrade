@@ -17,6 +17,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 # Fail closed on unknown event state. Roll back here after a full-CI review.
 ENABLE_L1 = True
@@ -81,42 +82,91 @@ def git(*args):
     return subprocess.check_output(["git", *args], encoding="utf-8")
 
 
-def plan():
+def document(path):
+    return (path in {"README.md", "README.zh-CN.md", "AGENTS.md", "GLOSSARY.md",
+                     "CODING_STANDARDS.md", ".github/pull_request_template.md"}
+            or path.startswith(("tests/", "native/", "examples/")) and path.endswith("/README.md")
+            or path.startswith("docs/") and path.endswith(".md")
+            or re.fullmatch(r"\.(github|agents)/skills/[^/]+/[^/]+\.md", path))
+
+
+def check_docs(base, paths):
+    """Check changed whitespace and local Markdown file links without network I/O."""
+    if subprocess.call(["git", "diff", "--check", base, "--"]):
+        raise SystemExit("invalid whitespace")
+    removed = {Path(name).resolve() for name in paths if not Path(name).exists()}
+    pages = git("ls-files", "-z", "--", "*.md").split("\0")[:-1] if removed else paths
+    for name in pages:
+        page = Path(name)
+        if not page.exists():
+            continue
+        for link in re.findall(r"\]\(<?([^\s)>]+)", page.read_text(encoding="utf-8")):
+            dest = urlsplit(link)
+            if dest.scheme or dest.netloc or not dest.path:
+                continue
+            path = (page.parent / unquote(dest.path)).resolve()
+            if name not in paths and path not in removed:
+                continue
+            if not path.is_relative_to(Path.cwd()) or not path.exists():
+                raise SystemExit(f"missing local Markdown target in {name}")
+
+
+def plan(stage=None):
     base = os.getenv("CI_BASE", "")
     head = os.getenv("CI_HEAD", "")
     tested = os.getenv("GITHUB_SHA", "")
-    result = dict(base=base, head=head, tested=tested, eligible=False, execute="full",
+    result = dict(base=base, head=head, tested=tested, eligible=False, mode="full", execute="full",
                   selected=["all"], omitted=[], changes={})
     if os.getenv("CI_FORCE_FULL") != "false":
         return dict(result, reason="full requested or ordinary PR not confirmed")
-    if os.getenv("GITHUB_EVENT_NAME") != "pull_request" or os.getenv("GITHUB_BASE_REF") != INTEGRATION:
-        return dict(result, reason="not an integration feature PR")
+    target = os.getenv("GITHUB_BASE_REF")
+    if (os.getenv("GITHUB_EVENT_NAME") != "pull_request" or not target
+            or stage not in {None, "draft", "ready"} or stage is None and target != INTEGRATION):
+        return dict(result, reason="unknown or ineligible PR state")
     try:
         if not all(re.fullmatch("[a-f0-9]{40}", sha) for sha in (base, head, tested)):
             return dict(result, reason="missing candidate identity")
         if git("rev-list", "--parents", "-1", "HEAD").split() != [tested, base, head]:
             return dict(result, reason="checkout is not the exact merge pair")
-        git("merge-base", "--is-ancestor", base, head)
-        if git("rev-parse", f"{tested}^{{tree}}") != git("rev-parse", f"{head}^{{tree}}"):
-            return dict(result, reason="candidate differs from tested tree")
+        if stage is None:
+            git("merge-base", "--is-ancestor", base, head)
+            if git("rev-parse", f"{tested}^{{tree}}") != git("rev-parse", f"{head}^{{tree}}"):
+                return dict(result, reason="candidate differs from tested tree")
         raw = git("diff", "--raw", "-z", "--no-renames", "--no-ext-diff",
                   "--ignore-submodules=none", base, tested, "--")
         parts = raw.split("\0")
         if not raw or parts.pop() or len(parts) % 2:
             return dict(result, reason="empty or incomplete diff")
         changes = {}
+        docs_only = True
         for status, name in zip(parts[::2], parts[1::2], strict=True):
             regular = status.startswith(":100644 100644 ") and status.endswith(" M")
             changes[name] = LEAVES.get(name, "full") if regular else "full"
+            if "/skills/" in name and not regular and stage is not None:
+                return dict(result, reason="skill inventory changed")
+            if not document(name) or not (regular or status.startswith((":000000 100644 ", ":100644 000000 "))):
+                docs_only = False
         result["changes"] = changes
-        if "full" in changes.values():
-            return dict(result, reason="structural, high-risk or unknown change")
-        groups = {"always", *" ".join(changes.values()).split()}
-        selected = {f"tests/test_{name}.py" for group in groups for name in GROUPS[group].split()}
+        if stage is not None and docs_only:
+            mode = "skills" if any("/skills/" in path for path in changes) else "docs"
+            return dict(result, mode=mode, execute=mode, selected=[], reason="documentation only")
+        if stage == "ready" or (stage is None and "full" in changes.values()):
+            return dict(result, reason="ready or unmapped change")
+        groups = {"always", *" ".join(changes.values()).split()} - {"full"}
+        selected = {f"tests/test_{m}.py" for group in groups for m in GROUPS[group].split()}
         tests = set(git("ls-tree", "-rz", "--name-only", tested, "--", "tests").split("\0"))
         inventory = {p for p in tests if Path(p).match("test_*.py")}
+        if stage == "draft":
+            # Only audited groups have known Linux owners and skip rules.
+            if any(path.startswith((".github/workflows/", "scripts/ci", "tests/test_ci_")) for path in changes):
+                selected.update({"tests/test_ci_mac.py", "tests/test_ci_adaptive.py"})
+            else:
+                selected.discard("tests/test_ci_plan.py")
         if not selected or not selected <= inventory:
             return dict(result, reason="missing test mapping")
+        if stage == "draft":
+            return dict(result, mode="draft", execute="selected", reason="draft feedback only",
+                        selected=sorted(selected), omitted=sorted(inventory - selected))
         return dict(result, eligible=True, execute="selected" if ENABLE_L1 else "full",
                     reason="mapped leaf" if ENABLE_L1 else "shadow only",
                     selected=sorted(selected), omitted=sorted(inventory - selected))
@@ -905,11 +955,44 @@ def run_tests(lane, decision):
                           skipped=skipped, skip_details=details)), flush=True)
 
 
+def check_skills():
+    target = "tests/test_workspace_setup.py::test_workspace_only_registers_v2_skills_and_retro_is_opt_in"
+    with tempfile.TemporaryDirectory() as folder:
+        report = Path(folder) / "skills.xml"
+        code = subprocess.call([sys.executable, "-B", "-m", "pytest", "-q", target, f"--junitxml={report}"])
+        checked_cases(report, code, "fast")
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("lane", choices=["plan", "fast", "mac", "ml4t", "lint", "editable", "wheel"])
-    lane = parser.parse_args().lane
-    decision = plan()
+    parser.add_argument("--extras-only", action="store_true")
+    parser.add_argument("lane", choices=["route", "skills", "draft", "plan", "fast", "mac", "ml4t", "lint", "editable", "wheel"])
+    args = parser.parse_args()
+    lane = args.lane
+    if lane == "skills":
+        check_skills()
+        return
+    if lane == "route":
+        stage = {"true": "draft", "false": "ready"}.get(os.getenv("CI_DRAFT"))
+        decision = plan(stage)
+        mode = decision["mode"]
+        verify_checkout(decision["tested"])
+        if mode in {"docs", "skills"}:
+            check_docs(decision["base"], decision["changes"])
+        print(json.dumps(decision, sort_keys=True))
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"mode={mode}", file=output)
+        return
+    decision = plan("draft" if lane == "draft" else None)
+    if lane == "draft":
+        if decision["mode"] != "draft":
+            raise SystemExit("draft selection changed")
+        lane = "fast"
+    if args.extras_only:
+        if lane != "ml4t":
+            parser.error("--extras-only requires ml4t")
+        decision = dict(decision, execute="selected", reason="required ML4T modules",
+                        selected=sorted(f"tests/test_{module}.py" for module in EXTRAS))
     if lane == "plan":
         print(json.dumps(decision, sort_keys=True))
         return

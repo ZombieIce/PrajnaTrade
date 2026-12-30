@@ -848,8 +848,20 @@ def test_managed_upgrade_adds_source_to_active_generation_and_preserves_legacy(t
 
 
 def test_workspace_only_registers_v2_skills_and_retro_is_opt_in(tmp_path, platform):
-    release = publish_skills(platform, "prajna-validation", "prajna-shadow", "prajnatrade-research", "other")
+    import yaml
+
     expected = {"prajna-factor", "prajna-universe", "prajna-define", "prajna-discovery", "prajna-data", "prajna-validation", "prajna-shadow"}
+    source = repo_root() / ".github/skills"
+    files = [source / name / "SKILL.md" for name in expected | {"prajna-retro", "prajnatrade-research"}]
+    files.append(repo_root() / ".agents/skills/prajna-deliver/SKILL.md")
+    for file in files:
+        assert file.is_file() and not file.is_symlink()
+        start, front, body = file.read_text().split("---", 2)
+        metadata = yaml.safe_load(front)
+        assert not start and body.strip() and metadata["name"] == file.parent.name
+        assert isinstance(metadata["description"], str) and metadata["description"].strip()
+    shutil.copytree(source, platform[0] / ".github/skills", dirs_exist_ok=True)
+    release = publish_skills(platform, "other")
     for name, flags in (("default", []), ("retro", ["--with-retro"])):
         workspace = tmp_path / name
         result = initialize(workspace, release, *flags)
@@ -858,6 +870,9 @@ def test_workspace_only_registers_v2_skills_and_retro_is_opt_in(tmp_path, platfo
         for client in (".agents", ".github"):
             registered = {p.name for p in (workspace / client / "skills").iterdir()}
             assert registered == (expected | {"prajna-retro"} if flags else expected)
+            for entry in registered:
+                installed = workspace / client / "skills" / entry / "SKILL.md"
+                assert installed.read_bytes() == (source / entry / "SKILL.md").read_bytes()
             skill = workspace / client / "skills/prajna-discovery/SKILL.md"
             assert "name: prajna-discovery" in skill.read_text()
         assert (workspace / "PrajnaTrade/.github/skills/prajnatrade-research/SKILL.md").is_file()

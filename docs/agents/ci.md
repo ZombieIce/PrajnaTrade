@@ -1,75 +1,57 @@
 # CI scheduling and review
 
-For the current main baseline, redacted failure categories, process budgets and
-proposed recovery drill see [#427](ci-stability.md). Direct main PRs still run full.
+[tests.yml](../../.github/workflows/tests.yml) classifies the actual merge checkout
+once. All PR targets share this policy. The [#427 diagnostics](ci-stability.md),
+work budgets and native macOS isolation remain in force. Older integration
+pilots below describe their original workflows only.
 
-The Linux lanes use `scripts/ci.py`. The macOS lane uses the same planner
-through `python -I scripts/ci_mac.py`. All keep the original markers, worker
-limits, optional stack and real macOS probes. Ordinary first attempts on eligible integration feature PRs
-run the mapped tests. Integration, main, reruns and all other changes run
-full. Lint and both installation checks always run unchanged. See the
-[observed baseline and pilot matrix](ci-baseline.md). The 1 / 2–5 / 10–20 minute
-L0/L1/L2 goals are observations to measure, never timeout or test-count budgets.
+## Before pushing
 
-## L0: before pushing
-
-Use a clean feature worktree from the current remote target. The examples
-below apply before #317 merges. After it merges, diff against `origin/main`.
-The integration-only selection policy does not transfer to main.
-Install Python 3.12 and `.[test]`. Run the relevant public entry/consumer tests
-first, then Ruff and diff checks. For the selector itself:
+Use a clean feature checkout from the current remote target. Run the relevant
+entry and consumer tests, then Ruff and the diff check. For the selector itself:
 
 ```sh
-python -m pytest -q tests/test_ci_plan.py tests/test_import_boundaries.py -n 2
+python -m pytest -q tests/test_ci_plan.py tests/test_import_boundaries.py tests/test_ci_mac.py tests/test_ci_adaptive.py -n auto
 ruff check .
-git diff --check origin/codex/issue-218-v2
+git diff --check origin/main
 ```
 
-Group related fixes into one push. Run the independent feature review and
-unblocked work in parallel with CI. A new head invalidates prior review.
-If the target moves, reconcile the actual merge result, rerun affected checks,
-and refresh the review when behavior or evidence changes. Do not push straight
-to integration or main.
+Group related fixes into one push. A new head invalidates prior review.
+If the target moves, verify the actual merge tree and update the evidence.
 
-## L1 on integration feature PRs
+## PR checks
 
-Three workflows retain all six job names and no trigger path filters:
+The plan verifies the checkout and ordered merge parents. It reads the full
+NUL-delimited base-to-merge diff, treating a rename as deletion and addition.
+Unknown event state, incomplete identity or an empty diff cannot select a
+smaller run. A parent mismatch selects full coverage. A dirty checkout or
+wrong tested SHA fails the job.
 
-* `pytest (fast, ubuntu)` (base), `pytest (isolation, macos)` (real OS boundary),
-  `fast suite with ML4T research dependencies` (optional stack).
-* `Python imports (editable)`, `Python imports (wheel)` always use fresh venvs,
-  install and import outside the checkout with `-I`; cache pip downloads only.
-* `ruff` always checks the repository.
+| Event or change | Required checks |
+|---|---|
+| Main push, rerun of all jobs or `ci:full` | Full coverage, including documentation changes |
+| Only listed Markdown guides or edits to existing Skill instructions | Whitespace and local inline links in changed pages, plus incoming links to deleted pages. Skill edits also check the actual registered files, metadata and installation |
+| Other Draft | Ruff and selected non-isolation pytest, for feedback only |
+| Other Ready PR, including each subsequent head | Full coverage |
 
-A reviewer can reproduce the **plan** without executing tests from the exact checked-out GitHub merge in an isolated worktree with
-full history, or inspect it in a separately approved disposable experiment:
+The workflow listens for opening, reopening, synchronization, transition
+to Ready and label additions. Adding `ci:full` starts a check on the current
+head. Keep it applied to request full coverage on later Draft pushes.
+A Ready product PR cannot use Draft results. A docs-only change can finish
+without product jobs. Skipped jobs never count as executed tests.
 
-```sh
-CI_FORCE_FULL=false GITHUB_EVENT_NAME=pull_request GITHUB_BASE_REF=codex/issue-218-v2 \
-CI_BASE="$BASE_SHA" CI_HEAD="$PR_HEAD_SHA" GITHUB_SHA="$TESTED_MERGE_SHA" \
-python -I scripts/ci.py plan
-```
+Draft selection uses reviewed impact groups and core import and contract
+probes. Unmapped changes get those core probes. File names alone cannot
+establish marker or optional dependency ownership. CI changes include
+selector and native scheduling tests. Skill inventory changes require full
+coverage even on Draft. Ready and forced runs
+keep all six public results. The base Ubuntu job runs all non-isolation
+tests without the optional stack. The existing ML4T check installs
+`.[test,ml4t]` separately and uses `scripts/ci.py ml4t --extras-only` for
+both extra modules. Check the two modules and their exact IDs, rather
+than expecting a second run of the base suite. Editable and wheel imports
+run in fresh environments outside the checkout. Ruff checks the repository.
 
-It verifies both ordered parents, that base is an ancestor of head, and that
-the tested tree matches the candidate. The entire base→tested diff is read with
-NUL delimiters; renames become delete+add. Only regular edits on the closed
-`LEAVES` list can qualify. `changes` explains each file; `selected` is the union
-of its owners, consumers and always-on probes; `omitted` lists other test files
-(no matching impact group). The marker still separates macOS from Linux.
-Check `execute`, not just `eligible`. The three non-pytest checks never narrow.
-
-* Source indicator diagnostics include historical versions, fields, universe
-  and factor consumers. Universe and factor checks include downstream plans,
-  registry/operator tests, ML4T and decision contracts. Skill changes add setup
-  and relevant strategy, validation, shadow or data coverage.
-* Contracts, version writers, engine, permissions (including universe analysis),
-  isolation, dependency manifests, CI, test helpers, structural changes and
-  unmapped edits force full. So do stale ancestry, incomplete Git access,
-  empty diffs and missing mapped tests. A checkout SHA mismatch is a hard error.
-  Treat semantic risk in a mapped leaf as full too. Apply `ci:full` **before**
-  the next PR event. A label edit alone does not start a run or preserve one
-  already launched. Confirm `execute=full` in each job. Missing or unrecognized
-  `CI_FORCE_FULL` values also run full. Only an explicit `false` permits L1.
 * Require a nonempty report, successful process exit (including teardown),
   real Discovery isolation, base boundary checks and both ML4T extra modules on
   their respective lanes. Distinguish explicitly listed platform/optional skips
@@ -93,7 +75,7 @@ Check `execute`, not just `eligible`. The three non-pytest checks never narrow.
 
 ## Native isolation (#346)
 
-The stable `pytest (isolation, macos)` result is an always-run Linux
+On full runs the stable `pytest (isolation, macos)` result is a Linux
 evidence check. All isolation test execution stays on macOS. Check the
 native producers as well as the six stable results. Internal shard jobs
 are intentionally skipped only when the planner itself ran the tests.
@@ -104,8 +86,6 @@ root at `/private/tmp`. The parent is unique per probe and removed on exit.
 Only synthetic fixture paths are shorter. Ancestor observations, worker
 separation, budgets, collection, assignment and observer storage are unchanged.
 
-* On an eligible L1 change, `mac_plan` runs the original selected suite
-  with its mapped-ID audit. It does not start shards.
 * For full first attempts, including `ci:full`, `mac_plan` independently
   collects every isolation ID. The pinned calibration in
   `.github/ci/mac-weights.json` is the same 303 timing hints as the
@@ -132,29 +112,23 @@ separation, budgets, collection, assignment and observer storage are unchanged.
   attempts. Do not change a running candidate or its required checks.
   Revert the workflow change through a reviewed PR for a permanent rollback.
 
-## L2 and L3
+## Full coverage and cancellation
 
-Until #317 merges, every integrated update triggers its full PR checks,
-including in Draft. After that, check the reviewed PR and actual main run.
-No duplicate integration push trigger. Keep main push and other PRs full.
-Start the next eligible feature's baseline refresh, checks and independent
-review while the target regression runs. Refresh one merge candidate at a time. Verify both
-the integration result and the feature against that baseline before merging.
-Do not treat a cancelled or stale run as successful.
+The [PR event list](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
+and [workflow concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
+apply to all PRs. New first attempts supersede previous first attempts
+of the same workflow and PR, including labelled runs. Main pushes and
+manual retries use distinct run and attempt keys so an old retry cannot
+cancel the latest PR run.
+Do not rerun an obsolete head. Check the latest head, base, merge tree,
+run and attempt before accepting evidence. Ordering is not guaranteed.
+A cancelled or incomplete run cannot supply checks for the replacement.
 
-The scheduler groups first attempts on feature PRs targeting
-`codex/issue-218-v2` by workflow and PR number. Different PRs never share
-a group. Main pushes, #317, other targets, reruns, incomplete PR identity
-and PRs already labelled `ci:full` at launch get distinct workflow/run/attempt
-keys. This preserves queued fixed runs as well as running ones. Freeze the
-candidate during stage review. For an exact full replay,
-use `gh run rerun RUN_ID` for **each** of its three original runs (not
-`--failed`). Under the active policy, every new attempt requests full.
-Verify all six outcomes and three pytest `execute=full` receipts for the
-exact checkout. Older workflow revisions retain their old behavior.
-If a run expired or
-the SHA is unavailable, obtain fresh full runs and review the new candidate;
-never substitute today's branch tip for a historical result.
+For recovery rerun **all jobs** on the current candidate. Require the plan,
+six existing public results, complete base and native coverage and both
+ML4T modules on the same attempt. A failed-jobs-only rerun, a Draft subset
+or stale shard receipts cannot establish full coverage. Review the actual
+main regression separately.
 
 Record PR/base/head, **actual merge SHA** (`tested`), workflow ref/SHA and file
 digest, run IDs/attempts, runner image/OS/arch, Python and package fingerprint,
@@ -224,6 +198,8 @@ reviews on the same SHA. Apply [W7](review-acceptance.md) for #317 after
 #247 and #297. The remaining user decisions are #273 and #316.
 
 ## Integration rollout history and rollback
+
+The following #317 drills describe the earlier three-workflow policy. Use the current PR checks above for delivery.
 
 The activation sequence below documents the integration pilot. It is not
 an extra gate on ETF delivery. Verify the actual workflows in the target
