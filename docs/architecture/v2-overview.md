@@ -1,16 +1,48 @@
 # V2 Architecture Overview
 
-See [personal ETF intake](../contracts/etf-personal-dataset.md) for named
-datasets and [ETF history](../contracts/etf-history.md) for storage layouts. Older partition and grant descriptions retain their
-original scope. Strategies receive only decision-time observations.
+## Scope and transition
 
-> Authoritative design rationale lives in [ADR 0004](../adr/0004-v2-architecture-and-boundaries.md). For #196 observed daily only, apply [ADR 0005](../adr/0005-v2-observed-daily.md) and its [conflict index](../adr/README.md). Contracts live in [docs/contracts/README.md](../contracts/README.md). Legacy v1 internals (`src/prajnatrade/`) are documented in [docs/agents/architecture.md](../agents/architecture.md) and are **frozen**.
+- **Installed workflows.** Check the [capability guide](../CAPABILITIES.md) and
+  the installed version. [#430](https://github.com/ZombieIce/PrajnaTrade/issues/430)
+  governs existing ETF member storage. Existing grants, fixed cycles, reports
+  and accounts stay with their original environment.
+- **Independent daily catalog.** [#471](https://github.com/ZombieIce/PrajnaTrade/issues/471)
+  uses TDX daily packages for incremental updates and Quark for history and
+  independent reconciliation. Stock layout B uses monthly files with daily
+  row groups and shared exact reads for small pools. This does not switch the
+  existing ETF, minute or dashboard paths.
+- **Ordinary dashboard.** [#454](https://github.com/ZombieIce/PrajnaTrade/issues/454)
+  and [#418](https://github.com/ZombieIce/PrajnaTrade/issues/418) specify Tencent
+  intraday marks and Tencent / Tonghuashun close checks. No new BaoStock
+  requests, calendars, retries or fallback. Reuse authorized archives only.
+  Local price tracking cannot establish formal Shadow qualification.
+
+### Four-module target
+
+[#414](https://github.com/ZombieIce/PrajnaTrade/issues/414#四模块最小架构)
+defines the target. Stage 0 tested limited examples. Product migration remains
+pending. Data supplies facts from the independent catalog. Factor reuses
+definitions and evaluates eligible inputs within each stage. A pool change
+requires new cross-sectional ranks. Labels and research scores stay outside
+decisions. Engine shares daily execution and accounting rules across Discovery,
+Validation and Shadow while keeping accounts independent. App owns entry
+points, status, usage records and the dashboard.
+
+Development runs directly inside an environment containing only its released
+slice. Apply both business-date and visibility cutoffs. Record exposure before
+atomic publication. Record validation use separately before reading. Supply
+restricted daily inputs to an isolated validation worker. Renaming a study
+or deleting a report cannot reset usage.
+
+No legacy format or account migration layer is planned. Retire dependencies
+only after active scenarios pass. Start an account explicitly or verify a
+handoff including pending orders and entitlements. The remaining sections
+describe existing paths under the [ADR index](../adr/README.md).
 
 ## Named ETF data reuse
 
-This is the target boundary for [ETF product V1.0](https://github.com/ZombieIce/PrajnaTrade/issues/414)
-in the V2 core. The [capability guide](../CAPABILITIES.md) records what has
-shipped. The product version does not refer to the frozen V1 implementation.
+See [personal ETF intake](../contracts/etf-personal-dataset.md) and
+[ETF history](../contracts/etf-history.md) for the existing ETF workflow.
 
 Prajna Data owns acquisition, coverage, calendars, normalization, corrections
 and immutable versions of market and event facts. Compare the requested keys
@@ -30,6 +62,7 @@ Never open protected rows to verify a different window.
 
 | Consumer | Scope | Reuse and state |
 |---|---|---|
+| Factor | Open research range, necessary warmup and mature labels | Reuse field selection with Discovery. Pin definitions, parameters and dependencies. |
 | Discovery | Frozen Development range | Reuse an admitted projection for the run. A new parameter set gets its own decisions and accounts. |
 | Validation | Original candidate, authorized scoring days and adjacent warmup | Reuse physical selection and execution logic. Inspect and freeze do not open holdout prices. Record usage once and reopen the report without running again. |
 | Shadow B | Independently permitted history and forward days | Bind ordered Data references once. Read the initial window when needed, then advance from committed state and new facts. Keep pending orders and the three ledgers separate from market data. |
@@ -40,6 +73,11 @@ share a permission decision, protected observation or mutable strategy state
 between stages. Check current authority, integrity, time and revocation at
 the applicable read and commit boundaries. Existing versions must not require
 a second history publication per account, phase or restart.
+
+For personal price studies, use the existing dataset name. Preview is optional.
+Match a supplied plan ID strictly. Reuse checked coverage within scope and
+keep earlier holdouts protected. Ordinary viewing reads the saved result and
+its controls. Explicit input verification and recomputation are separate.
 
 For original Minimal ETF versions, Data checks the exact acquisition link,
 receipt and native inventory once per day read. It opens only the two

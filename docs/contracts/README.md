@@ -297,6 +297,10 @@ restricted runner executes package code. Pass the same bound decision and
 authorized warmup rows to compare daily intents and plugin state independently
 of either engine's accounting.
 
+The [four-module target](../architecture/v2-overview.md#four-module-target)
+plans to retire the ML4T backtest adapter. The current contract below still
+applies to existing runs. ML4T research tools remain available.
+
 `prajna_core.adapters.ml4t_backtest.ML4TBacktestAdapter.run(prices, sessions=...)`
 uses `ML4TResearchAdapter.ml4t_prices()` and its projection's `dev_calendar` for
 Discovery. Supply a complete, cutoff-authorized raw daily OHLCV panel (one

@@ -7,6 +7,14 @@ remaining gap. Reuse existing names and entry points. Every change landing on
 main must update the guide and its log in the same PR, including a scoped
 no-change entry for internal work. Follow [delivery ownership](docs/agents/delivery.md).
 
+The project lead handles documentation directly, including Specs, issues,
+standards, task sheets and documentation-only PRs. No Dot handoff is needed.
+Dot coordinates product engineering. Use the [ownership rules](docs/agents/delivery.md#execution-ownership)
+for mixed changes and user-assigned specialist work.
+
+For Prajna Data, check [personal research and reuse](docs/agents/delivery.md#personal-research-and-data-reuse)
+before adding preparation or permission steps.
+
 ## Agent skills
 
 ### Engineering delivery

@@ -1,5 +1,10 @@
 # Personal daily ETF history and Discovery preparation
 
+> [Current source policy](../architecture/v2-overview.md#scope-and-transition)
+> limits BaoStock to authorized offline archives. Any live BaoStock examples
+> below describe legacy syntax only. Do not request data, calendars, retries
+> or fallback from that source.
+
 For a fresh [personal dataset](etf-personal-dataset.md), use named intake and
 confirm the boundary once. Grant issuance and study commands below apply
 only to the older study route.
@@ -286,6 +291,10 @@ Do not pass store paths or grants to research code.
 
 ## Acquisition and custody
 
+Current use is limited to offline reuse of the original approved version.
+Report gaps and stop. Live transport details below describe historical
+receipts and cannot authorize a request.
+
 Omitting `--symbols` preserves the original 511260, 513300 and 518880
 selection. Alternatively pass 1–16 distinct six-digit codes in the existing
 Minimal ETF catalog (SSE 51xxxx/56xxxx/588xxx, SZSE 158xxx/159xxx). The
@@ -296,10 +305,8 @@ select an end with completed trading sessions.
 
 ```sh
 prajna-data etf-history --start 2013-07-29 --end 2026-12-14 --preview
-prajna-data etf-history --start 2013-07-29 --end 2026-12-14 --personal-research --execute
 prajna-data etf-history --start 2013-07-29 --end 2026-12-14 --personal-research --offline --version "$VERSION"
 prajna-data etf-history --start 2013-07-29 --end 2026-12-15 --personal-research --preview
-prajna-data etf-history --start 2013-07-29 --end 2026-12-15 --personal-research --execute
 ```
 
 For an authorized expansion, keep the full desired basket on each call. For

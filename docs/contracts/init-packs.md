@@ -1,5 +1,10 @@
 # Initialize licensed snapshots independently (#228)
 
+> [Current source policy](../architecture/v2-overview.md#scope-and-transition)
+> limits BaoStock to authorized offline archives. Any live BaoStock examples
+> below describe legacy syntax only. Do not request data, calendars, retries
+> or fallback from that source.
+
 ## Selected Mainboard daily range
 
 Use the installed operator outside Discovery, with a private workspace.

@@ -5,21 +5,20 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
 
 # V2 data requirements
 
+**Current source policy** under [#454](https://github.com/ZombieIce/PrajnaTrade/issues/454)
+allows only offline reuse of authorized BaoStock archives. Do not use it for
+new requests, calendars, retries or fallback. This applies to all examples below.
+
 For **personal ETF portfolio Discovery in a fresh managed workspace**, start
 with an existing named dataset if one matches. Its source permission and
 freeze are checked on use; do not request a separate study Grant, silently
 migrate an old workspace or download again to start a new strategy.
-For a new dataset, preview coverage with `prajna-data etf-history --preview
---symbols <codes...> --start <date> --end <settled-date>`. With source
-permission for local retention, repeat the exact request using `--execute
---personal-research --dataset NAME`. Record the version, reuse and missing
-coverage; an acquisition receipt is not a frozen dataset. Follow the
-[named-dataset contract](../../../docs/contracts/etf-personal-dataset.md) for
-`etf-dataset --name NAME` cut preview/confirmation and the
+Use only existing authorized coverage. Stop and report a missing version
+or gap. The legacy intake can contact BaoStock even for a partial hit.
+See the [named-dataset contract](../../../docs/contracts/etf-personal-dataset.md)
+for the selected boundary and the
 [Discovery workflow](../prajna-discovery/SKILL.md#etf-portfolio-preview).
-A confirmed sibling cut is not permission to access another source.
-The local #430 candidate indexes complete legacy hits during authorized
-intake. Execute may fetch gaps. Keep pinned offline replay read-only.
+A sibling cut cannot authorize another source. Keep offline replay read-only.
 For an authorized upgrade of an existing named freeze, use the exact source
 symbols and dates with `etf-history --offline --personal-research --dataset NAME`
 without a version. This publishes a derived layout for the original warmup
@@ -33,11 +32,10 @@ permitted scope during sync; check `discovery_registration`. Otherwise
 use the explicit current grant. Natural expiry does not move its cut; see
 the [legacy grant terms](../../../docs/contracts/etf-history.md#reference-build-and-fixed-cycle).
 
-For **the default private daily history of 511260, 513300 and 518880** use the installed
-`prajna-data etf-history --start <date> --end <settled-date> --preview`.
-Only with current personal research and local archival permission use
-`--personal-research` and switch to `--execute`; repeat or extend against the
-same private data root. Reopen with `--offline --version <etf_handoff_version>`.
+For **the default private daily history of 511260, 513300 and 518880**,
+use the installed `prajna-data etf-history` with the original dates,
+`--personal-research --offline --version <etf_handoff_version>` and current
+permission. Report gaps and stop. Never extend or retry online.
 Follow the [operator and Discovery steps](../../../docs/contracts/etf-history.md)
 to bind one authorized exploratory Build and cut. Keep handles, calendars,
 rows and timestamps private. Distinguish actual transfers, reuse, assumptions,
@@ -78,15 +76,10 @@ explicit `--max-age-days`. Unknown timing is review-only, never a trading
 signal. No weights or strict eligibility. Keep the [operator reports
 private](../../../docs/contracts/membership.md).
 
-For **selected Mainboard daily initialization** with no hand-written catalog,
-use `prajna-data init-packs --workspace <outer> --source baostock-public-daily
---market cn_main_board --pack daily --start <date> --end <date> --preview`.
-Inspect all-security directory and all-A upstream scope, 1–40 calendar days,
-serial estimate, license and the exact **range** plan. No implicit access or
-retention: only with explicit rights for the entire SDK capture and normalized
-archive use the [range execution and recovery contract](../../../docs/contracts/init-packs.md#selected-mainboard-daily-range).
-A zero-retention grant does **not** authorize this publication. Report individual
-version IDs and gaps; a partial halt set must never imply full bars or PIT.
+For existing **selected Mainboard daily** archives, check the original
+[range and recovery contract](../../../docs/contracts/init-packs.md#selected-mainboard-daily-range).
+Use only the authorized version offline. A partial halt set cannot establish
+full bar coverage or point-in-time eligibility.
 
 For **catalog-based Standard, Full or selected initialization** without a strategy, use
 `prajna-data init-packs --workspace <outer> --catalog <trusted-plan> --preview`.
@@ -160,20 +153,10 @@ changes from time-gated values. Never replace the original, pass revised
 rows to a worker, or rerun Validation or Shadow implicitly. See the
 [synthetic correction](../../../docs/contracts/daily-revisions.md).
 
-For **Minimal ETF** initialization from an empty workspace, run
-`prajna-data minimal-etf --workspace <outer> --symbol 511260 --symbol 513300
---symbol 518880 --start 2024-04-29 --end 2024-04-30 --preview` with the
-requested codes and dates. No main-board query or operator-supplied file.
-Show plan, scope and estimate. Check access rights, rate limits and
-[retry policy](../../../docs/contracts/acquire-daily.md) before replacing
-`--preview` with `--execute`. If only one source attempt is permitted,
-add `--no-retry` to **both** live preview and execution, verify
-`estimate.attempt_limit: 1`, and do not relaunch on failure. Omit the
-flag for local reads and fixtures. With no archival grant, report only transient
-coverage or blockers; never claim publication. Only with independently
-verified private retention rights add `--archive-reference <license-id>
---confirm-private-archive <plan_id>`. Use the same pins and scope with
-`--offline` for exact reuse. Do not invent permissions or retry pauses.
+For **Minimal ETF** archives, use `prajna-data minimal-etf --offline`
+with the original workspace, symbols, dates and valid archive pins.
+Report missing coverage and stop. The [legacy acquisition contract](../../../docs/contracts/minimal-etf.md)
+documents prior attempts and limits only.
 Pass a recorded version to `diagnose --version`; keep the report private.
 
 For a [fixed ETF-only handoff](../../../docs/contracts/minimal-etf.md#etf-only-consumer-handoff-355),
@@ -256,12 +239,8 @@ clock/rights distinctions. This is a partial reference set, not automatic
 Standard collection, a Build, a proof of historical/PIT coverage or a
 research grant.
 
-To [prepare a no-catalog Standard source plan](../../../docs/contracts/init-packs.md#prepare-a-governed-standard-source-plan),
-preview `init-packs --standard-source baostock-public-daily --start ...
---end ... --etf-symbols ...`. Separate verified stock and ETF grants change
-the confirmation. A separately authorized real run needs a new preview with
-`--standard-transport isolated-baostock`, and the same transport and exact
-plan ID at execution. Do not run on unknown rights or zero-retention authority.
+For a [legacy no-catalog Standard plan](../../../docs/contracts/init-packs.md#prepare-a-governed-standard-source-plan),
+keep the original plan identity and independent stock and ETF permissions.
 Reopen only the exact original collection/version with `--offline`, not a
 newer version; no worker starts during preview or offline replay. Report the
 execution mode, observed requests versus reserved query allowance, and the
@@ -550,13 +529,11 @@ or provider fallbacks to research scripts.
 
 ### 仅旧 Grant 研究续接（#438）
 
-新个人命名数据集沿用文首流程。已有冻结直接复用，不签发以下授权。
+个人命名数据集沿用文首的离线复用流程。已有冻结直接复用，不签发以下授权。
 
 仅在用户已经明确同一来源、同一本机所有者和长期个人 Discovery 目的时，首次用
 `authorize-etf-research --remember-etf-discovery-preference` 连同明确的有效期，
-或已确认场景的 `--confirm-source-until-revoked` 记录偏好。已记录偏好后，
-`etf-history --execute --personal-research` 对符合范围的已验证本机 handoff 自动登记，
-查看 `discovery_registration`。单独登记可用 `--reuse-etf-discovery-preference`。
+或已确认场景的 `--confirm-source-until-revoked` 记录偏好。核对历史回执中的
+`discovery_registration`。单独登记可用 `--reuse-etf-discovery-preference`。
 不得把下载同意当作研究许可；差异、过期或撤销应说明，不自动扩大范围。
-原分片完整保留，可选择其已许可日期逻辑范围。先预览或离线检查；由用户许可的同步
-才可补未覆盖日期，已覆盖不重复传输。Discovery 不接收越界行。
+原分片完整保留，可选择其已许可日期逻辑范围。只做离线检查，缺档报告后停止。Discovery 不接收越界行。

@@ -9,8 +9,8 @@ Use [ADR 0005](docs/adr/0005-v2-observed-daily.md) and the
 previews, skill responses and reports. CLI `display_labels` is a legend, not
 evidence of access, coverage or successful execution.
 
-- **Discovery 数据** (Discovery data): the first 70% of a cycle's eligible
-  calendar, materialized separately for research. Existing `development`,
+- **Discovery 数据** (Discovery data): the released research interval,
+  materialized separately (the first 70% for fixed 70/30 cycles). Existing `development`,
   `dev_snapshot_id` and `DevDataProjection` refer to this side.
 - **Validation 数据** (Validation data): the remaining protected segment,
   historically `trailing`. This label never grants Discovery access.
@@ -55,10 +55,10 @@ The iterative research stage over **Discovery 数据** where agents formulate hy
 _Avoid_: Training set, in-sample playground
 
 **Discovery 数据 / Validation 数据** (legacy names: Development segment / Trailing segment):
-The contiguous, disjoint slices produced by a single 70/30 eligible-session cut over an authorized full research interval (never nested inside a legacy 60/20/20 split): **Discovery** sees only its materialized projection, while Validation 数据 stays isolated for **Formal trailing Validation**.
+The contiguous, disjoint slices of an authorized research interval. Fixed 70/30 cycles cut eligible sessions once, without nesting a legacy 60/20/20 split. Personal ETF research uses the selected boundary. **Discovery** sees only its released projection. Validation 数据 stays isolated for **Formal trailing Validation**.
 
 **Formal trailing Validation**:
-The programmatic hard boundary (`E3`) that evaluates a fingerprinted candidate on the isolated Validation 数据 (30%) and emits immutable evidence. The authority policy retains its quota and redacted summary. Observed daily Validation records each authorized use, warns before overlapping repeats, and keeps the full report operator-only.
+The programmatic hard boundary (`E3`) that evaluates a fingerprinted candidate on the isolated Validation 数据 (30% on a fixed 70/30 cycle) and emits immutable evidence. The authority policy retains its quota and redacted summary. Observed daily Validation records each authorized use, warns before overlapping repeats, and keeps the full report operator-only.
 _Avoid_: Backtest check, final holdout
 
 **Simulated tracking**:

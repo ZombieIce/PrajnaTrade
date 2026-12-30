@@ -1,5 +1,10 @@
 # Bounded source acquisition (#319)
 
+> [Current source policy](../architecture/v2-overview.md#scope-and-transition)
+> limits BaoStock to authorized offline archives. Any live BaoStock examples
+> below describe legacy syntax only. Do not request data, calendars, retries
+> or fallback from that source.
+
 This is an **operator** entry point, not a strategy, Discovery or Validation
 command. It produces one daily shard for [#224](daily-import.md) and
 [#223](field-diagnostics.md). The profile is the requesting data tier, not a

@@ -71,7 +71,7 @@ completed counts separately; use the new exact run name on a retry.
    stdout as JSON and exits `2` without running it if the snapshot is unknown or
    isolation is unavailable. Trusted Python callers may use `run_discovery` with
    a `DiscoveryWorkspace` directly. Use only its verified `DevDataProjection`:
-   the 70% Discovery 数据 projection from a single trading-session cut. Keep features,
+   the released Discovery 数据 (70% on fixed 70/30 cycles). Keep features,
    labels, warmup, and replay inputs within that segment. Write artifacts only
    to the assigned external `research_runs/` directory with `scope` and
    `data_kind`. If isolation or required data is unavailable, stop rather than
@@ -86,8 +86,9 @@ completed counts separately; use the new exact run name on a retry.
    plugin execution: `run_discovery` cannot spawn a `RestrictedRunner` worker.
    If the host cannot provide both isolation boundaries, stop.
 3. **Explore with ML4T.** Use native `ml4t-strategy-workflow` and the relevant
-   installed `ml4t-*` skills for methodology. For ML4T replay, use
-   `ML4TBacktestAdapter` with `ML4TResearchAdapter.ml4t_prices()` and `dev_calendar`.
+   installed `ml4t-*` skills for methodology. Preserve existing Discovery
+   replays using `ML4TBacktestAdapter`. Avoid new dependencies on this adapter
+   pending its planned retirement under [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414).
    ML4T results are Discovery evidence, not A-share execution evidence.
 4. **Precheck A-share rules before submission.** Use
    `PrajnaTradeAShareAdapter(decision).run(..., partition_name="discovery")`
@@ -396,7 +397,7 @@ prajna-discovery etf run --dataset basket --strategy monthly --run trial_01
    两个原许可都须有效，不用重新声明继承。
    不要把旧的 `etf-thresholds` 价格涨跌阈值替代权重偏离。
 2. **核实数据。** 按用户声明或 [Universe](../prajna-universe/SKILL.md) 固定版本核对代码。
-   交 [Data](../prajna-data/SKILL.md) 优先复用本机固定版本，仅在明确许可内补缺。
+   交 [Data](../prajna-data/SKILL.md) 复用本机获准固定版本，缺档先报告并停止，禁止通过 BaoStock 补缺。
    需要同一篮子下 `etf_close`、`etf_open`、`suspended` 的有效历史研究许可。
    核对[数据契约](../../../docs/contracts/etf-history.md)，缺权就停；周期、报告和工作区不授予许可。
    首次独立建周期前，用[切分建议与确认](etf-split-guidance.md)展示选项。普通 `etf preview` 的自定义选项只作建议，
