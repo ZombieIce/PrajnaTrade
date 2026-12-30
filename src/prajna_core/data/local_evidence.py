@@ -6,6 +6,7 @@ from pathlib import Path
 
 from prajna_core.workspace.storage import open_existing_directory
 
+PRICE_FIELDS = ("etf_open", "etf_close", "suspended")
 _LIMIT = 32 * 1024 * 1024
 
 

@@ -404,13 +404,12 @@ def test_off_dag_ml4t_probe_uses_stock_pip_environment_and_junit(tmp_path):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     shutil.copy2(ROOT / "scripts/test.sh", scripts)
-    for module in ("test_ml4t_research_extra", "test_ml4t_decision_runtime_extra"):
-        (tmp_path / f"{module}.py").write_text(
-            "import os\n"
-            "def test_stock_shell():\n"
-            "    assert os.environ['PYTHONPATH'] == 'src'\n"
-            "    assert os.environ['PYTHONDONTWRITEBYTECODE'] == '1'\n"
-        )
+    (tmp_path / "test_ml4t_research_extra.py").write_text(
+        "import os\n"
+        "def test_stock_shell():\n"
+        "    assert os.environ['PYTHONPATH'] == 'src'\n"
+        "    assert os.environ['PYTHONDONTWRITEBYTECODE'] == '1'\n"
+    )
     result = subprocess.run(
         [sys.executable, str(CI), "ml4t"], cwd=tmp_path,
         env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "",
@@ -418,7 +417,7 @@ def test_off_dag_ml4t_probe_uses_stock_pip_environment_and_junit(tmp_path):
         check=True, capture_output=True, text=True,
     )
     receipt = json.loads(result.stdout.splitlines()[-1])
-    assert receipt["passed"] == 2 and not receipt["skipped"]
+    assert receipt["passed"] == 1 and not receipt["skipped"]
 
 
 @pytest.fixture
@@ -516,7 +515,7 @@ def test_shadow_checks_every_mapped_consumer_and_only_the_expected_skip(tmp_path
     (tmp_path / "tests/conftest.py").write_text("")
     for path in (tmp_path / "tests").glob("test_*.py"):
         text = "def test_planned(): pass\n"
-        if path.name in {"test_ml4t_research_extra.py", "test_ml4t_decision_runtime_extra.py"}:
+        if path.name in {"test_ml4t_research_extra.py"}:
             text = "import pytest\npytest.importorskip('ml4t.backtest')\n" + text
             if action == "fake_optional":
                 text = "import pytest\npytest.skip('other', allow_module_level=True)\n"
@@ -786,15 +785,14 @@ def test_shadow_ml4t_process_reports_status_without_test_transcript(tmp_path):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     shutil.copy2(ROOT / "scripts/test.sh", scripts)
-    for module in ("test_ml4t_research_extra", "test_ml4t_decision_runtime_extra"):
-        (tmp_path / f"{module}.py").write_text(
-            "import os, warnings\n"
-            "def test_kept_in_stock_shell():\n"
-            "    os.write(1, b'PRIVATE_CHILD_STDOUT\\n')\n"
-            "    os.write(2, b'PRIVATE_CHILD_STDERR\\n')\n"
-            "    warnings.warn('PRIVATE_CHILD_WARNING', stacklevel=1)\n"
-            "    assert os.environ['PYTHONPATH'] == 'src'\n"
-        )
+    (tmp_path / "test_ml4t_research_extra.py").write_text(
+        "import os, warnings\n"
+        "def test_kept_in_stock_shell():\n"
+        "    os.write(1, b'PRIVATE_CHILD_STDOUT\\n')\n"
+        "    os.write(2, b'PRIVATE_CHILD_STDERR\\n')\n"
+        "    warnings.warn('PRIVATE_CHILD_WARNING', stacklevel=1)\n"
+        "    assert os.environ['PYTHONPATH'] == 'src'\n"
+    )
     launches = []
     for _ in range(2):
         result = subprocess.run(
@@ -808,7 +806,7 @@ def test_shadow_ml4t_process_reports_status_without_test_transcript(tmp_path):
         assert command["pytest_phase"] == "run" and len(command["argv_sha256"]) == 64
         assert completion["pytest_phase"] == "run" and completion["pytest_exit"] == 0
         assert type(completion["elapsed_ms"]) is int and completion["elapsed_ms"] >= 0
-        assert receipt["passed"] == 2 and "passed_ids_sha256" in receipt
+        assert receipt["passed"] == 1 and "passed_ids_sha256" in receipt
         launches.append(command["argv_sha256"])
     assert launches[0] == launches[1]
 

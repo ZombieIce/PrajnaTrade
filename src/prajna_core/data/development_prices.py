@@ -7,15 +7,10 @@ import tempfile
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
 from prajna_core.contracts.schema import canonical_json, digest
-from prajna_core.data.daily_lake import PriceLake, Shard, file_digest
-from prajna_core.data.daily_parquet import PRICE_FIELDS, PRICE_SCHEMA, qualified
 from prajna_core.data.etf_events import share_events
+from prajna_core.data.local_evidence import PRICE_FIELDS, read_local_packet_at
 from prajna_core.data.local_evidence import price_version as price_version
-from prajna_core.data.local_evidence import read_local_packet_at
 from prajna_core.market.pit import observed_signal_clock
 from prajna_core.workspace.storage import open_existing_directory, validate_private_directory
 from prajna_core.workspace.upgrade import atomic_write, safe_directory
@@ -30,6 +25,12 @@ def require_current(check):
 
 def admit(lake, window, records, *, check):
     """Only the intake operator receives the sealed source batch. No old runtime inputs."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from prajna_core.data.daily_lake import Shard, file_digest
+    from prajna_core.data.daily_parquet import PRICE_SCHEMA, qualified
+
     require_current(check)
     if digest(records) != window["origin"]:
         raise ValueError("Changed source batch")
@@ -161,6 +162,8 @@ def ensure_prices(root, control, window, *, acquire, check):
     require_current(check)
     _checked(control, window)
     if not (root / "catalog.sqlite").exists():
+        from prajna_core.data.daily_lake import PriceLake
+
         PriceLake.create(root, open_prices(root.parent, window).scope)
     lake = open_prices(root, window)
     snapshot = admit(lake, window, records, check=check)
@@ -206,6 +209,9 @@ def first_use(root, control, window):
 
 
 def open_prices(root, window):
+    from prajna_core.data.daily_lake import PriceLake
+    from prajna_core.data.daily_parquet import qualified
+
     allowed = {qualified(s) for s in window["symbols"]}
     dates = set(map(date.fromisoformat, window["warmup"] + window["development"]))
 
@@ -221,6 +227,8 @@ def open_prices(root, window):
 
 
 def projection(lake, window, plan, *, before_read=None):
+    from prajna_core.data.daily_parquet import qualified
+
     days = plan["warmup"] + plan["development"]
     selected = tuple(map(date.fromisoformat, days))
     request = {qualified(s): selected for s in plan["symbols"]}

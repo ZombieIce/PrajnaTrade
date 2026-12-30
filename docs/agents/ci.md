@@ -71,14 +71,14 @@ Check `execute`, not just `eligible`. The three non-pytest checks never narrow.
   already launched. Confirm `execute=full` in each job. Missing or unrecognized
   `CI_FORCE_FULL` values also run full. Only an explicit `false` permits L1.
 * Require a nonempty report, successful process exit (including teardown),
-  real Discovery isolation, base boundary checks and both ML4T extra modules on
+  real Discovery isolation, base boundary checks and the ML4T research extra on
   their respective lanes. Distinguish explicitly listed platform/optional skips
   from passed IDs. For every eligible plan (also during shadow full), independently
   collect the mapped files with the lane marker and no `PYTEST_ADDOPTS`. Require
   each assigned module to collect tests on the right lane(s), then reconcile
   exact IDs against JUnit, including counts and duplicates. Check
   `mapped_ids_sha256`, pass digest and skips separately: a skip is never a pass.
-  Allow the two known ML4T extra collection skips only for a missing optional
+  Allow the known ML4T research collection skip only for a missing optional
   stack on base/macOS. On Linux fast and ML4T, only two native macOS cases can
   report `pytest.skip`: the registry bootstrap simulation and the Python factor
   dependency-closure/payload guard. Require each exact ID and reason, not a
@@ -172,7 +172,7 @@ All three pytest probes emit `skip_details`, one [type, reason category] pair
 per `skipped` ID in the same order, including unmapped full runs. Never log
 the raw JUnit skip message, text, arbitrary type or path in the receipt.
 Only the exact public IDs in the lane inventory may appear as skipped:
-the two missing-ML4T collection entries on base/macOS, and on Linux the
+the missing-ML4T research collection entry on base/macOS, and on Linux the
 two native-only cases, four explicit container tests and four fixed legacy
 ETF parameter combinations. The non-isolation fast and ML4T lanes also
 check the eleven fixed synthetic cases in `test_v2_shared_pinned_sdk.py`

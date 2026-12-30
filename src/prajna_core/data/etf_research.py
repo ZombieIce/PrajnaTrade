@@ -7,8 +7,6 @@ from contextlib import contextmanager
 
 from prajna_core.contracts.schema import canonical_json, digest
 from prajna_core.data import etf_research_reports as reports
-from prajna_core.data.etf_income_intake import IncomeScopeError, resolve_income
-from prajna_core.data.etf_research_grants import PORTFOLIO_DISCOVERY_FIELDS
 from prajna_core.data.etf_scoring_window import ScoringWindowError, window_spec
 from prajna_core.workspace.roots import resolve_workspace
 
@@ -99,7 +97,6 @@ def _split_options(args):
             if (value := getattr(args, key, None)) is not None}
 
 
-_FIELDS = list(PORTFOLIO_DISCOVERY_FIELDS)
 _OVERLAP = ("validation_overlap_status", "validation_overlap_count")
 
 
@@ -266,6 +263,8 @@ def _plan_for_schedule(roots, args, schedule, split, pin):
     if "window" in schedule:
         plan["window"] = schedule["window"]
     if getattr(args, "dividends", None):
+        from prajna_core.data.etf_income_intake import resolve_income
+
         plan["dividend_evidence"] = resolve_income(
             roots, args.dividends, getattr(args, "income_version", None), symbols,
             plan["warmup"] + plan["development"], plan["data_kind"],
@@ -352,6 +351,8 @@ def _run(roots, args, view, meta, selection, binding, plan, package):
     path = _trial_path(roots, meta["cycle_id"], args.run, binding)
     require_fresh(path)
     if "dividend_evidence" in plan:
+        from prajna_core.data.etf_income_intake import resolve_income
+
         evidence = resolve_income(
             roots, args.dividends, getattr(args, "income_version", None), selection["symbols"],
             meta["warmup"] + meta["dev_calendar"], meta["data_kind"],
@@ -411,11 +412,12 @@ def _run(roots, args, view, meta, selection, binding, plan, package):
 @contextmanager
 def _portfolio_view(roots, name, cycle, key):
     from prajna_core.data.etf_research_cycles import native_etf_discovery
+    from prajna_core.data.etf_research_grants import PORTFOLIO_DISCOVERY_FIELDS
 
     with native_etf_discovery(roots, name, cycle, key, allow_real_prices=True, portfolio=True) as view:
         meta = view.metadata
         days = meta["warmup"] + meta["dev_calendar"]
-        selection = dict(symbols=sorted(meta["selection"]["symbols"]), fields=_FIELDS,
+        selection = dict(symbols=sorted(meta["selection"]["symbols"]), fields=list(PORTFOLIO_DISCOVERY_FIELDS),
                          start=days[0], end=days[-1])
         evidence = view.evidence(**selection)
         binding = {"cycle_id": cycle, "grant_id": key, "evidence_id": evidence["evidence_id"],
@@ -565,6 +567,7 @@ def _recover(roots, args):
     from prajna_core.data.etf_handoff import ETFHandoffError
     from prajna_core.data.etf_research_builds import authorize_research_access
     from prajna_core.data.etf_research_grants import (
+        PORTFOLIO_DISCOVERY_FIELDS,
         ResearchBuildError,
         discovery_grants,
         research_grant_lock,
@@ -599,7 +602,7 @@ def _recover(roots, args):
         current_owner = owner_workspace_reference(roots)
         previous = frozenset(previous_portfolio_owners(roots))
         boundary_owners = portfolio_boundary_owner_candidates(roots) | {current_owner}
-        for key in discovery_grants(roots, _FIELDS, key=args.research_grant):
+        for key in discovery_grants(roots, list(PORTFOLIO_DISCOVERY_FIELDS), key=args.research_grant):
             try:
                 access = authorize_research_access(roots, key, portfolio=True)
             except (ResearchBuildError, ETFHandoffError, FieldEvidencePermissionError):
@@ -831,11 +834,6 @@ def _dataset_discovery(roots, args):
 
 
 def dispatch(args):
-    from prajna_core.data.daily_cycles import CycleProtectionError
-    from prajna_core.data.etf_evidence_refs import FieldEvidencePermissionError
-    from prajna_core.data.etf_prepare import prepare_etf_cut, prepare_etf_discovery
-    from prajna_core.data.etf_research_grants import IncompleteGrantRecord
-
     try:
         if getattr(args, "verify_inputs", False) and not args.dataset:
             raise TrialError("--verify-inputs requires a named --dataset")
@@ -857,15 +855,21 @@ def dispatch(args):
         if (backend == "ducklake"
                 or any((roots.state_path.parent / key).exists() for key in ("price-windows","price-reports"))
                 or (roots.data / "catalog.sqlite").exists()):
-            from prajna_core.data.local_evidence import daily_database_error
+            from importlib.util import find_spec
 
-            DatabaseError = daily_database_error(TrialError)
+            from prajna_core.data.local_evidence import daily_database_error
             from prajna_core.market.price_discovery import dispatch as prices
+
+            # Preserve the daily installation requirement without initializing DuckDB for reports.
+            report_only = args.action == "resume" and not args.verify_inputs
+            DatabaseError = () if report_only and find_spec("duckdb") else daily_database_error(TrialError)
             try:
                 return prices(roots, args, plan_for_schedule=_plan_for_schedule, attempt=_attempt,
                               split_options=_split_options, error=TrialError)
             except DatabaseError:
                 raise TrialError("Check the private catalog, price files and offline database extensions.") from None
+        from prajna_core.data.etf_prepare import prepare_etf_cut, prepare_etf_discovery
+
         if args.action == "freeze-cut":
             report = prepare_etf_cut(roots, name=args.name, research_grant=args.research_grant,
                                      warmup=120 if args.warmup is None else args.warmup, split=_split_options(args), preview_id=args.preview_id)
@@ -915,6 +919,11 @@ def dispatch(args):
             raise TrialError("The cycle changed during preparation; preview again")
         return _deliver(roots, args, prepared["name"], prepared["cycle_id"], plan, package)
     except (ValueError, OSError, RuntimeError, KeyError, TypeError, ArithmeticError) as error:
+        from prajna_core.data.daily_cycles import CycleProtectionError
+        from prajna_core.data.etf_evidence_refs import FieldEvidencePermissionError
+        from prajna_core.data.etf_income_intake import IncomeScopeError
+        from prajna_core.data.etf_research_grants import IncompleteGrantRecord
+
         if isinstance(error, (TrialError, IncompleteGrantRecord, IncomeScopeError, ScoringWindowError)):
             message = str(error)
         elif isinstance(error, CycleProtectionError):

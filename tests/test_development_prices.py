@@ -6,7 +6,8 @@ import pytest
 
 pytest.importorskip("duckdb")
 from prajna_core.contracts.schema import digest
-from prajna_core.data.development_prices import PRICE_FIELDS, PriceLake, admit, projection
+from prajna_core.data.daily_lake import PriceLake
+from prajna_core.data.development_prices import PRICE_FIELDS, admit, projection
 
 
 def test_price_holes_stay_holes_and_late_proof_is_rejected(tmp_path):
@@ -188,3 +189,60 @@ def test_private_empty_root_retry_after_offline_extension_failure(tmp_path, monk
     with pytest.raises(FileExistsError):
         PriceLake.create(alien, lambda *_: True)
     assert (alien / "unrelated").read_text() == "preserve"
+
+
+def test_resume_uses_sealed_report_without_loading_market_engines(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    from prajna_core.contracts.schema import canonical_json
+    from prajna_core.data.development_prices import SOURCE, price_version
+    from prajna_core.data.etf_threshold_reports import seal_trial
+    from prajna_core.market.price_discovery import SCHEMA
+    from prajna_core.workspace.roots import resolve_workspace
+
+    meta = resolve_workspace(tmp_path).state_path.parent
+    meta.mkdir(mode=0o700)
+    control = meta / "price-windows" / "desk.json"
+    control.parent.mkdir(mode=0o700)
+    window = dict(
+        name="desk", active=True, scope="development", source=SOURCE, fields=list(PRICE_FIELDS),
+        approved="2024-01-01T00:00:00Z", expires=None, snapshot="a" * 64,
+        symbols=["510300"], warmup=["2024-01-02"], development=["2024-01-03"],
+    )
+    control.write_text(json.dumps(window))
+    control.chmod(0o600)
+    version = price_version(window)
+    report = dict(run_name="saved", version_id=version, scope="development")
+    binding = dict(version=version, name="desk", snapshot=window["snapshot"])
+    trial = meta / "price-reports" / version / "saved"
+    seal_trial(trial, report, binding, lambda: None, schema=SCHEMA)
+    script = """
+import sys
+from prajna_core.discovery import main
+status = main()
+if not status:
+    assert not {'duckdb', 'pyarrow', 'prajna_core.adapters.legacy_v1'} & sys.modules.keys()
+sys.exit(status)
+"""
+    args = [sys.executable, "-c", script, "etf", "--workspace", str(tmp_path),
+            "resume", "--dataset", "desk", "--run", "saved"]
+    saved = subprocess.run(args, check=True, capture_output=True)
+    assert saved.stdout == (canonical_json(report) + "\n").encode()
+    assert not saved.stderr
+
+    def blocked(*extra):
+        result = subprocess.run([*args, *extra], capture_output=True)
+        assert result.returncode == 2 and not result.stderr
+        assert json.loads(result.stdout)["status"] == "blocked"
+
+    blocked("--verify-inputs")
+    control.write_text(json.dumps(dict(window, expires="2025-01-01T00:00:00Z")))
+    blocked()
+    control.write_text(json.dumps(window))
+    packet = trial / "comparison.json"
+    packet.write_text("{}")
+    blocked()
+    packet.unlink()
+    blocked()

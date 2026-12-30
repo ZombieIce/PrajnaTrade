@@ -15,6 +15,7 @@ import pyarrow.parquet as pq
 
 from prajna_core.contracts.schema import digest as fingerprint
 from prajna_core.data.etf_threshold_model import assumed_daily_cell
+from prajna_core.data.local_evidence import PRICE_FIELDS
 from prajna_core.data.market_objects import disable_readahead
 from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff, session_cutoff
 
@@ -60,7 +61,6 @@ def _footer(stream, size):
     return stream.read(length)
 
 
-PRICE_FIELDS = ("etf_open", "etf_close", "suspended")
 PRICE_SCHEMA = pa.schema(
     [("symbol", pa.string()), ("session", pa.date32()), *((k, pa.string()) for k in PRICE_FIELDS)]
 )

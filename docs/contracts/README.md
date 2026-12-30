@@ -291,23 +291,9 @@ The published fixture is E0–E2 Recall only until the authorized KB writer ship
 
 Bind a loaded registry package with
 `PackageDecision(package, parameters, expected_identity=identity)` from
-`prajna_core.adapters.decision_runtime`. Both runtime adapters accept that
-callable and expose `decide(context, strategy_state, history=...)`. Only the
-restricted runner executes package code. Pass the same bound decision and
-authorized warmup rows to compare daily intents and plugin state independently
-of either engine's accounting.
-
-`prajna_core.adapters.ml4t_backtest.ML4TBacktestAdapter.run(prices, sessions=...)`
-uses `ML4TResearchAdapter.ml4t_prices()` and its projection's `dev_calendar` for
-Discovery. Supply a complete, cutoff-authorized raw daily OHLCV panel (one
-timezone-aware bar per asset and session); a missing session is an error,
-not permission to trade on a later open. The `[ml4t]` extra is needed only to
-run the engine. It sizes weights at the **signal close**, executes with
-`ExecutionMode.NEXT_BAR` and `ExecutionPrice.OPEN`, and marks at the close.
-Opening gaps can therefore change the allocation relative to PrajnaTrade,
-which sizes at the actual open. ML4T rejects `fixed_amounts`, `purpose_orders`
-and `monthly_deferral`; it does not model A-share suspension, corporate
-actions, or cost rules and is not a Validation or Shadow authority.
+`prajna_core.adapters.decision_runtime`. The native A-share adapter accepts
+that callable and exposes `decide(context, strategy_state, history=...)`.
+Only the restricted runner executes package code.
 
 `prajna_core.adapters.a_share.PrajnaTradeAShareAdapter.run(data, snapshot_id,
 partition_content_hash, partition_name=..., ...)` takes an authorized V1

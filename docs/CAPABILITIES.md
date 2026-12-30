@@ -256,7 +256,7 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 
 - `prajna-setup` 负责 `init`、`verify`、`repair`、`upgrade`。平台、研究工作区和私有数据分开管理。用 `verify --require-isolation` 检查隔离能力。升级后旧授权不会自动变成新版读权限，撤销前代授权需要可信工作区链。
 - [架构说明](agents/architecture.md)与[旧版 CLI](legacy-v1-cli.md)保留 V1 的 `prajnatrade`、`prajnatrade-agent`、快照、研究批次、准入与跟踪路径。旧项目可查 [prajnatrade-research](../.github/skills/prajnatrade-research/SKILL.md)。新研究优先查本文的 V2 分阶段入口，旧项目记录不自动跨版本通用。
-- [ML4T 回测适用范围](acceptance/issue-152-ml4t-backtest-verdict.md)限相应研究场景。依赖可用和正式策略验证是两项不同的判断。
+- [ML4T 回测适用范围](acceptance/issue-152-ml4t-backtest-verdict.md)为历史评估。保留 ML4T 研究投影，成交回放使用原生 A 股适配器。
 - macOS 分组隔离测试将合成工作区放在较浅的独立临时目录。只改变测试目录，旧 Grant 与个人命名入口的运行规则和核验次数不变。
 - [CI 规则](agents/ci.md)覆盖基础和 ML4T 环境、导入、代码检查、原生 macOS 隔离及分片汇总。[工程诊断](agents/ci-stability.md)记录脱敏错误类型和超时边界。可选依赖跳过项需按对应验收要求单独核实。CI 通过不能替代真实数据体验。Linux CI 失败时只补充固定类别的诊断提示；不公布异常原文，不改变放行条件或研究能力。
 
@@ -343,3 +343,4 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [#393](https://github.com/ZombieIce/PrajnaTrade/issues/393) · 已存成交量按需研究 | 同一认证日分区按需读取原成交量份数，原价格冻结和窄字段授权双核；原量价表达式、成熟标签、诊断复用，实际覆盖与首窗核算并列。未重复下载、改旧记录、扩到留出。 |
 | [#394](https://github.com/ZombieIce/PrajnaTrade/issues/394) · 通用 ETF 因子框架与用户入口 | 复用原有 #393 算子、现有 Data 及收藏；合成覆盖自由标的/窗口、共同参数样本、表达式和固定交接。按冻结数据分组浏览、收藏选择已有策略，不需内部编号；不读额外市场正文、不授予决策权。真实报告仅只读兼容，#273 尚待用户。 |
 | 股票历史日线个人研究（候选） | 既有 Data 原档只读复用，明确个人盘后假设与实收分列；停牌后派生值按同一原指标桥接，无假造价格，原严格模式、事件时点及 ETF 路径保留。采用原股票收盘信号、次日模拟撮合、估值，非正式验证。日级独立候选不受全部成员交集限制，成交与估值分列，停牌及风险警示不虚构回款。物理旧版全量校验仍保留。 |
+| 1A-1 入口（本地候选） | 个人研究沿用 `prajna-discovery etf … resume`。具名价格报告按现权复读封存结果，`--verify-inputs` 另核输入。退役 ML4T 回测适配器，保留研究接口。 |

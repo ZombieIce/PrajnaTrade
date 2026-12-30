@@ -10,10 +10,6 @@ from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-import yaml
-from jsonschema import Draft202012Validator
-from jsonschema.exceptions import SchemaError, ValidationError
-
 from prajna_core.contracts import (
     DataRequirement,
     DateRange,
@@ -87,6 +83,9 @@ class StrategyPackage:
         self, parameters: Mapping[str, FrozenJson] | None = None,
     ) -> dict[str, FrozenJson]:
         """Apply declarative top-level defaults only, never a plugin callable."""
+        from jsonschema import Draft202012Validator
+        from jsonschema.exceptions import SchemaError, ValidationError
+
         values = dict(self.parameters)
         if parameters is not None:
             values.update(frozen_object(parameters, "parameters"))
@@ -196,6 +195,8 @@ def load_package(directory: str | Path) -> StrategyPackage:
 
 def package_from_sources(sources: Mapping[str, bytes]) -> StrategyPackage:
     """Parse the exact sealed bytes, whether from a directory or a trusted freeze."""
+    import yaml
+
     if "manifest.yaml" not in sources:
         raise ValueError("Strategy Package requires manifest.yaml")
     manifest_source = sources["manifest.yaml"]

@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from prajna_core.contracts import DecisionContext, TargetAllocationIntent
-from prajna_core.contracts.schema import digest
 from prajna_core.market.decision_state import initial_transition_state, reduce_decision_state
 from prajna_core.registry import RestrictedRunner, load_package
 from prajnatrade import decision_window as v1
@@ -92,10 +91,9 @@ def context(day):
 
 
 @pytest.mark.isolation
-def test_restricted_demo_produces_identical_daily_decisions():
+def test_restricted_demo_produces_native_daily_decisions():
     from prajna_core.adapters.a_share import PrajnaTradeAShareAdapter
     from prajna_core.adapters.decision_runtime import PackageDecision
-    from prajna_core.adapters.ml4t_backtest import ML4TBacktestAdapter
 
     root = Path(__file__).resolve().parents[1] / "examples/strategies/demo_template"
     package = load_package(root)
@@ -103,19 +101,16 @@ def test_restricted_demo_produces_identical_daily_decisions():
     runner = RestrictedRunner()
     runner.check_available()
     decision = PackageDecision(package, params, expected_identity=package.identity(params), runner=runner)
-    ashare, ml4t = PrajnaTradeAShareAdapter(decision), ML4TBacktestAdapter(decision)
+    ashare = PrajnaTradeAShareAdapter(decision)
     state = {"example": ["unchanged"]}
     history = {"bars": [{"session": "2020-01-02", "close": 1}, {"session": "2020-01-03", "close": 2}]}
 
-    a_state = m_state = state
+    a_state = state
     for month_session, day in enumerate(["2020-01-06", "2020-01-07", "2020-01-08"], start=1):
         daily_context = replace(context(day), month_session=month_session)
         a_intent, a_state = ashare.decide(daily_context, a_state, history=history)
-        m_intent, m_state = ml4t.decide(daily_context, m_state, history=history)
-        assert a_intent == m_intent
-        assert digest([a_intent.to_legacy(), a_state]) == digest([m_intent.to_legacy(), m_state])
         assert a_intent.weights == {"CASH": 0.75, "SYNTHETIC_ETF": 0.25}
-        assert a_state == m_state == state
+        assert a_state == state
 
 
 def test_a_share_defers_only_the_signal_and_executes_recovery_at_the_next_open():
@@ -140,30 +135,9 @@ def test_a_share_defers_only_the_signal_and_executes_recovery_at_the_next_open()
     assert list(replay.decisions) == days[1:3]
     assert replay.strategy_state == 2
     (fill,) = replay.receipt["fills"]
+    assert replay.receipt["equity_curve"][0]["cash"] == 10_000
     assert (fill["date"], fill["raw_open"], fill["quantity"]) == (days[2], 12.0, 200.0)
     assert replay.platform_state["rebalance_anchor_date"] == days[1]
     (deferral,) = replay.platform_state["monthly_deferrals"]
     assert (deferral["scheduled_date"], deferral["actual_signal_date"], deferral["execution_date"]) == tuple(days[:3])
     assert replay.platform_state["monthly_deferrals"] == replay.receipt["monthly_deferrals"]
-
-
-@pytest.mark.parametrize("unsupported", ["fixed_amounts", "purpose_orders", "monthly_deferral"])
-def test_ml4t_rejects_unsupported_intents_without_rewriting_them(unsupported):
-    from prajna_core.adapters.ml4t_backtest import ML4TBacktestAdapter
-
-    daily_context = context("2024-02-02")
-    if unsupported == "monthly_deferral":
-        daily_context = replace(
-            daily_context, deferred_monthly=True, monthly_deferral={"scheduled_date": "2024-02-01"},
-        )
-        intent = TargetAllocationIntent()
-    elif unsupported == "fixed_amounts":
-        intent = TargetAllocationIntent(weights={"CASH": 1}, fixed_amounts={A: 1000})
-    else:
-        intent = TargetAllocationIntent(purpose_orders={A: {"purpose": "core", "side": "buy", "amount": 1000}})
-
-    def decide(context, state, *, history):
-        return intent, state
-
-    with pytest.raises(ValueError, match=unsupported):
-        ML4TBacktestAdapter(decide).decide(daily_context, None)

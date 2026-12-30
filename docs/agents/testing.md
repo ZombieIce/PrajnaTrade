@@ -203,15 +203,9 @@ commands do not use the checkout's `PYTHONPATH`.
 ## V2 decision runtimes (#166)
 
 `tests/test_v2_decision_runtime.py` checks the pure reducer against frozen V1
-transitions, A-share monthly recovery at the actual next open, and unsupported
-ML4T intents without optional dependencies. Its `isolation` case runs the
-same demo package through both decision interfaces in the macOS sandbox.
-`tests/test_ml4t_decision_runtime_extra.py` requires `[ml4t]`; it reconciles
-synthetic #152 smoke 1 (daily `cn_etf` rebalance) by basket, ordered fills, and
-daily ledgers. A whole-lot variant also compares the ordered lot legs; the
-original fractional receipt has no per-leg submission tape. A gap-open
-control distinguishes the next open from either close, and a missing-session
-control prohibits late execution.
+transitions and A-share monthly recovery at the actual next open. Its
+`isolation` case runs the demo package through the native decision interface
+in the macOS sandbox.
 
 ## V2 trusted governance (#165)
 
