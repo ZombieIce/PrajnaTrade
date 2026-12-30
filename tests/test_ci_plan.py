@@ -339,10 +339,10 @@ def test_protected_checks_and_no_event_path_filter():
     assert workflow[True] == {"push": {"branches": ["main"]}, "pull_request": {
         "types": ["opened", "synchronize", "reopened", "ready_for_review", "labeled"]}}
     assert workflow["concurrency"] == {
-        "group": ("${{ github.workflow }}-${{ github.event.pull_request.number && "
+        "group": ("${{ github.workflow }}-${{ github.run_attempt == '1' && github.event.pull_request.number && "
                   "format('pr-{0}', github.event.pull_request.number) || "
                   "format('run-{0}-{1}', github.run_id, github.run_attempt) }}"),
-        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}",
     }
     assert workflow["permissions"] == {"contents": "read"}
     jobs = workflow["jobs"]
@@ -355,6 +355,7 @@ def test_protected_checks_and_no_event_path_filter():
         "!github.event.pull_request.labels || github.run_attempt != '1' || "
         "contains(github.event.pull_request.labels.*.name, 'ci:full') }}")
     assert jobs["plan"]["steps"][-1]["if"] == "steps.route.outputs.mode == 'skills'"
+    assert jobs["plan"]["steps"][-1]["run"].strip().endswith("python -I scripts/ci.py skills")
     fast = jobs["test-fast"]
     assert fast["if"] == ("${{ !cancelled() && (needs.plan.result != 'success' || "
                           "(needs.plan.outputs.mode != 'docs' && needs.plan.outputs.mode != 'skills')) }}")
@@ -1146,10 +1147,11 @@ def test_trace_rejects_ambiguous_xml_shape(native_etf_junit, capsys, mutation):
 
 
 @pytest.mark.parametrize(("files", "expected"), [
-    (["README.md", "docs/guide.md"], "docs"),
+    (["README.md", "docs/guide.md", "CODING_STANDARDS.md", "tests/README.md"], "docs"),
     ([".github/skills/prajna-data/SKILL.md"], "skills"),
     (["docs/a.md", "src/prajna_core/factor/trend.py"], "draft"),
     (["docs/instructions.py"], "draft"),
+    ([".github/skills/new/SKILL.md"], "full"),
     (["src/prajna_core/contracts/data.py"], "draft"),
     ([".github/workflows/tests.yml"], "draft"),
 ])
@@ -1214,3 +1216,39 @@ def test_extras_only_requires_both_modules_and_excludes_unrelated_suite(tmp_path
     success = run()
     assert success.returncode == 0, success.stderr
     assert json.loads(success.stdout.splitlines()[-1])["passed"] == 2
+
+
+@pytest.mark.parametrize("name", [
+    "test_compare_cli", "test_v2_shared_pinned_sdk", "test_container_executor",
+])
+def test_draft_does_not_guess_marker_or_optional_dependency_ownership(tmp_path, candidate, monkeypatch, name):
+    path = f"tests/{name}.py"
+    env = candidate(path)
+    monkeypatch.chdir(tmp_path)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    choose = runpy.run_path(str(CI))["plan"]
+    draft = choose("draft")
+    assert draft["mode"] == "draft" and path in draft["omitted"]
+    assert "tests/test_import_boundaries.py" in draft["selected"]
+    assert choose("ready")["execute"] == "full"
+
+
+def test_docs_fail_on_incoming_links_to_removed_files(tmp_path, candidate, monkeypatch):
+    env = candidate("docs/guide.md")
+    monkeypatch.chdir(tmp_path)
+    page = tmp_path / "docs/guide.md"
+    page.write_text("[root](../README.md#intro)\n")
+    (tmp_path / "README.md").unlink()
+    with pytest.raises(SystemExit, match="missing local"):
+        runpy.run_path(str(CI))["check_docs"](env["CI_BASE"], ["README.md"])
+
+
+def test_skill_check_rejects_a_skipped_installation(tmp_path):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_workspace_setup.py").write_text(
+        "def test_workspace_only_registers_v2_skills_and_retro_is_opt_in():\n"
+        "    import pytest; pytest.skip('synthetic')\n")
+    result = subprocess.run([sys.executable, "-I", str(CI), "skills"], cwd=tmp_path,
+                            env=exact_fixture_env(GITHUB_SHA=""), capture_output=True, text=True)
+    assert result.returncode and "no passing tests" in result.stderr

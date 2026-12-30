@@ -24,12 +24,13 @@ If the target moves, verify the actual merge tree and update the evidence.
 The plan verifies the checkout and ordered merge parents. It reads the full
 NUL-delimited base-to-merge diff, treating a rename as deletion and addition.
 Unknown event state, incomplete identity or an empty diff cannot select a
-smaller run. A checkout mismatch fails the job.
+smaller run. A parent mismatch selects full coverage. A dirty checkout or
+wrong tested SHA fails the job.
 
 | Event or change | Required checks |
 |---|---|
 | Main push, rerun of all jobs or `ci:full` | Full coverage, including documentation changes |
-| Only plain Markdown under docs, named root guides or Skill instructions | Whitespace and local inline file links in changed pages. Skill edits also exercise installation |
+| Only listed Markdown guides or edits to existing Skill instructions | Whitespace and local inline links in changed pages, plus incoming links to deleted pages. Skill edits also check the actual registered files, metadata and installation |
 | Other Draft | Ruff and selected non-isolation pytest, for feedback only |
 | Other Ready PR, including each subsequent head | Full coverage |
 
@@ -39,8 +40,11 @@ head. Keep it applied to request full coverage on later Draft pushes.
 A Ready product PR cannot use Draft results. A docs-only change can finish
 without product jobs. Skipped jobs never count as executed tests.
 
-Draft selection uses existing impact groups, matching tests, import and
-contract probes. CI changes include selector tests. Ready and forced runs
+Draft selection uses reviewed impact groups and core import and contract
+probes. Unmapped changes get those core probes. File names alone cannot
+establish marker or optional dependency ownership. CI changes include
+selector and native scheduling tests. Skill inventory changes require full
+coverage even on Draft. Ready and forced runs
 keep all six public results. The base Ubuntu job runs all non-isolation
 tests without the optional stack. The existing ML4T check installs
 `.[test,ml4t]` separately and uses `scripts/ci.py ml4t --extras-only` for
@@ -112,8 +116,10 @@ separation, budgets, collection, assignment and observer storage are unchanged.
 
 The [PR event list](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
 and [workflow concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
-apply to all PRs. New runs supersede older runs of the same workflow and PR,
-including labelled runs. Each main push has its own run and attempt key.
+apply to all PRs. New first attempts supersede previous first attempts
+of the same workflow and PR, including labelled runs. Main pushes and
+manual retries use distinct run and attempt keys so an old retry cannot
+cancel the latest PR run.
 Do not rerun an obsolete head. Check the latest head, base, merge tree,
 run and attempt before accepting evidence. Ordering is not guaranteed.
 A cancelled or incomplete run cannot supply checks for the replacement.

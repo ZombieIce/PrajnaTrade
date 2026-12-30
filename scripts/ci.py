@@ -83,16 +83,20 @@ def git(*args):
 
 
 def document(path):
-    return (path in {"README.md", "README.zh-CN.md", "AGENTS.md", "GLOSSARY.md"}
+    return (path in {"README.md", "README.zh-CN.md", "AGENTS.md", "GLOSSARY.md",
+                     "CODING_STANDARDS.md", ".github/pull_request_template.md"}
+            or path.startswith(("tests/", "native/", "examples/")) and path.endswith("/README.md")
             or path.startswith("docs/") and path.endswith(".md")
-            or re.fullmatch(r"\.(github|agents)/skills/[^/]+/SKILL\.md", path))
+            or re.fullmatch(r"\.(github|agents)/skills/[^/]+/[^/]+\.md", path))
 
 
 def check_docs(base, paths):
     """Check changed whitespace and local Markdown file links without network I/O."""
     if subprocess.call(["git", "diff", "--check", base, "--"]):
         raise SystemExit("invalid whitespace")
-    for name in paths:
+    removed = {Path(name).resolve() for name in paths if not Path(name).exists()}
+    pages = git("ls-files", "-z", "--", "*.md").split("\0")[:-1] if removed else paths
+    for name in pages:
         page = Path(name)
         if not page.exists():
             continue
@@ -101,6 +105,8 @@ def check_docs(base, paths):
             if dest.scheme or dest.netloc or not dest.path:
                 continue
             path = (page.parent / unquote(dest.path)).resolve()
+            if name not in paths and path not in removed:
+                continue
             if not path.is_relative_to(Path.cwd()) or not path.exists():
                 raise SystemExit(f"missing local Markdown target in {name}")
 
@@ -113,9 +119,9 @@ def plan(stage=None):
                   selected=["all"], omitted=[], changes={})
     if os.getenv("CI_FORCE_FULL") != "false":
         return dict(result, reason="full requested or ordinary PR not confirmed")
-    if os.getenv("GITHUB_EVENT_NAME") != "pull_request" or (
-        stage is None and os.getenv("GITHUB_BASE_REF") != INTEGRATION
-    ) or stage not in {None, "draft", "ready"} or not os.getenv("GITHUB_BASE_REF"):
+    target = os.getenv("GITHUB_BASE_REF")
+    if (os.getenv("GITHUB_EVENT_NAME") != "pull_request" or not target
+            or stage not in {None, "draft", "ready"} or stage is None and target != INTEGRATION):
         return dict(result, reason="unknown or ineligible PR state")
     try:
         if not all(re.fullmatch("[a-f0-9]{40}", sha) for sha in (base, head, tested)):
@@ -136,6 +142,8 @@ def plan(stage=None):
         for status, name in zip(parts[::2], parts[1::2], strict=True):
             regular = status.startswith(":100644 100644 ") and status.endswith(" M")
             changes[name] = LEAVES.get(name, "full") if regular else "full"
+            if "/skills/" in name and not regular and stage is not None:
+                return dict(result, reason="skill inventory changed")
             if not document(name) or not (regular or status.startswith((":000000 100644 ", ":100644 000000 "))):
                 docs_only = False
         result["changes"] = changes
@@ -149,10 +157,11 @@ def plan(stage=None):
         tests = set(git("ls-tree", "-rz", "--name-only", tested, "--", "tests").split("\0"))
         inventory = {p for p in tests if Path(p).match("test_*.py")}
         if stage == "draft":
-            if not any(path.startswith((".github/workflows/", "scripts/ci")) for path in changes):
+            # Only audited groups have known Linux owners and skip rules.
+            if any(path.startswith((".github/workflows/", "scripts/ci", "tests/test_ci_")) for path in changes):
+                selected.update({"tests/test_ci_mac.py", "tests/test_ci_adaptive.py"})
+            else:
                 selected.discard("tests/test_ci_plan.py")
-            selected.update(inventory & {f"tests/test_{Path(path).stem.removeprefix('test_')}.py"
-                                         for path in changes if re.fullmatch(r"\w+", Path(path).stem)})
         if not selected or not selected <= inventory:
             return dict(result, reason="missing test mapping")
         if stage == "draft":
@@ -946,12 +955,23 @@ def run_tests(lane, decision):
                           skipped=skipped, skip_details=details)), flush=True)
 
 
+def check_skills():
+    target = "tests/test_workspace_setup.py::test_workspace_only_registers_v2_skills_and_retro_is_opt_in"
+    with tempfile.TemporaryDirectory() as folder:
+        report = Path(folder) / "skills.xml"
+        code = subprocess.call([sys.executable, "-B", "-m", "pytest", "-q", target, f"--junitxml={report}"])
+        checked_cases(report, code, "fast")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--extras-only", action="store_true")
-    parser.add_argument("lane", choices=["route", "draft", "plan", "fast", "mac", "ml4t", "lint", "editable", "wheel"])
+    parser.add_argument("lane", choices=["route", "skills", "draft", "plan", "fast", "mac", "ml4t", "lint", "editable", "wheel"])
     args = parser.parse_args()
     lane = args.lane
+    if lane == "skills":
+        check_skills()
+        return
     if lane == "route":
         stage = {"true": "draft", "false": "ready"}.get(os.getenv("CI_DRAFT"))
         decision = plan(stage)
