@@ -232,12 +232,18 @@ def test_tencent_etf_receipt_no_amount(tmp_path):
         DailyLake(lake.root, lambda *_: True).read(code, days, ("amount_e4",), as_of=receipt)
 
 
-def test_raw_decimal_must_roundtrip_without_epsilon():
-    from prajna_core.data import market_daily
+def test_raw_decimal_must_roundtrip_without_epsilon(tmp_path):
+    from prajna_core.data.market_daily import normalized_bars
 
-    assert market_daily._scale(pa.array([123456789.1234]), 10000).to_pylist() == [1234567891234]
+    plan = {INDEX: (D[0],)}
+    raw = pq.read_table(delivery(tmp_path, [(INDEX, D[0])], index=True)[0])
+    amount = raw.schema.get_field_index("amount")
+    precise = raw.set_column(amount, "amount", pa.array([123456789.1234]))
+    _, _, normalized = next(normalized_bars(precise, plan, True))
+    assert normalized["amount_e4"].to_pylist() == [1234567891234]
+    excessive = raw.set_column(amount, "amount", pa.array([10.00000000001]))
     with pytest.raises(ValueError, match="precision"):
-        market_daily._scale(pa.array([10.00000000001]), 10000)
+        list(normalized_bars(excessive, plan, True))
 
 
 def test_stock_daily_rounds_shares_once_preserving_cash(tmp_path):

@@ -15,9 +15,9 @@ from prajna_core.data.daily_cycles import (
 )
 from prajna_core.data.etf_basket_windows import inherited_sessions
 from prajna_core.data.etf_events import (
-    _DISCOVERY_FIELDS,
-    _session_state,
+    DISCOVERY_FIELDS,
     native_etf_coverage,
+    session_state,
     share_events,
 )
 from prajna_core.data.etf_research_builds import (
@@ -291,7 +291,7 @@ def _schedule(access, auth, records, protected, *, boundary=None, split=None):
     def eligible(day):
         return {(row["symbol"], row["field"]) for row in admitted(day)}
 
-    uses_marks = auth["purpose"] == "historical_discovery" and set(selected["fields"]) == _DISCOVERY_FIELDS
+    uses_marks = auth["purpose"] == "historical_discovery" and set(selected["fields"]) == DISCOVERY_FIELDS
     evidence = native_etf_planning_evidence(admitted, selected["symbols"], access.grant["data_kind"],
                                            uses_marks=uses_marks)
 
@@ -347,7 +347,7 @@ def native_etf_planning_evidence(admitted, symbols, data_kind, *, uses_marks=Tru
             current[row["symbol"]][row["field"]] = row["value_sha256"]
         issues = {}
         for symbol, cells in current.items():
-            issue, marks[symbol] = _session_state(cells, events.get(symbol), marks.get(symbol, False))
+            issue, marks[symbol] = session_state(cells, events.get(symbol), marks.get(symbol, False))
             if issue is not None:
                 issues[symbol] = issue
         return found, issues

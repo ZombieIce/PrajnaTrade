@@ -5,7 +5,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from prajna_core.data.daily_lake import MinuteLake
-from prajna_core.data.market_daily import _ingest, _normalized
+from prajna_core.data.market_daily import ingest_delivery, normalized_bars
 from prajna_core.data.pool_minutes import closes
 
 
@@ -43,9 +43,9 @@ def ingest_minutes(lake, path, sha256, plan, *, part, received, permit, replaces
                         batches.append(filtered.filter(take))
         if not batches:
             raise ValueError("No requested minute coverage")
-        return _normalized(pa.Table.from_batches(batches), expected, False, intraday=True)
+        return normalized_bars(pa.Table.from_batches(batches), expected, False, intraday=True)
 
-    return _ingest(
+    return ingest_delivery(
         lake,
         path,
         sha256,

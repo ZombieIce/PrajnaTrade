@@ -80,11 +80,11 @@ def session_issue(*, has_open, has_close, suspended, has_previous, event):
     return None if has_open else "missing_open"
 
 
-_DISCOVERY_FIELDS = {"etf_close", "etf_open", "suspended"}
+DISCOVERY_FIELDS = {"etf_close", "etf_open", "suspended"}
 _FLAGS = {digest({"value": value, "unit": "flag"}): value for value in (False, True)}
 
 
-def _session_state(cells, event, has_previous):
+def session_state(cells, event, has_previous):
     # Use only previously admitted flag fingerprints; do not open partitions,
     # infer a value from an absent status or count a mark as a price field.
     issue = session_issue(
@@ -109,11 +109,11 @@ def native_etf_coverage(selected, admitted, days, data_kind):
             "sessions": len(days), "complete_sessions": len(complete),
             "missing_fields": {field: len(days) - len(found) for field, found in fields.items()},
         }
-        if fields.keys() == _DISCOVERY_FIELDS:
+        if fields.keys() == DISCOVERY_FIELDS:
             has_previous = False
             for day in days:
                 cells = {f: values[day] for f, values in fields.items() if day in values}
-                issue, has_previous = _session_state(cells, events.get((symbol, day)), has_previous)
+                issue, has_previous = session_state(cells, events.get((symbol, day)), has_previous)
                 if issue:
                     totals[symbol].setdefault("session_issues", []).append({"session": day, "reason": issue})
     return totals

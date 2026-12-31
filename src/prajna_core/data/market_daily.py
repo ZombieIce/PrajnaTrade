@@ -115,7 +115,7 @@ def canonical_bars(raw, expected, index, intraday=False, *, stock=False):
     return pa.Table.from_arrays(columns, schema=MINUTE_SCHEMA if intraday else SCHEMA)
 
 
-def _normalized(raw, expected, index, intraday=False, *, stock=False):
+def normalized_bars(raw, expected, index, intraday=False, *, stock=False):
     table = canonical_bars(raw, expected, index, intraday, stock=stock).sort_by(
         [("symbol", "ascending"), ("session", "ascending")]
     )
@@ -146,7 +146,7 @@ def ingest_bars(
         raise ValueError("Unexpected instrument family")
     if lake._type is not date:
         raise ValueError("Expected daily table")
-    return _ingest(
+    return ingest_delivery(
         lake,
         path,
         sha256,
@@ -158,7 +158,7 @@ def ingest_bars(
         received,
         approved,
         replaces,
-        lambda data: _normalized(
+        lambda data: normalized_bars(
             pq.ParquetFile(pa.BufferReader(data)).read(use_threads=False),
             expected,
             index,
@@ -197,7 +197,7 @@ def write_projection(block, target):
     return hashlib.sha256(target.read_bytes()).hexdigest()
 
 
-def _ingest(
+def ingest_delivery(
     lake,
     path,
     sha256,
@@ -296,7 +296,7 @@ def ingest_etf(
         ]
         yield symbol, days, pa.Table.from_arrays(columns, schema=SCHEMA)
 
-    return _ingest(
+    return ingest_delivery(
         lake,
         path,
         sha256,
@@ -310,7 +310,3 @@ def ingest_etf(
         replaces,
         decode,
     )
-
-
-normalized_bars = _normalized
-ingest_delivery = _ingest
