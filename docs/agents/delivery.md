@@ -128,71 +128,8 @@ Research Preview and M2 Stable candidate. Engineering evidence and each
 human verdict are distinct; M1 is not a prerequisite for P0 engineering
 delivery or independent later work. Retain the original #247/#297 verdicts.
 
-## Historical #218 restoration only
-
-<details>
-<summary>Original migration and isolated W1 exercise. No current assignments.</summary>
-
-The following schedule and W1 exercise describe the original release, **not**
-the current queue. Consult them only to reconstruct that delivery.
-
-1. Read the current [product scope](https://github.com/ZombieIce/PrajnaTrade/issues/218),
-   [delivery rules](https://github.com/ZombieIce/PrajnaTrade/issues/350) and
-   [first ETF PR](https://github.com/ZombieIce/PrajnaTrade/pull/317).
-   Check remote heads, actual merges, pending owners and user decisions.
-   Leave the #331 and #335 experiments untouched.
-2. Read the direct sub-issues of #218 and both directions of their native
-   dependencies using [GitHub](issue-tracker.md). Check all pages, reciprocity,
-   missing edges and cycles. The 2026-12-16 plan has eight capabilities
-   and four human decisions. Check the current plan on GitHub before dispatch.
-   Old tickets retain evidence. Superseded closures, old edges and approvals
-   cannot establish readiness. Keep #350 and CI experiments outside this graph.
-3. Track each capability once. Separate implementation, installed tests,
-   private real checks, network acquisition, blockers and user decisions.
-   Check actual permission and scope before work. Preserve unknowns.
-
-| Capability | Required before delivery |
-|---|---|
-| #391 ETF data, updates and reuse | Start here |
-| #392 Price threshold strategy | #391 |
-| #393 Single-asset factors | #391 |
-| #394 Cross-asset research and portfolios | #393 |
-| #395 Out-of-sample validation | #297 |
-| #396 Shadow accounts | #395 |
-| #397 Main-board history and any necessary purchase | #396 |
-| #398 Historical stock selection and small caps | #394 and #397 |
-
-Only the user decides the four experiences, in this order.
-
-| Experience | Required before the user trial |
-|---|---|
-| #247 Real ETF download and reuse | #391 |
-| #297 Threshold strategy vs monthly equal weights | #247 and #392 |
-| #273 Single-asset and cross-asset research | #297 and #394 |
-| #316 Full lifecycle and historical main-board research | #273 and #398, plus final checks recorded on #218 |
-
-The capability owner proves the product behavior before the associated
-trial. Do not require the user's later verdict to finish that capability.
-Independent preparation may run in parallel with CI. Honor the actual
-scope of the active batch. Planning does not assign work or transfer ownership.
-
-### W1: 推进至 #247
-
-For an authorized W1 test only: Dot gives a fresh session in this checkout
-just that goal. Check the reported head and unresolved owners against GitHub.
-Without Dot, expect a pending queue and no dispatch or receipt. With Dot,
-test only an explicitly authorized, unclaimed task; match the actual
-acknowledgment to that task and environment.
-If no such task is available, report that path untested.
-Neither run may affect existing sessions. This exercise grants no permission.
-
-Verify #391's installed real path for 511260, 513300 and 518880. Check
-authorized first acquisition, storage, a fixed version, one split, offline
-reuse and a real incremental extension. Use a separate clean user workspace.
-Follow [the data evidence rules](review-acceptance.md). No factor library,
-strategy, main-board history, purchase or main merge is required for #247.
-
-</details>
+The [original #218 restoration checklist](https://github.com/ZombieIce/PrajnaTrade/blob/86de436d340a5fa01d1a86ab5e7bce239a87b88c/docs/agents/delivery.md#historical-218-restoration-only)
+is retained for historical reconstruction only.
 
 ## Delivery gates
 

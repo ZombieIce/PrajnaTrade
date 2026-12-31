@@ -1,7 +1,7 @@
 # Review and acceptance record
 
 Keep the record on the PR and capability issue. Reference #218 for the
-overall audit and #317 for the first ETF candidate. Reuse evidence links.
+overall audit. Cite #317 only when reviewing the original ETF candidate. Reuse evidence links.
 
 ```text
 Refs / capability / scope + data_kind / highest risk and why:
@@ -71,8 +71,7 @@ use the same evidence record and distinguish the installed system from the candi
 
 ## What can carry forward?
 
-Classify by **highest impact**, not extension. Risk is neither [CI execution
-level L0–L3](ci.md) nor [research evidence E0–E4](../../GLOSSARY.md).
+Classify by **highest impact**, not extension. Risk is neither [CI routing](ci.md) nor [historical research tiers](https://github.com/ZombieIce/PrajnaTrade/blob/86de436d340a5fa01d1a86ab5e7bce239a87b88c/GLOSSARY.md).
 These are review targets under [#350](https://github.com/ZombieIce/PrajnaTrade/issues/350).
 Use the [current routing rules](ci.md) for documentation and Draft feedback.
 Require all six checks for product acceptance, independent review and native
@@ -165,22 +164,8 @@ hosted CI, issues, PRs, attachments and Agent conversations allow only
 redacted aggregates and opaque references for private evidence, never raw
 market data, rows, caches, paths, raw logs or credentials.
 
-## W7 · First integration and final clearance
+## Historical integration
 
-Keep #317 in Draft until #247 and #297 pass, the user accepts the exact
-candidate and explicitly authorizes both Ready and merge.
-Independently check the entire diff against current
-main, regressions, isolation of unfinished work, rollback and historical
-closing directives including 9162af92c. Require both axes and full CI.
-For every changed candidate repeat both independent reviews and full CI,
-retest affected behavior and confirm the user's approval for that candidate.
-Verify the actual merge tree and main regression. Publishing requires
-separate explicit permission.
-
-For final clearance record an independent two-axis review on #218 covering
-the entire diff from pre-ETF main
-`4d9a6f36a144ab1498a11dca634980b1d1b4e756` through the final candidate,
-all A–I evidence and the continuing validity of #247, #297 and #273.
-Repeat the final review and #316 if the final candidate changes.
-Only the user can clear #316. Reconcile the actual deliveries to main
-before closing #218.
+Consult the [original #317 and #218 clearance record](https://github.com/ZombieIce/PrajnaTrade/blob/86de436d340a5fa01d1a86ab5e7bce239a87b88c/docs/agents/review-acceptance.md#w7--first-integration-and-final-clearance)
+only for that delivery. Use the [current delivery gates](delivery.md#delivery-gates)
+for the single package. Preserve the original user decisions and evidence.

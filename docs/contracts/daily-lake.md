@@ -1,9 +1,10 @@
-# Independent daily intake (#471)
+# Daily and minute data
 
-This first slice is an offline library contract for the trusted orchestrator. Use
-a new external root, a dedicated Python 3.12 environment with the daily extra and
-the matching DuckLake and SQLite extensions provisioned offline. Never attach a
-live research or account root. A dedicated workspace with a private price window uses the ordinary ETF Discovery command.
+The [Data package](../../src/prajna/data/) maintains versioned facts in a
+private catalog. These are library contracts for the trusted caller.
+For normal use see [named research](../workspace-setup.md#named-research).
+Check the [test setup](../../tests/README.md) for offline extensions.
+Keep existing research and account roots separate.
 
 ## Boundary
 
@@ -22,25 +23,8 @@ live research or account root. A dedicated workspace with a private price window
   before accessing market bytes. A strategy cannot use a future price from
   its own snapshot. The caller owns the research cut and binds the snapshot
   to the run.
-* A synthetic test is not evidence of real A-share, ETF or index coverage.
-  Broker, Validation and Shadow operations are outside this candidate.
 
-## Local verification
-
-The base install exercises discovery and pure observation logic. It cannot
-certify persistence. For that, install `.[test,daily]` in isolation, verify
-both extensions load offline, and require zero skips in the daily suite.
-CI installs the daily extra for collection. Both Linux test jobs provision
-signed extensions during setup. Tests and product reads never install them.
-
-```bash
-python -c 'import duckdb; c = duckdb.connect(config={"autoinstall_known_extensions": False}); c.execute("load sqlite; load ducklake")' &&
-python -m pytest -q -rs tests/test_{daily_lake,development_prices,event_visibility,market_daily,minute_intake,named_prices,named_stock_discovery,pool_minutes,stock_cash,stock_year,tdx_daily}.py
-```
-
-Use DuckDB 2.0.1 with locally available matching
-extensions and PyArrow 26.0.1 on the measured arm64 Mac. No extension download
-is requested by the library. Upstream code and provider data rights are separate.
+## Snapshots and recovery
 
 1. `DailyLake.create(new_path, scope)` initializes a private directory once.
    Reopen with `DailyLake(path, scope)`. The live predicate must explicitly
@@ -63,9 +47,8 @@ is requested by the library. Upstream code and provider data rights are separate
    Run exclusively under maintenance authority. External source controls are
    not copied or restored as grants. Uncommitted shards are never queried.
 
-Current exclusions include production rollout, unverified status,
-settlement, calendar acquisition, arbitrary in-place file changes,
-remote mounts and automatic compaction. No raw SQL access for consumers.
+The lake backup excludes account and owner state. Follow the
+[backup scope](../workspace-setup.md#backup-scope) for active databases.
 
 ## Whole deliveries and pool reads
 
@@ -136,10 +119,8 @@ A blocked research window never produces a binding. A valid stock price
 or suspension can remain in Data even when the execution policy rejects it.
 Use the named research command for a subwindow, pool subset or pinned version.
 
-`ingest_etf` uses the existing raw Tencent window decoder on a pinned,
-offline response. Its first provable availability is receipt. Reported
-lots become shares. Turnover amount is absent and any request for it fails.
-The repository's archived 510300 example is a five-day format check only.
+The offline Tencent ETF adapter accepts a pinned response. Convert reported
+lots to shares. Missing turnover remains unavailable.
 
 ## Polling and point-in-time checks
 
@@ -152,59 +133,16 @@ after a 429. The existing collector retry policy also handles timeouts.
 No background worker runs. The caller must bind the cursor to the same feed
 and period, keep its committed progress and recheck authority on restart.
 A missing earlier day blocks later days. Late events stay observational.
-Minute intake now separates days within a single mixed original, allowing
-a subsequent request to admit another day for the same symbol.
 
-`event_visibility.quark_revision` maps already authorized disclosure metadata
-to identifiers. It uses 09:30 Shanghai time on the upstream available date
-as an explicit date-only convention. Verify that date against the relevant
-trading calendar upstream. Dividend progress is part of its identity. Neither
-a proposal nor an implementation notice proves cash receipt. Given a complete
-chain for a single key, `visible` selects the latest effective public revision
-and then requires actual receipt and approval in forward mode. Missing or
-ambiguous evidence blocks the affected value. This metadata check supplies
-neither an event store nor a live source entitlement.
+## Annual stocks and exact stock projections
 
-In independent price Discovery, a named package can select a smaller
-authorized basket with `--symbols`. Coverage and first marks are computed
-from the requested scoring calendar plus its exact prefix. Preview reads
-that same projection. Run opens it once and uses it for all three ledgers.
-
-`stock_year.archive_year` registers a sealed Quark year without re-encoding
-in the same catalog. Only the intake operator can scan a mixed annual
-file. The permit must bind the manifest including calendar and membership.
-Receipt clocks describe the delivery, never historical public visibility.
-Missing listed keys remain unknown absent an admissible source.
-`select_stock` materializes only a separately authorized, checked set
-of complete symbol histories for restricted reads. The original is not a
-fallback. Direct archive replacement fails closed. Explicit revisions use
-`refresh_year` with the prior manifest and the current permits. Archive backup
-and restore require the whole-file permission as well as ordinary scope.
-
-
-### Named Development price-only portfolios
-
-The trusted intake operator calls `ensure_prices` with a live authorization
-check and an acquisition callback for the approved parent. It reuses an
-existing private binding without fetching. A first-time release admits the
-complete authorized selection before publishing the name. It never changes
-an existing or revoked binding. No historical source is opened by Discovery.
-The 0600 control is local to this isolated workspace. Revocations and
-expiry must be reflected there by its owner. There is no sync to a former
-installation. Only an approved archive is eligible for this intake.
-
-The normal command is `prajna-discovery etf --workspace ROOT run --dataset
-NAME --strategy PACKAGE --run NEW_NAME`. Preview is optional. Use both
-score bounds for a smaller scoring window. Use a matching package and
-`--symbols` for a smaller basket. Resume and compare read sealed reports.
-Explicit input verification also reads the bounded facts. Calendar changes
-require separate comparisons. Historical price exploration cannot establish
-point-in-time availability, dividend coverage or Shadow eligibility.
-
-Annual intake reports both binary turnover flags and decimal checks. The
-stock projection rounds decimal turnover half up to cents, stored in
-ten-thousandths. The source remains unchanged. Unexplained gaps, delisting dates, and estimated
-first bars are not proof of trading status or eligibility.
+Use [stock_year](../../src/prajna/data/stock_year.py) for annual intake
+and [stock_month](../../src/prajna/data/stock_month.py) for publication
+and scoped selection. A stable month has one file with daily row groups.
+Prepare missing exact projections under the intake permit before a smaller
+pool reads them. Reuse unchanged slices. Keep the original and round
+decimal turnover half up to cents, stored in ten-thousandths. Missing
+prices and estimated listing dates cannot establish trading eligibility.
 
 Quark stock projections round positive share counts to the nearest hundred
 (half up). A rounded zero does not imply suspension. Standalone shards
@@ -225,31 +163,6 @@ two separately approved checks bound to the original bar.
 
 Quarantine unresolved annual keys. Preserve originals. The TDX cross-check
 never substitutes a price or volume into the Quark series.
-
-On first use the trusted source can stage an active 0600 control at
-`.prajna/price-windows/NAME.json` with an approved origin and no snapshot,
-and its canonical observation array as `NAME.observations` (private,
-bounded by the existing 32 MiB packet limit). The first direct run binds
-that authorized parent, using the same ensure_prices function. The source
-owns staging and may take it offline after binding. No strategy can issue
-rights. Larger deliveries must be prepared through the trusted callback.
-Preview requires a prepared name. Subsequent repricing does not access
-staging. The source owner must serialize control changes with the lake
-writer and update expiry/revocation. Ordinary renewals preserve identity.
-Anonymous workspaces cannot select an independent root by environment
-override. Non-editable wheel setup still requires matching offline DuckDB
-extensions provisioned by the environment owner.
-
-Original publication time is unknown for these archive sources. New
-admissions use NULL for this value. Delivery build time is recorded
-separately. Approval never establishes point-in-time eligibility.
-
-The independent launch environment pins `PRAJNA_DATA_BACKEND=ducklake`.
-This prevents legacy dispatch even if the control directory, saved reports
-and catalog are all missing. The binding and direct root checks still
-apply. First initialization accepts only a new or empty owner-private
-directory. A missing offline extension before attach leaves it retryable.
-Do not use an existing research workspace for the independent environment.
 
 ### Tracked observations and year close
 
@@ -291,8 +204,7 @@ Parquet reads to the selected groups, filters notices by their time of
 publication and checks actual receipt and admission in forward mode.
 Terms are observations, including any later corrections. The research
 caller chooses decision times. Accounting and order rules belong to the
-existing research executor. The named price-only CLI remains unchanged.
-
+Engine applies the economic rules.
 
 The DuckLake stock_terms index is append-only and belongs to the Data
 snapshot. The workspace binding carries its digest and snapshot number.
@@ -320,23 +232,12 @@ and exact objects, update their source metadata in the same transaction
 as changed objects. Revalidate physical identity and permissions. Bounded
 projections never expand to new dates during a source update.
 
-Install the daily extra and provision matching offline DuckDB extensions
-for the independent database environment. Base commands do not require
-DuckDB. A request needing it in a base-only installation fails explicitly.
-V1 specification fingerprints and default ETF selection remain unchanged.
-The new candidate's strategies.py content changes the V1 runtime identity.
-Keep historic receipts with their original installation.
+### Daily TDX observations
 
-
-### Daily TDX observations in the independent catalog
-
-Use the trusted intake only. The existing acquisition adapter archives one
-g4day response by date. Its legacy single-instrument selection does not grant
-market-wide rights. The common binary decoder accepts the Beijing file only
-for explicit inventory. Exchange-qualified codes distinguish Shenzhen
-000001 from the Shanghai composite. Shanghai 999999 and Shenzhen 399300
-must match their selected index observations, not add duplicate instruments.
-Index volumes retain provider counts and do not represent tradable shares.
+The trusted caller supplies a verified g4day packet. Access to a subset
+does not confer whole-packet rights. Exchange-qualified codes distinguish
+Shenzhen 000001 from the Shanghai composite. Resolve index aliases before
+selecting instruments. Index volumes retain provider counts.
 
 `tdx_daily.publish_day` takes a verified trading date, its previous open
 session, a dated active A-share universe, optional funds and indices, and
@@ -351,13 +252,6 @@ to cents. No inferred publication time, forward filling or lot rounding.
 Zero blocks, incomplete bars and inconsistent amounts stay out of the
 price projection. The status alone does not prove suspension.
 
-Use `bind_stocks` with an explicit mapping of dates to packet digests
-for a contiguous TDX suffix or a TDX-only series. The system prepares
-missing exact stocks once under separate whole-packet permission before
-granting a name. A price-only observation with no approved terms uses
-`terms=None` and only admits `prices` for a named Development day.
-Trading research needs verified status, price bands and sufficient
-warmup. Publication and approval clocks stay distinct from the personal
-dated-after-close assumption. Old names remain pinned to their original
-version and require current permission. No runtime scan of the raw ZIP
-or an automatic switch of source when a requested row is absent.
+Use [maintenance](../../src/prajna/data/maintenance.py) to prepare local
+coverage. Keep sources distinct. Do not fill a missing row from another
+provider. A quote does not establish trading status or permission to trade.
