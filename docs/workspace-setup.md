@@ -16,7 +16,11 @@ For a pinned V2 installation, keep its original environment and use the
    SQLite Scanner extensions for DuckDB 2.0.1 on the host. The lake loads
    them locally with automatic installation disabled. The help screen
    alone cannot verify them. See the [installation tests](../tests/README.md).
-3. Use an approved study with a declared strategy or research settings,
+3. ETF strategy execution and stock decisions driven by a fixed factor
+   require native macOS sandbox support. Running inside another sandbox
+   can prevent worker startup. Stop if isolation is unavailable. A successful
+   help command or built-in stock Discovery run does not test this boundary.
+4. Use an approved study with a declared strategy or research settings,
    an admitted date range, symbols and warm-up. The workspace must already
    have the named window or its approved local intake plan and inputs.
    Installing the package does not supply market data or contact a provider.
@@ -25,7 +29,7 @@ For a pinned V2 installation, keep its original environment and use the
 |---|---|
 | `PRAJNA_DATA_DIR` | Existing, private, owner-controlled directory. Export this variable for the command. It holds `owner.sqlite` for scope, usage and revocation records. |
 | `STOCK` or `ETF` | Prepared stock or ETF workspace. Pass exactly one with its matching option. |
-| `STOCK_ACCOUNT` or `ETF_ACCOUNT` | Separate output path for the study. A first named run can create the private account directory under an existing parent. A returning user selects the same root containing `state.sqlite`. |
+| `STOCK_ACCOUNT` or `ETF_ACCOUNT` | Separate output path for the study. For a first named run, choose an unused path under an existing parent. Let the command create the account directory. A pre-created empty directory lacks the required database. A returning user selects the same root containing `state.sqlite`. |
 
 Use direct absolute paths without symlinks. Keep the account outside the
 workspace and the trusted directory. Neither may be nested under the account.
@@ -54,7 +58,10 @@ prajna-discovery --root "$ETF_ACCOUNT" audit history-a --etf-workspace "$ETF"
 - **Reuse a window.** Keep the study name and supply the same variant
   options for later views. Within Discovery, `--start` and `--end` select
   admitted sessions, `--symbols` selects a subset, and `--period` must fit
-  the approved warm-up. The input still needs enough history for the strategy.
+  the approved warm-up. For an ETF strategy, the data requirement must
+  explicitly allow a smaller pool (`allow_subset`). Keep the required
+  strategy history and at least two study sessions after warm-up within
+  the package's date range.
   Reuse admitted versions without downloading or packaging them again.
 - **Compare factors.** Use `compare` on a Development workspace. By default
   it uses saved definitions or starts with momentum and reversal. It reads
@@ -67,8 +74,14 @@ prajna-discovery --root "$ETF_ACCOUNT" audit history-a --etf-workspace "$ETF"
 - **Investigate a refusal.** Check the selected executable, root, study,
   workspace type and current scope. If a delivery or declaration is missing,
   stop and check the original intake. Do not create a new owner directory
-  to bypass the failure. Restore account and owner records under their
-  respective recovery procedures. Restoring an account cannot reset usage.
+  to bypass the failure. Restoring an account cannot reset usage.
+
+### Backup scope
+
+The `backup` and `restore` operations cover the data lake only. Preserve
+`state.sqlite` and the trusted `owner.sqlite` separately. For active WAL
+databases use SQLite online backup. Copying only the database file can
+omit committed changes still in the write-ahead log.
 
 ## Existing installations
 

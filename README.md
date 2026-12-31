@@ -16,7 +16,7 @@ uv sync --locked --no-editable --python 3.12
 prajna-discovery --help
 ```
 
-Installation provides the program. Research also needs local DuckDB extensions, a trusted directory, a declared study and admitted Development data. See [workspace prerequisites](docs/workspace-setup.md#single-package-workspace) before first use. If your workspace is already prepared, start below.
+Installation provides the program. Research also needs local DuckDB extensions, a trusted directory, a declared study and admitted Development data. ETF strategy packages and stock runs driven by a fixed factor also require working native macOS isolation. See [workspace prerequisites](docs/workspace-setup.md#single-package-workspace) before first use. If your workspace is already prepared, start below.
 
 ## Run a named study
 

@@ -16,7 +16,7 @@ uv sync --locked --no-editable --python 3.12
 prajna-discovery --help
 ```
 
-安装只提供程序。研究还需要本机的 DuckDB 扩展、受信目录、已有研究定义及获准的 Development 数据。首次使用先看[准备条件和目录说明](docs/workspace-setup.md#single-package-workspace)。已有配置的用户可直接运行。
+安装只提供程序。研究还需要本机的 DuckDB 扩展、受信目录、已有研究定义及获准的 Development 数据。执行 ETF 策略包或用固定因子驱动股票策略，还需可用的 macOS 原生隔离。首次使用先看[准备条件和目录说明](docs/workspace-setup.md#single-package-workspace)。已有配置的用户可直接运行。
 
 ## 按名运行研究
 
