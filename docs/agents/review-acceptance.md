@@ -26,7 +26,7 @@ Use the [current routing rules](ci.md) for documentation and Draft feedback.
 Require all six checks for product acceptance, independent review and native
 approvals. Apply `ci:full` to trigger full coverage on a Draft or documentation
 change. Verify the latest merge tree, run and attempt, full base and macOS
-results and both ML4T extra modules. Never reuse a cancelled run or count a
+results and the retained ML4T research extra module. Never reuse a cancelled run or count a
 skipped job as executed. Stage and overall reviews require full coverage.
 
 | Risk | Impact | Review focus |

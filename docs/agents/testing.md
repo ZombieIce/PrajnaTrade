@@ -68,8 +68,10 @@ cross-cut/missing-session labels), and `tests/test_discovery_workspace.py`
 invariance, marked `isolation`). `tests/test_ml4t_research_extra.py` cleanly skips
 without optional dependencies and constructs a native ML4T DataFeed when
 `.[ml4t]` is installed. The [full workflow](../../.github/workflows/tests.yml) runs the retained research extra
-with `scripts/ci.py ml4t --extras-only` via the test shell with `.[test,ml4t]`; the existing base and macOS isolation
-jobs cover the no-extra and real-kernel boundaries respectively.
+with `scripts/ci.py ml4t --extras-only` via the test shell with `.[test,ml4t,daily]`.
+The base Ubuntu job uses `.[test,daily]`; both Ubuntu jobs prepare and load
+the daily extensions before testing. The base and macOS isolation jobs cover
+the boundary without ML4T and the real-kernel boundary respectively.
 
 For #220, `tests/test_workspace_setup.py` installs a synthetic offline wheel
 with the project's console entry points. Check that `prajna-discovery runs`
