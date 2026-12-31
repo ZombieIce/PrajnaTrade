@@ -63,7 +63,9 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install package and test dependencies
-        run: python -m pip install -e ".[test]"
+        run: |
+          python -m pip install -e ".[test,daily]"
+          python -I scripts/ci_daily.py
       - name: Run fast test suite
         env:
           CI_BASE: ${{ github.event_name == 'push' && github.event.before || github.event.pull_request.base.sha }}
@@ -85,7 +87,9 @@ jobs:
     steps:
       - *checkout
       - *cached_python
-      - run: python -m pip install -e ".[test,ml4t]"
+      - run: |
+          python -m pip install -e ".[test,ml4t,daily]"
+          python -I scripts/ci_daily.py
       - run: python -I scripts/ci.py ml4t --extras-only
 
   mac_plan:
@@ -117,7 +121,7 @@ jobs:
         name: Install isolation dependencies
         shell: bash
         run: |
-          if ! python -m pip install --no-cache-dir -e '.[test]' >/dev/null 2>&1; then
+          if ! python -m pip install --no-cache-dir -e '.[test,daily]' >/dev/null 2>&1; then
             echo 'Isolation installation failed.'; exit 1
           fi
       - name: Select once and collect or run the original lane

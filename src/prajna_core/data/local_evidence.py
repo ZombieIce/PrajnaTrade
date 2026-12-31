@@ -6,7 +6,15 @@ from pathlib import Path
 
 from prajna_core.workspace.storage import open_existing_directory
 
+PRICE_FIELDS = ("etf_open", "etf_close", "suspended")
 _LIMIT = 32 * 1024 * 1024
+
+
+def price_version(window):
+    """Renewal changes current access, not the identity of an admitted price window."""
+    from prajna_core.contracts.schema import digest
+
+    return digest(dict(window, expires=None))
 
 
 def require_external_original(path: Path) -> None:
@@ -46,3 +54,14 @@ def read_local_packet(path: Path, label: str, *, limit: int = _LIMIT) -> bytes:
         return read_local_packet_at(parent, path.name, label, limit=limit)
     finally:
         os.close(parent)
+
+
+def daily_database_error(error=ValueError):
+    """Keep DuckDB optional for commands that do not read a daily lake."""
+    try:
+        from duckdb import Error
+    except ModuleNotFoundError as exc:
+        if exc.name != "duckdb":
+            raise
+        raise error("This data root requires the prajnatrade[daily] installation.") from None
+    return Error

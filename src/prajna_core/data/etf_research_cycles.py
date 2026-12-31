@@ -14,7 +14,12 @@ from prajna_core.data.daily_cycles import (
     protected_sessions,
 )
 from prajna_core.data.etf_basket_windows import inherited_sessions
-from prajna_core.data.etf_events import session_issue, share_events
+from prajna_core.data.etf_events import (
+    _DISCOVERY_FIELDS,
+    _session_state,
+    native_etf_coverage,
+    share_events,
+)
 from prajna_core.data.etf_research_builds import (
     authorize_research_access,
     check_legacy_research_grant,
@@ -49,10 +54,6 @@ from prajna_core.workspace.setup import (
 
 NATIVE_CYCLE = "native_etf_daily_cycle_v1"
 _PROJECTION = "native_etf_discovery_reference_v1"
-_DISCOVERY_FIELDS = {"etf_close", "etf_open", "suspended"}
-_FLAGS = {digest({"value": value, "unit": "flag"}): value for value in (False, True)}
-
-
 def _check_name(name):
     if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name):
         raise ResearchBuildError("Expected a lower-case ETF cycle name")
@@ -90,16 +91,6 @@ def _protect_new(data_root, schedule, native, legacy):
         protect_legacy_replay(data_root, legacy, schedule["validation"])
     except CycleProtectionError:
         raise CycleProtectionError("ETF cycle request overlaps protected sessions") from None
-
-
-def _session_state(cells, event, has_previous):
-    # Use only previously admitted flag fingerprints; do not open partitions,
-    # infer a value from an absent status or count a mark as a price field.
-    issue = session_issue(
-        has_open="etf_open" in cells, has_close="etf_close" in cells,
-        suspended=_FLAGS.get(cells.get("suspended")), has_previous=has_previous, event=event,
-    )
-    return issue, issue in (None, "confirmed_halt", "missing_open")
 
 
 def _require_boundary_source(access, auth, records, *, reopening=False):
@@ -362,31 +353,6 @@ def native_etf_planning_evidence(admitted, symbols, data_kind, *, uses_marks=Tru
         return found, issues
 
     return evidence
-
-
-def native_etf_coverage(selected, admitted, days, data_kind):
-    """Only count already admitted fields. This is not a claim of tradability."""
-    present = {s: {f: {} for f in selected["fields"]} for s in selected["symbols"]}
-    for row in admitted:
-        present[row["symbol"]][row["field"]][row["session"]] = row["value_sha256"]
-    terms = share_events(selected["symbols"], days, data_kind=data_kind)
-    events = {(e["symbol"], e["effective_date"]): e for e in terms}
-    totals = {}
-    for symbol, fields in present.items():
-        complete = set.intersection(*(set(by_day) for by_day in fields.values()))
-        totals[symbol] = {
-            "first_session": min(complete, default=None), "last_session": max(complete, default=None),
-            "sessions": len(days), "complete_sessions": len(complete),
-            "missing_fields": {field: len(days) - len(found) for field, found in fields.items()},
-        }
-        if fields.keys() == _DISCOVERY_FIELDS:
-            has_previous = False
-            for day in days:
-                cells = {f: values[day] for f, values in fields.items() if day in values}
-                issue, has_previous = _session_state(cells, events.get((symbol, day)), has_previous)
-                if issue:
-                    totals[symbol].setdefault("session_issues", []).append({"session": day, "reason": issue})
-    return totals
 
 
 def _projection_plan(access, authorization, schedule, *, coverage=None):

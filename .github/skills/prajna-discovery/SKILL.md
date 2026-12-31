@@ -86,9 +86,8 @@ completed counts separately; use the new exact run name on a retry.
    plugin execution: `run_discovery` cannot spawn a `RestrictedRunner` worker.
    If the host cannot provide both isolation boundaries, stop.
 3. **Explore with ML4T.** Use native `ml4t-strategy-workflow` and the relevant
-   installed `ml4t-*` skills for methodology. Preserve existing Discovery
-   replays using `ML4TBacktestAdapter`. Avoid new dependencies on this adapter
-   pending its planned retirement under [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414).
+   installed `ml4t-*` skills for methodology. Use
+   `ML4TResearchAdapter.ml4t_prices()` with the authorized `dev_calendar`.
    ML4T results are Discovery evidence, not A-share execution evidence.
 4. **Precheck A-share rules before submission.** Use
    `PrajnaTradeAShareAdapter(decision).run(..., partition_name="discovery")`

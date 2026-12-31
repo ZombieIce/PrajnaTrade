@@ -67,7 +67,7 @@ cross-cut/missing-session labels), and `tests/test_discovery_workspace.py`
 (fail-closed launcher plus real macOS permission matrix and isolated-output
 invariance, marked `isolation`). `tests/test_ml4t_research_extra.py` cleanly skips
 without optional dependencies and constructs a native ML4T DataFeed when
-`.[ml4t]` is installed. The [full workflow](../../.github/workflows/tests.yml) runs both extra modules
+`.[ml4t]` is installed. The [full workflow](../../.github/workflows/tests.yml) runs the retained research extra
 with `scripts/ci.py ml4t --extras-only` via the test shell with `.[test,ml4t]`; the existing base and macOS isolation
 jobs cover the no-extra and real-kernel boundaries respectively.
 
@@ -204,15 +204,9 @@ commands do not use the checkout's `PYTHONPATH`.
 ## V2 decision runtimes (#166)
 
 `tests/test_v2_decision_runtime.py` checks the pure reducer against frozen V1
-transitions, A-share monthly recovery at the actual next open, and unsupported
-ML4T intents without optional dependencies. Its `isolation` case runs the
-same demo package through both decision interfaces in the macOS sandbox.
-`tests/test_ml4t_decision_runtime_extra.py` requires `[ml4t]`; it reconciles
-synthetic #152 smoke 1 (daily `cn_etf` rebalance) by basket, ordered fills, and
-daily ledgers. A whole-lot variant also compares the ordered lot legs; the
-original fractional receipt has no per-leg submission tape. A gap-open
-control distinguishes the next open from either close, and a missing-session
-control prohibits late execution.
+transitions and A-share monthly recovery at the actual next open. Its
+`isolation` case runs the demo package through the native decision interface
+in the macOS sandbox.
 
 ## V2 trusted governance (#165)
 

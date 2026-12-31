@@ -290,13 +290,13 @@ def make_strategy(
     if family == "equal_weight":
         return equal_weight_buy_and_hold
     if family == "momentum":
-        return _momentum_strategy(
+        return momentum_strategy(
             int(params["lookback"]),
             int(params["top_k"]),
             bool(params["cash_if_negative"]),
         )
     if family == "trend_filter":
-        return _trend_filter_strategy(int(params["lookback"]))
+        return trend_filter_strategy(int(params["lookback"]))
     if family == "inverse_volatility":
         return _inverse_volatility_strategy(int(params["lookback"]))
     raise ValueError(f"Unsupported strategy family: {family!r}.")
@@ -340,45 +340,45 @@ def _integer_parameter(
     return raw
 
 
-def _cash() -> dict[str, float]:
-    return {**{symbol: 0.0 for symbol in ETF_SYMBOLS}, CASH: 1.0}
+def _cash(symbols=ETF_SYMBOLS) -> dict[str, float]:
+    return {**{symbol: 0.0 for symbol in symbols}, CASH: 1.0}
 
 
-def _momentum_strategy(lookback: int, top_k: int, cash_if_negative: bool) -> Strategy:
+def momentum_strategy(lookback: int, top_k: int, cash_if_negative: bool, *, symbols=ETF_SYMBOLS) -> Strategy:
     def strategy(history: pd.DataFrame, state: Mapping[str, object]):
         scores: list[tuple[str, float]] = []
-        for symbol in ETF_SYMBOLS:
+        for symbol in symbols:
             closes = _recent_closes(history, symbol)
             if len(closes) <= lookback:
                 continue
             score = float(closes.iloc[-1] / closes.iloc[-lookback - 1] - 1.0)
             scores.append((symbol, score))
         if not scores:
-            return _cash()
+            return _cash(symbols)
         selected = sorted(scores, key=lambda item: (-item[1], item[0]))[:top_k]
         if cash_if_negative and all(score <= 0 for _, score in selected):
-            return _cash()
+            return _cash(symbols)
         weight = 1.0 / len(selected)
         return {
-            **{symbol: weight if symbol in {item[0] for item in selected} else 0.0 for symbol in ETF_SYMBOLS},
+            **{symbol: weight if symbol in {item[0] for item in selected} else 0.0 for symbol in symbols},
             CASH: 0.0,
         }
 
     return strategy
 
 
-def _trend_filter_strategy(lookback: int) -> Strategy:
+def trend_filter_strategy(lookback: int, *, symbols=ETF_SYMBOLS) -> Strategy:
     def strategy(history: pd.DataFrame, state: Mapping[str, object]):
         eligible = []
-        for symbol in ETF_SYMBOLS:
+        for symbol in symbols:
             closes = _recent_closes(history, symbol)
             if len(closes) >= lookback and closes.iloc[-1] > float(closes.iloc[-lookback:].mean()):
                 eligible.append(symbol)
         if not eligible:
-            return _cash()
+            return _cash(symbols)
         weight = 1.0 / len(eligible)
         return {
-            **{symbol: weight if symbol in eligible else 0.0 for symbol in ETF_SYMBOLS},
+            **{symbol: weight if symbol in eligible else 0.0 for symbol in symbols},
             CASH: 0.0,
         }
 

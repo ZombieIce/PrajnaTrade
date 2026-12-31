@@ -43,15 +43,23 @@ def _request(port, timeout, entry):
 def collect(port, timeout, entry, paused, attempt):
     """No redirects, proxies, authentication, arbitrary host, shell or collector imports."""
     source = entry["source"]
-    if not port or source in paused:
-        attempt.update(status="paused", reason="source_paused" if port else "collector_disabled")
+    if not port:
+        attempt.update(status="paused", reason="collector_disabled")
+        return None
+    return bounded_request(lambda: _request(port, timeout, entry), source, timeout, paused, attempt)
+
+
+def bounded_request(request, source, timeout, paused, attempt):
+    """One source per attempt. Explicitly resume after rate limiting."""
+    if source in paused:
+        attempt.update(status="paused", reason="source_paused")
         return None
     delays = []
     attempt["backoff_seconds"] = delays
     for delay in (0.1, 0.2, None):
         started = time.monotonic()
         try:
-            status, raw = _request(port, timeout, entry)
+            status, raw = request()
             if status == 200:
                 return raw
             if status == 429:
@@ -61,6 +69,8 @@ def collect(port, timeout, entry, paused, attempt):
             if status not in (408, 500, 502, 503, 504):
                 raise PackRejected(f"Unexpected collector status {status}")
             failure = f"http_{status}"
+        except PermissionError:
+            raise
         except (OSError, RemoteDisconnected) as exc:
             elapsed = time.monotonic() - started
             failure = (

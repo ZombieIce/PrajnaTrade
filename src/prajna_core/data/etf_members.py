@@ -1,9 +1,7 @@
 """Private ETF member objects. Only a committed handoff pins their indexes."""
-import fcntl
 import io
 import json
 import os
-import sys
 from collections import defaultdict
 from functools import partial
 from hashlib import sha256
@@ -14,7 +12,11 @@ import pyarrow.parquet as pq
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text
 from prajna_core.data.daily_package import package_instant
-from prajna_core.data.market_objects import file_identity, read_pinned_market_object
+from prajna_core.data.market_objects import (
+    disable_readahead,
+    file_identity,
+    read_pinned_market_object,
+)
 from prajna_core.data.market_versions import (
     MarketObjectIntegrityError,
     market_lake,
@@ -235,16 +237,6 @@ def _ranges(locations, requested):
         yield batch
 
 
-def _disable_readahead(fd):
-    if sys.platform == "darwin":
-        # Darwin sys/fcntl.h defines F_RDAHEAD even when Python omits it.
-        fcntl.fcntl(fd, getattr(fcntl, "F_RDAHEAD", 45), 0)
-    elif hasattr(os, "posix_fadvise"):
-        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
-    else:
-        raise ValueError("Cannot disable ETF member read-ahead")
-
-
 def _read_member(data, report, symbol, requested, check, *, bindings=None):
     """Only called with the frozen view's admitted cell map."""
     check()
@@ -287,7 +279,7 @@ def _read_columns(data, report, symbol, requested, check, *, bindings=None):
             if os.fstat(fd).st_ctime_ns != initial.st_ctime_ns or not os.path.samestat(initial, path.lstat()):
                 raise MarketObjectIntegrityError("Replaced ETF member")
 
-        _disable_readahead(fd)
+        disable_readahead(fd)
         check()
         current()
         footer = os.pread(fd, index["size"] - index["footer"], index["footer"])

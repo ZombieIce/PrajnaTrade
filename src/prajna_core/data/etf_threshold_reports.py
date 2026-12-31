@@ -7,11 +7,9 @@ from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import canonical_json, sha256_text
 from prajna_core.data.etf_threshold_model import L3_OPEN
 from prajna_core.data.local_evidence import read_local_packet
-from prajna_core.data.market_storage import validate_market_roots
 from prajna_core.registry.threshold import THRESHOLDS
 from prajna_core.workspace.storage import validate_private_directory
 from prajna_core.workspace.upgrade import safe_directory
@@ -33,6 +31,7 @@ def operator_trial_path(roots, cycle_id, run, *, portfolio, personal_scope=None)
     """Resolve an exact, owner-bound trial without enumerating generic runs."""
     if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", run):
         raise ValueError("Use a distinct lower-case ETF trial name")
+    from prajna_core.data.market_storage import validate_market_roots
     validate_market_roots(roots)
     metadata = roots.state_path.parent
     cycle_id = sha256_text(cycle_id, "ETF cycle")
@@ -63,6 +62,7 @@ def seal(path, report, binding, checkpoint):
 
 def seal_trial(path, report, binding, checkpoint, *, schema):
     """Shared atomic storage; callers validate their own report schema."""
+    from prajna_core.adapters import legacy_v1
     text = canonical_json(report) + "\n"
     raw = text.encode("ascii")
     if len(raw) > _LIMIT:

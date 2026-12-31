@@ -79,22 +79,22 @@ probes. Unmapped changes get those core probes. File names alone cannot
 establish marker or optional dependency ownership. CI changes include
 selector and native scheduling tests. Skill inventory changes require full
 coverage even on Draft. Main Ready product PRs and forced runs
-keep all six public results. The base Ubuntu job runs all non-isolation
-tests without the optional stack. The existing ML4T check installs
-`.[test,ml4t]` separately and uses `scripts/ci.py ml4t --extras-only` for
-both extra modules. Check the two modules and their exact IDs, rather
-than expecting a second run of the base suite. Editable and wheel imports
+keep all six public results. The base Ubuntu job installs `.[test,daily]` and runs all non-isolation
+tests. The existing ML4T check installs `.[test,ml4t,daily]` separately and
+uses `scripts/ci.py ml4t --extras-only` for the retained research module. Both
+prepare and load the daily extensions with `scripts/ci_daily.py` before testing.
+Check the module and its exact IDs, not a second run of the base suite. Editable and wheel imports
 run in fresh environments outside the checkout. Ruff checks the repository.
 
 * Require a nonempty report, successful process exit (including teardown),
-  real Discovery isolation, base boundary checks and both ML4T extra modules on
+  real Discovery isolation, base boundary checks and the ML4T research extra on
   their respective lanes. Distinguish explicitly listed platform/optional skips
   from passed IDs. For every eligible plan (also during shadow full), independently
   collect the mapped files with the lane marker and no `PYTEST_ADDOPTS`. Require
   each assigned module to collect tests on the right lane(s), then reconcile
   exact IDs against JUnit, including counts and duplicates. Check
   `mapped_ids_sha256`, pass digest and skips separately: a skip is never a pass.
-  Allow the two known ML4T extra collection skips only for a missing optional
+  Allow the known ML4T research collection skip only for a missing optional
   stack on base/macOS. On Linux fast and ML4T, only two native macOS cases can
   report `pytest.skip`: the registry bootstrap simulation and the Python factor
   dependency-closure/payload guard. Require each exact ID and reason, not a
@@ -159,8 +159,8 @@ run and attempt before accepting evidence. Ordering is not guaranteed.
 A cancelled or incomplete run cannot supply checks for the replacement.
 
 For recovery rerun **all jobs** on the current candidate. Require the plan,
-six existing public results, complete base and native coverage and both
-ML4T modules on the same attempt. A failed-jobs-only rerun, a Draft subset
+six existing public results, complete base and native coverage and the
+ML4T research module on the same attempt. A failed-jobs-only rerun, a Draft subset
 or stale shard receipts cannot establish full coverage. Review the actual
 main regression separately.
 
@@ -180,7 +180,7 @@ All three pytest probes emit `skip_details`, one [type, reason category] pair
 per `skipped` ID in the same order, including unmapped full runs. Never log
 the raw JUnit skip message, text, arbitrary type or path in the receipt.
 Only the exact public IDs in the lane inventory may appear as skipped:
-the two missing-ML4T collection entries on base/macOS, and on Linux the
+the missing-ML4T research collection entry on base/macOS, and on Linux the
 two native-only cases, four explicit container tests and four fixed legacy
 ETF parameter combinations. The non-isolation fast and ML4T lanes also
 check the eleven fixed synthetic cases in `test_v2_shared_pinned_sdk.py`

@@ -27,7 +27,7 @@ COLLECT = ("-m", "isolation", "--collect-only", "-q")
 RUN = ("-m", "isolation", "-n", "auto", "--maxprocesses=4", "--dist", "worksteal", "-q", "--durations=25")
 HEX = re.compile("[0-9a-f]{64}")
 PUBLIC_ITEM = re.compile(r"tests/(?:[a-z_0-9]+/)*test_[a-z_0-9]+\.py(?:::[A-Za-z_][A-Za-z_0-9]*)+")
-COLLECTION_SKIP_FILES = {"tests/test_ml4t_research_extra.py", "tests/test_ml4t_decision_runtime_extra.py"}
+COLLECTION_SKIP_FILES = {"tests/test_ml4t_research_extra.py"}
 HOSTED_INSTALL = "pip-no-cache-v1"
 HOSTED_CLAIM = "hosted-macos-unverified"
 LOCAL_ENGINE = "local-engine"

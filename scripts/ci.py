@@ -38,7 +38,7 @@ GROUPS = {
     "always": """
         ci_plan import_boundaries discovery_workspace v2_data_contracts
         v2_decision_contracts v2_strategy_contracts v2_shadow_contracts
-        ml4t_research ml4t_research_extra ml4t_decision_runtime_extra
+        ml4t_research ml4t_research_extra
     """,
     "acquisition": "v2_minimal_etf v2_acquire_daily v2_etf_handoff v2_standard_plan v2_standard_coordination",
     "sources": """
@@ -316,7 +316,7 @@ MAC_ONLY = {"v2_observed_validation", "v2_replay_worker", "v2_shadow_update"}
 MIXED = {"discovery_workspace", "v2_acquire_daily", "v2_decision_runtime", "v2_discovery_scan",
          "v2_formal_validation", "v2_python_factor", "v2_shadow_account",
          "v2_strategy_registry", "workspace_setup"}
-EXTRAS = {"ml4t_research_extra", "ml4t_decision_runtime_extra"}
+EXTRAS = {"ml4t_research_extra"}
 LINUX_SKIPS = {
     ("tests.test_v2_strategy_registry::test_sandbox_install_failure_never_imports_package",
      "macOS bootstrap failure simulation"),
@@ -1010,7 +1010,7 @@ def run_tests(lane, decision):
         verify_mapped_cases(lane, scope, cases, subset=bool(paths))
     # A green job must exercise its distinguishing boundary, even on small PRs.
     required = {"fast": {"test_import_boundaries"}, "mac": {"test_discovery_workspace"},
-                "ml4t": {"test_ml4t_research_extra", "test_ml4t_decision_runtime_extra"}}[lane]
+                "ml4t": {"test_ml4t_research_extra"}}[lane]
     modules = {name.split("::")[0].split(".")[-1] for name in passing}
     if not required <= modules or any(name.split("::")[0].split(".")[-1] in required
                                       for name in skipped):

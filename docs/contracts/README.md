@@ -40,7 +40,7 @@ original keys and identity rules.
 | `DataSnapshot` / `DevDataProjection` | `Shared Data Lake` → `Governance` / `ML4T Research Adapter` | Trusted `DataSnapshot` binds immutable `local_data.py` `build_id`, `snapshot_id`, trading calendar, `as_of`, and **single-cut 70/30** `split_descriptor` (`development` vs `trailing` hashes/dates — never chained atop 60/20/20; `split_identity := digest(split_descriptor)`). Materialized `DevDataProjection` exposed to Discovery strips `build_id`, `trailing_hash`, and full-interval quality summaries, exposing only Dev-derived `dev_snapshot_id` / `dev_slice_digest`, Dev calendar/`dev_as_of`, Dev trading status & corporate actions (for A-share prechecks), and Dev-only quality metadata. |
 | `StrategyManifest` | `PrajnaStrategies/<id>/manifest.yaml` → `Strategy Registry` | Declares `strategy_id`, `market`, `data_requirements`, `warmup_sessions` / `history_requirements` (used by the trusted orchestrator to inject read-only cold-start prehistory into Validation and Shadow without direct `PrajnaData/` access), `benchmark`, `plugin_entrypoint`, parameter schema, `execution_policy` (whole-lot rules allowed for `cn_*` markets including `cn_etf`, rejected for `crypto_*`), and `schedule_policy`. |
 | `StrategyCodeIdentity` | `Strategy Registry` / `Discovery` → `Adapters` / `Governance` | Discovery-safe cross-engine strategy identity computed **purely from file bytes and AST without executing code**: `plugin_id + dependencies_hash` + normalized parameter digest. Unchanged across Discovery, Validation submission, and runtime adapters. |
-| `StrategyDecisionContract` | `Strategy Package` → `ML4T Adapter` / `PrajnaTrade Adapter` / `ML4T Live` | Pure JSON-serializable decision interface `decide(context, strategy_state, params) -> (DecisionIntent, next_strategy_state)` separating read-only platform `DecisionContext` from engine-persisted `strategy_state` (no instance attributes, no I/O, wall-clock reads, or unseeded randomness). `TargetAllocationIntent` round-trips V1 outputs (`None`, CASH weights, `purpose ∈ {monthly, risk_control, rebalance, initial}`, `cycle`, `fixed_amounts`, `purpose_orders`; no share quantities; Phase 6 extensible to `OrderIntent`). Rebalance anchor and monthly deferral share one pure reducer across adapters. Daily `(DecisionIntent, next_strategy_state)` matches across adapters under the same `StrategyCodeIdentity` for supported intents; fills and accounting follow each engine, with PrajnaTrade as sole A-share authority. |
+| `StrategyDecisionContract` | `Strategy Package` → `PrajnaTrade Adapter` | Pure JSON-serializable decision interface `decide(context, strategy_state, params) -> (DecisionIntent, next_strategy_state)` separating read-only platform `DecisionContext` from engine-persisted `strategy_state` (no instance attributes, no I/O, wall-clock reads, or unseeded randomness). `TargetAllocationIntent` round-trips V1 outputs (`None`, CASH weights, `purpose ∈ {monthly, risk_control, rebalance, initial}`, `cycle`, `fixed_amounts`, `purpose_orders`; no share quantities; Phase 6 extensible to `OrderIntent`). Rebalance anchor and monthly deferral share one pure reducer. PrajnaTrade handles A-share fills and accounting. ML4T retains its Development research projection. |
 | `CandidateDigest` | `Trusted Orchestrator` (frozen from Discovery submission) → `Formal Trailing Validation` | Frozen by the trusted orchestrator **before** Validation reads trailing data (`StrategyCodeIdentity`, runtime identity, execution/valuation/cost rules, `DataSnapshot`, and `split_identity`). `(CandidateDigest, split_identity)` is the reservation/idempotency key; actual quota deduction uses trusted `(direction_id, trailing_trading_sessions)` where `direction_id` is derived by the trusted orchestrator from operator-supplied `direction_key` at round open and `auto_validation_limit` (`K`) is an explicit positive integer supplied by the operator (no default, never read from `manifest.yaml`). Config-only edits yield a new `StrategyCodeIdentity` and `CandidateDigest`. Never exposed to Discovery before Validation. |
 | `ValidationReceipt` | `Formal Trailing Validation` → `Human Admission` | Immutable, trusted-only, content-addressed evidence binding the frozen `CandidateDigest`, split, quota reservation, scoring sessions, cold-start warmup sessions, provenance, and aggregate result. Only the associated `RedactedEvidenceSummary` can be submitted to human-review knowledge intake. |
 | `StrategyRelease` | `Governance` + `Human Admission` → `Strategy Manager` / `Shadow` | Frozen **only after** Validation receipt + Human Admission: separates the **immutable Release artifact** (`release_id`, `candidate_digest`, `validation_receipt_id`, `admission_record`, plus the receipt's governance-assigned `scope` / `data_kind`) from **mutable lifecycle events** (`approved_tracking`, `paused`, `retired`). External plugin loading, parameter normalization, and running stay inside the restricted execution identity. |
@@ -291,27 +291,9 @@ The published fixture is E0–E2 Recall only until the authorized KB writer ship
 
 Bind a loaded registry package with
 `PackageDecision(package, parameters, expected_identity=identity)` from
-`prajna_core.adapters.decision_runtime`. Both runtime adapters accept that
-callable and expose `decide(context, strategy_state, history=...)`. Only the
-restricted runner executes package code. Pass the same bound decision and
-authorized warmup rows to compare daily intents and plugin state independently
-of either engine's accounting.
-
-The [four-module target](../architecture/v2-overview.md#four-module-target)
-plans to retire the ML4T backtest adapter. The current contract below still
-applies to existing runs. ML4T research tools remain available.
-
-`prajna_core.adapters.ml4t_backtest.ML4TBacktestAdapter.run(prices, sessions=...)`
-uses `ML4TResearchAdapter.ml4t_prices()` and its projection's `dev_calendar` for
-Discovery. Supply a complete, cutoff-authorized raw daily OHLCV panel (one
-timezone-aware bar per asset and session); a missing session is an error,
-not permission to trade on a later open. The `[ml4t]` extra is needed only to
-run the engine. It sizes weights at the **signal close**, executes with
-`ExecutionMode.NEXT_BAR` and `ExecutionPrice.OPEN`, and marks at the close.
-Opening gaps can therefore change the allocation relative to PrajnaTrade,
-which sizes at the actual open. ML4T rejects `fixed_amounts`, `purpose_orders`
-and `monthly_deferral`; it does not model A-share suspension, corporate
-actions, or cost rules and is not a Validation or Shadow authority.
+`prajna_core.adapters.decision_runtime`. The native A-share adapter accepts
+that callable and exposes `decide(context, strategy_state, history=...)`.
+Only the restricted runner executes package code.
 
 `prajna_core.adapters.a_share.PrajnaTradeAShareAdapter.run(data, snapshot_id,
 partition_content_hash, partition_name=..., ...)` takes an authorized V1
