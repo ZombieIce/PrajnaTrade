@@ -235,7 +235,7 @@ as one capture. It remains part of the same preview/confirmed capture digest.
 There is no extra input flag, trusted real-source claim, or research grant.
 Real SDK responses, other source scopes and ordinary imports do not support
 this member. Existing captures without it keep the old format and behavior.
-See [the acceptance fixture builder](../../tests/test_v2_etf_field_evidence.py)
+See [the acceptance fixture builder](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/tests/test_v2_etf_field_evidence.py)
 for complete examples.
 
 - `schema` is `synthetic-etf-field-records-v1`. Each record refers to exactly

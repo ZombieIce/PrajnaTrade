@@ -13,8 +13,8 @@ Adapter/type work in `src/prajna_core/` depends on #151.
 The [#154 spec](https://github.com/ZombieIce/PrajnaTrade/issues/154) and parent
 spec pin [ADR 0004][adr4], the [V2 overview][v2], the [V2 contracts][contracts],
 and the [glossary][glossary] at `4d6ae72847411a8e7945649289df3c3304a24c1f`.
-The [runtime](../../src/prajnatrade/shadow.py),
-[scheduler](../../src/prajnatrade/shadow_schedule.py), and existing tests
+The [runtime](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/src/prajnatrade/shadow.py),
+[scheduler](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/src/prajnatrade/shadow_schedule.py), and existing tests
 were inspected at `9a11b44e84d0ab85ff6266bee32b7ba0408db5f6`.
 Upstream evidence is the official [`ml4t/live` v0.2.0 release
 commit][upstream] (`32aded14cd140f2b88536a5fcb38a9a726976030`), not a mutable
@@ -119,25 +119,25 @@ upstream internals to make its built-in results pass:
 
 Existing reference evidence (inspected; no new tests or upstream parity run):
 
-- [`test_shadow_cli.py`](../../tests/test_shadow_cli.py): next-open fills and
+- [`test_shadow_cli.py`](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/tests/test_shadow_cli.py): next-open fills and
   duplicate reruns, persistence cutoff and backfill, pre/post-commit
   interruption, tamper rejection, paused settlement without new signal.
-  [`test_shadow_schedule.py`](../../tests/test_shadow_schedule.py):
+  [`test_shadow_schedule.py`](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/tests/test_shadow_schedule.py):
   unavailable feed, deduped missed-deadline alert and feed scope mismatch.
-- [`test_shadow_feed_v3_valuation_cli.py`](../../tests/test_shadow_feed_v3_valuation_cli.py):
+- [`test_shadow_feed_v3_valuation_cli.py`](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/tests/test_shadow_feed_v3_valuation_cli.py):
   trusted resumed and full-day halt cases, carry-forward/action parity,
   fail-closed gaps and changed frozen inputs.
-  [`test_evidence_loop_cli.py`](../../tests/test_evidence_loop_cli.py):
+  [`test_evidence_loop_cli.py`](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/tests/test_evidence_loop_cli.py):
   per-version pause isolation and pause persistence failure.
-- [`test_open_lot_settlement_cli.py`](../../tests/test_open_lot_settlement_cli.py):
+- [`test_open_lot_settlement_cli.py`](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/tests/test_open_lot_settlement_cli.py):
   open sizing and no phantom sell buying power.
-  [`test_decision_timing_observations_cli.py`](../../tests/test_decision_timing_observations_cli.py)
-  and [`test_stateful_rebalance_cli.py`](../../tests/test_stateful_rebalance_cli.py):
+  [`test_decision_timing_observations_cli.py`](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/tests/test_decision_timing_observations_cli.py)
+  and [`test_stateful_rebalance_cli.py`](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/tests/test_stateful_rebalance_cli.py):
   late-data recovery, intra-month deferral/rollover, warmup/own account,
   restart, and zero-trade or incomplete rebalance anchors.
 - [#74 public-CLI synthetic golden](../acceptance/issue-74-synthetic.md),
-  [`test_stock_income_cli.py`](../../tests/test_stock_income_cli.py), and
-  [`test_issue124_stock_golden_cli.py`](../../tests/test_issue124_stock_golden_cli.py):
+  [`test_stock_income_cli.py`](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/tests/test_stock_income_cli.py), and
+  [`test_issue124_stock_golden_cli.py`](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/tests/test_issue124_stock_golden_cli.py):
   integration and stock-income flow, dividend, and disposal-tax oracles.
   These establish reference cases, not the V2 physical isolation,
   `ShadowResult` implementation, or real-stock feed capability.

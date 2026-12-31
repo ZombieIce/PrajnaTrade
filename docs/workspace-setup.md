@@ -132,7 +132,7 @@ managed retro registration is retained. In the preview, `discovery.current`
 identifies the pinned Skill and `discovery.target` the intended one. Older pins
 may still have `prajna-research`; verify/repair follow that pin, not the latest
 checkout. Upgrade replaces that route with `prajna-discovery`. The frozen V1
-`prajnatrade-research` remains in the checkout for [legacy use](legacy-v1-cli.md)
+`prajnatrade-research` remains in the checkout for legacy use (`bcc2c87:docs/legacy-v1-cli.md`)
 only. The `remove` list contains only exact setup-managed relative links for
 these two old names. Review `discovery.preserved_custom_links` separately; setup
 never overwrites those user registrations. A collision at a new V2 destination
@@ -290,7 +290,7 @@ not be counted as passed from inside a nested agent sandbox.
 
 ### Local ETF layout compatibility
 
-On the [supported platform](../native/layout430/README.md), the normal locked
+On the [supported platform](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/native/layout430/README.md), the normal locked
 workspace installation includes the native writer. Check the target Python
 before activation. Preserve the previous checkout, environment and setup
 snapshot. The recorded repository must contain both target revisions.

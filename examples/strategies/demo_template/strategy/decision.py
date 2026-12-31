@@ -1,6 +1,6 @@
 """Pure synthetic StrategyDecisionContract implementation."""
 
-from prajna_core.contracts import TargetAllocationIntent
+from prajna.contracts import TargetAllocationIntent
 
 from .helpers import allocation
 

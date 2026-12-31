@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>策略跟踪 · PrajnaTrade</title>
+<style>__STYLE__</style>
+</head>
+<body>
+<header><div class="wrap bar">
+  <div class="brand"><svg width="31" height="32" viewBox="0 0 32 32" aria-hidden="true"><path fill="#122d49" d="M1 8 15 1l15 7-14 7zM1 12l7 3.5V26l-7-3.5z"/><path fill="#009780" d="m11 17 19-9v7l-12 6v7l-7 3z"/></svg>PrajnaTrade</div>
+  <span class="spacer"></span><span class="tag">合成行情 · 只读</span>
+</div></header>
+<main class="wrap">
+  <section class="title"><h1 id="heading">策略总览</h1>
+    <div id="clock" class="muted"></div><span class="spacer"></span>
+    <button class="btn primary" id="refresh">刷新账目</button>
+  </section>
+  <p id="failures" role="status" hidden></p>
+  <section class="panel listing">
+    <div class="tools">
+      <span class="spacer"></span><label id="find"><input type="search" id="query" autocomplete="off" placeholder="搜索策略" aria-label="搜索策略"></label>
+      <select id="sort" aria-label="排序方式"><option value="default">默认排序</option><option value="today">今日收益从高到低</option><option value="gap">偏差绝对值从大到小</option></select>
+    </div>
+    <div class="scroll"><table id="overview">
+      <thead><tr><th>策略名称</th><th>状态</th><th>单位净值</th><th>当日收益</th><th>跟踪收益</th><th id="compare"></th><th>偏差（百分点）</th><th>收盘决策</th><th>结算日</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table></div>
+  </section>
+  <div id="detail"></div>
+  <footer>本地合成账目 · 仅比较已共同结算的收盘 · 各账户独立记账 · 未连接券商</footer>
+</main>
+<script id="records" type="application/json">__MODEL__</script>
+<script>__MODEL_JS__</script>
+<script>__BOARD_JS__</script>
+</body></html>

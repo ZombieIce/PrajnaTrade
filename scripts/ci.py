@@ -1,10 +1,7 @@
 """PrajnaTrade impact plan. No path, ref, or command is taken from PR text."""
 
-import argparse
 import ctypes
 import hashlib
-import importlib.metadata
-import importlib.util
 import json
 import os
 import re
@@ -20,81 +17,27 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 # Fail closed on unknown event state. Roll back here after a full-CI review.
-ENABLE_L1 = True
-INTEGRATION = "codex/issue-218-v2"
-MINIMAL = "refactor/minimal"
-# Existing non-isolation tests for Data, Factor, Engine and App, plus the lane boundary.
-QUICK = {"v2_data_contracts", "v2_factor_returns", "v2_etf_portfolio",
-         "etf_personal_dataset_cli_boundary", "import_boundaries"}
 MAX_COLLECT_BYTES = 8 * 1024 * 1024
 COLLECTION_TIMEOUT_SECONDS = 120
 RUN_TIMEOUT_SECONDS = 30 * 60
 COLLECTION_TERM_GRACE_SECONDS = 0.2
 COLLECTION_REAP_SECONDS = 3
 
-# Closed map of leaves. Shared writers, engine, capabilities, installation,
-# contracts, policy, fixtures and everything unknown intentionally default full.
-GROUPS = {
-    "always": """
-        ci_plan import_boundaries discovery_workspace v2_data_contracts
-        v2_decision_contracts v2_strategy_contracts v2_shadow_contracts
-        ml4t_research ml4t_research_extra ml4t_decision_runtime_extra
-    """,
-    "acquisition": "v2_minimal_etf v2_acquire_daily v2_etf_handoff v2_standard_plan v2_standard_coordination",
-    "sources": """
-        v2_indicators v2_field_diagnostics v2_market_versions v2_historical_directory
-        v2_financials v2_capital v2_membership v2_daily_builds v2_sourced_packs v2_standard_selection
-        v2_standard_handoff
-        v2_action_publication v2_filing_publication v2_membership_publication v2_nav_publication
-        v2_universe v2_universe_plan v2_factor_market
-    """,
-    "universe": "v2_universe v2_universe_plan v2_membership v2_capital v2_factor_alignment",
-    "factors": """
-        v2_factor_alignment v2_factor_expression v2_factor_labels v2_factor_market
-        v2_factor_operator_coverage v2_factor_registry v2_factor_returns v2_factor_trend
-        v2_python_factor v2_decision_runtime
-    """,
-    "strategy": "v2_define_cli v2_strategy_registry v2_decision_runtime v2_discovery_scan",
-    "validation": """
-        v2_formal_validation v2_observed_validation v2_governance
-        v2_shadow_account v2_shadow_update v2_replay_worker
-    """,
-    "skills": "workspace_setup v2_define_cli v2_knowledge",
-    "docs": "v2_define_cli",
-    # Expression evaluation reaches both personal ETF studies and fixed-factor
-    # projection, not just the similarly named unit tests.
-    "expression": """
-        v2_etf_framework v2_factor_fixed v2_factor_market_clock v2_etf_multi_study
-        v2_etf_board_ux v2_etf_multi_board v2_etf_close_extensions v2_etf_trend_pair
-        v2_native_etf_factor v2_etf_volume_study v2_etf_momentum_diagnostics v2_etf_cycle_upgrade
-    """,
-}
-
-LEAVES = {
-    "README.md": "docs",
-    "README.zh-CN.md": "docs",
-    "src/prajna_core/data/indicators.py": "sources",
-    "tests/test_v2_indicators.py": "sources",
-    "tests/test_v2_universe.py": "universe",
-    "src/prajna_core/factor/trend.py": "factors",
-    "tests/test_v2_factor_trend.py": "factors",
-    "tests/test_v2_define_cli.py": "strategy",
-    "tests/test_v2_governance.py": "validation",
-}
-for skill, scope in {
-    "define": "strategy", "discovery": "strategy", "factor": "factors",
-    "universe": "universe", "data": "sources acquisition", "retro": "skills",
-    "validation": "validation", "shadow": "validation",
-}.items():
-    LEAVES[f".github/skills/prajna-{skill}/SKILL.md"] = f"skills {scope}"
-
-
-# Extra reviewed short-branch mappings do not expand the older #327 selector.
-QUICK_LEAVES = {
-    "src/prajna_core/factor/expression.py": "factors expression",
-}
-QUICK_CI = {".github/workflows/tests.yml", "scripts/ci.py",
-            "tests/test_ci_plan.py", "tests/test_ci_mac.py", "tests/test_ci_adaptive.py"}
+ENABLE_L1 = True
+INTEGRATION = "codex/issue-218-v2"
+MINIMAL = "refactor/minimal"
+QUICK = {"rebuild_clock", "rebuild_engine", "rebuild_factor", "rebuild_stock_account", "rebuild_repository"}
+GROUPS = {"always": " ".join(QUICK), "execution": "rebuild_execution rebuild_cost rebuild_weights"}
+LEAVES = {"src/prajna/execution.py": "execution", "src/prajna/engine.py": "execution",
+          "src/prajna/factor.py": "always", "src/prajna/clock.py": "always"}
+# Consumers use the expression plan through comparison and the frozen callback.
+EXPRESSION = {"tests/single_features/test_expression.py", "tests/single_features/test_compare.py",
+              "tests/test_rebuild_factor.py"}
+DATA = "tests/single_data/test_single_daily_lake.py"
+QUICK_LEAVES = {"src/prajna/features/expression.py": "expression"}
+OPTIONAL = ("tests/test_ml4t_research.py", "tests/test_ml4t_research_extra.py")
+ML4T = [*OPTIONAL, "tests/test_ml4t_audit_comparison.py"]
+QUICK_CI = {"scripts/ci.py", ".github/workflows/tests.yml", "tests/test_ci_plan.py"}
 
 
 def git(*args):
@@ -201,8 +144,8 @@ def plan(stage=None):
                 elif mapped:
                     quick_groups.update(mapped.split())
                 elif name in QUICK_CI:
-                    pass
-                elif re.fullmatch(r"tests/test_\w+\.py", name):
+                    unknown_impact = True
+                elif name in {f"tests/test_{m}.py" for m in QUICK}:
                     quick_tests.add(name)
                 elif not document(name):
                     unknown_impact = True
@@ -210,24 +153,22 @@ def plan(stage=None):
         if not quick and (push or stage is not None) and docs_only:
             mode = "skills" if any("/skills/" in path for path in changes) else "docs"
             return dict(result, mode=mode, execute=mode, selected=[], reason="documentation only")
+        if QUICK_CI.intersection(changes) or (stage == "draft" and not quick and "full" in changes.values()):
+            return dict(result, reason="workflow or unmapped draft impact")
         if not quick and (push or stage == "ready" or stage is None and "full" in changes.values()):
             return dict(result, reason="ready or unmapped change")
         if quick and unknown_impact:
             return dict(result, reason="unmapped short-branch impact")
         groups = quick_groups if quick else {"always", *" ".join(changes.values()).split()} - {"full"}
-        selected = {f"tests/test_{m}.py" for group in groups for m in GROUPS[group].split()}
+        selected = {f"tests/test_{m}.py" for group in groups - {"expression"} for m in GROUPS[group].split()}
+        if "expression" in groups:
+            selected.update(EXPRESSION)
         tests = set(git("ls-tree", "-rz", "--name-only", tested, "--", "tests").split("\0"))
         inventory = {p for p in tests if Path(p).match("test_*.py")}
         if quick:
             selected.update(f"tests/test_{module}.py" for module in QUICK)
+            selected.add(DATA)
             selected.update(quick_tests)
-        if stage == "draft" or quick:
-            # Only audited groups have known Linux owners and skip rules.
-            if (bool(QUICK_CI.intersection(changes)) if quick else
-                    any(path.startswith((".github/workflows/", "scripts/ci", "tests/test_ci_")) for path in changes)):
-                selected.update({"tests/test_ci_plan.py", "tests/test_ci_mac.py", "tests/test_ci_adaptive.py"})
-            else:
-                selected.discard("tests/test_ci_plan.py")
         if not selected or not selected <= inventory:
             return dict(result, reason="missing test mapping")
         if stage == "draft" or quick:
@@ -238,10 +179,6 @@ def plan(stage=None):
                     selected=sorted(selected), omitted=sorted(inventory - selected))
     except (KeyError, ValueError, OSError, subprocess.CalledProcessError):
         return dict(result, reason="incomplete baseline, graph, mapping or diff")
-
-
-def digest(values):
-    return hashlib.sha256(json.dumps(sorted(values)).encode()).hexdigest()
 
 
 def verify_checkout(tested, *, after=False):
@@ -292,60 +229,34 @@ def verify_checkout(tested, *, after=False):
         raise SystemExit("unverified checkout, index or test inputs; no exact CI evidence") from None
 
 
-def evidence(lane, *, after=False):
-    tested = os.getenv("GITHUB_SHA")
-    if tested:
-        if any(os.getenv(name) for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONHOME", "PYTHONPATH")):
-            raise SystemExit("overridden test inputs; no exact CI evidence")
-        verify_checkout(tested, after=after)
-    packages = [f"{d.name}=={d.version}" for d in importlib.metadata.distributions()]
-    return dict(
-        lane=lane, source_verified=bool(tested), run=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"),
-        workflow=os.getenv("GITHUB_WORKFLOW_SHA"), workflow_ref=os.getenv("GITHUB_WORKFLOW_REF"),
-        workflow_files=digest([hashlib.sha256(path.read_bytes()).hexdigest()
-                               for path in Path(".github/workflows").glob("*.yml")]),
-        os=os.getenv("RUNNER_OS"),
-        arch=os.getenv("RUNNER_ARCH"), image=os.getenv("ImageVersion"),
-        python=sys.version, packages_sha256=digest(packages),
-    )
+
+def check_skills():
+    """Registered instructions remain repository artifacts; the retired installer is not run."""
+    from yaml import safe_load
+
+    expected = {"prajna-" + s for s in ("define", "data", "factor", "universe", "discovery",
+                                          "validation", "shadow", "retro")} | {"prajnatrade-research"}
+    for parent, names in ((".github/skills", expected), (".agents/skills", {"prajna-deliver"})):
+        files = list(Path(parent).glob("*/SKILL.md"))
+        if {p.parent.name for p in files} != names:
+            raise SystemExit("missing or unexpected repository skill")
+        for p in files:
+            start, front, body = p.read_text().split("---", 2)
+            meta = safe_load(front)
+            if (p.resolve() != p.absolute() or not p.is_file() or start or not body.strip()
+                    or meta.get("name") != p.parent.name or not isinstance(meta.get("description"), str)
+                    or not meta["description"].strip()):
+                raise SystemExit("invalid repository skill")
 
 
-# A mixed module has obligations on BOTH lane families. Changes in marker
-# ownership require explicit review, not inference from a potentially empty run.
-MAC_ONLY = {"v2_observed_validation", "v2_replay_worker", "v2_shadow_update"}
-MIXED = {"discovery_workspace", "v2_acquire_daily", "v2_decision_runtime", "v2_discovery_scan",
-         "v2_formal_validation", "v2_python_factor", "v2_shadow_account",
-         "v2_strategy_registry", "workspace_setup"}
-EXTRAS = {"ml4t_research_extra", "ml4t_decision_runtime_extra"}
-LINUX_SKIPS = {
-    ("tests.test_v2_strategy_registry::test_sandbox_install_failure_never_imports_package",
-     "macOS bootstrap failure simulation"),
-    ("tests.test_v2_python_factor::test_wrong_dependency_closure_and_changed_payload_cannot_start_worker",
-     "macOS restricted Discovery required"),
-}
-
-
-MISSING_ML4T = "Skipped: could not import 'ml4t.backtest': No module named 'ml4t'"
-SKIP_REASONS = {
-    "could not import 'baostock': No module named 'baostock'": "missing_baostock",
-    "macOS restricted Discovery required": "macos_discovery",
-    "macOS bootstrap failure simulation": "macos_bootstrap",
-    "Set PRAJNATRADE_TEST_LEGACY_ETF_SRC to src/ from 2bd3dcf, bcf337f, or c5c0517.": "legacy_source",
-    "runner image 'prajnatrade-issue27-runner:local' is not built": "docker_image",
-    "docker CLI is not installed": "docker_cli",
-    "Docker/Colima daemon is unavailable": "docker_daemon",
-}
-
-
-def skip_detail(skip):
-    """Telemetry only. Never copy runner paths, free text or arbitrary types."""
-    kind = skip.get("type")
-    if kind == "pytest.skip":
-        return kind, SKIP_REASONS.get(skip.get("message"), "unknown")
-    if kind is None and skip.get("message") == "collection skipped":
-        missing = (skip.text or "").endswith(f', "{MISSING_ML4T}")')
-        return "untyped", "missing_ml4t" if missing else "unknown"
-    return "pytest.xfail" if kind == "pytest.xfail" else "unknown", "unknown"
+def receipt(expected, report):
+    """No missing, duplicate, skipped, failed or unassigned test passes an exact check."""
+    cases = ET.parse(report).findall(".//testcase")
+    passed = [f"{c.get('classname')}::{c.get('name')}" for c in cases
+              if not any(c.find(state) is not None for state in ("skipped", "failure", "error"))]
+    if not passed or len(passed) != len(cases) or sorted(passed) != sorted(expected) or len(set(passed)) != len(passed):
+        raise SystemExit("incomplete or ambiguous pytest evidence")
+    return set(passed)
 
 
 def stop_group(process, label):
@@ -591,458 +502,81 @@ def pytest_probe(argv, env, *, phase, report=None):
     return code, ""
 
 
-def expected_cases(lane, marker, selected):
-    """Collect separately, so the execution cannot certify its own omissions."""
-    names = {Path(path).stem.removeprefix("test_") for path in selected}
-    required = names & (MAC_ONLY | MIXED) if lane == "mac" else names - MAC_ONLY
-    optional = set()
-    if lane != "ml4t" and importlib.util.find_spec("ml4t") is None:
-        optional = names & EXTRAS
-        required -= optional
-    env = os.environ.copy()
-    env.pop("PYTEST_ADDOPTS", None)
-    if lane == "ml4t":
-        env.update(PYTHONPATH="src", PYTHONDONTWRITEBYTECODE="1")
-    code, expected_output = pytest_probe([sys.executable, "-m", "pytest", "--collect-only", "--color=no",
-                                          "-q", "-m", marker, *selected], env, phase="collect")
+def collect_ids(command, flags, paths, env):
+    code, listing = pytest_probe([*command, "--collect-only", "--color=no", *flags, *paths], env, phase="collect")
     if code:
-        raise SystemExit("mapped pytest collection failed; no coverage receipt")
-    modules = {f"tests/test_{name}.py": f"tests.test_{name}" for name in names}
-    ids = []
-    for line in expected_output.splitlines():
-        path, _, test = line.partition("::")
-        if path in modules and test:
-            ids.append(f"{modules[path]}::{test}")
+        raise SystemExit("pytest inventory failed")
+    ids = [line for line in listing.splitlines() if line.startswith("tests/") and "::" in line]
     counts = re.findall(
-        r"^(\d+)(?:/\d+)? tests? collected(?: \([^\r\n]*\))? in \d+(?:\.\d+)?s(?: \(\d+:[0-5]\d:[0-5]\d\))?\r?$",
-        expected_output, flags=re.MULTILINE,
+        r"^(\d+)(?:/\d+)? tests? collected(?: \(\d+ deselected\))? in \d+(?:\.\d+)?s(?: \(\d+:[0-5]\d:[0-5]\d\))?\r?$",
+        listing, flags=re.MULTILINE,
     )
-    if len(counts) != 1 or counts[0] != str(len(ids)):
-        raise SystemExit("incomplete or inconsistent mapped pytest collection; no coverage receipt")
-    collected = {name.partition("::")[0] for name in ids}
-    missing = {f"tests.test_{name}" for name in required} - collected
-    if missing or not ids or len(ids) != len(set(ids)):
-        raise SystemExit(f"empty, missing or duplicate mapped tests: {sorted(missing)}")
-    return set(modules.values()), ids, {f"::tests.test_{name}" for name in optional}
+    if not ids or len(set(ids)) != len(ids) or counts != [str(len(ids))]:
+        raise SystemExit("incomplete or inconsistent pytest inventory")
+    return ids
 
 
-def verify_mapped_cases(lane, scope, cases, *, subset):
-    modules, expected, optional = scope
-    actual = []
-    exempt = []
-    passed_modules = set()
-    for case in cases:
-        module = case.get("classname", "")
-        name = module + "::" + case.get("name", "")
-        if not subset and (module or case.get("name")) not in modules:
-            continue  # A shadow full run also executes the unselected files.
-        skip = case.find("skipped")
-        if skip is not None:
-            if (name in optional and skip.get("message") == "collection skipped"
-                    and (skip.text or "").endswith(f', "{MISSING_ML4T}")')):
-                exempt.append(name)
-                continue
-            if not (lane in {"fast", "ml4t"} and sys.platform == "linux"
-                    and skip.get("type") == "pytest.skip"
-                    and (name, skip.get("message")) in LINUX_SKIPS):
-                raise SystemExit("unexpected mapped skip")
-        else:
-            passed_modules.add(module)
-        actual.append(name)
-    if sorted(actual) != sorted(expected) or sorted(exempt) != sorted(optional):
-        raise SystemExit("missing, extra or duplicated mapped case evidence "
-                         f"(expected {len(expected)} items and {len(optional)} collection skips; "
-                         f"observed {len(actual)} items and {len(exempt)} collection skips)")
-    untested = {name.partition("::")[0] for name in expected} - passed_modules
-    if untested:
-        raise SystemExit(f"entirely skipped mapped modules: {sorted(untested)}")
-    print(json.dumps(dict(mapped_ids_sha256=digest(expected), mapped=len(expected),
-                          optional_collection_skips=exempt)), flush=True)
+def run_suite(lane, paths, flags):
+    # Collect separately with the same environment and selector; do not expose raw test output.
+    env = {**os.environ, "PYTEST_ADDOPTS": "", "PYTHONDONTWRITEBYTECODE": "1"}
+    command = [sys.executable, "-B", "-m", "pytest", "-q"]
+    ids = collect_ids(command, flags, paths, env)
+    if paths == ["tests"]:
+        ignored = {f.removeprefix("--ignore=") for f in flags if f.startswith("--ignore=")}
+        all_modules = {p for p in git("ls-files", "-z", "--", "tests").split("\0")
+                       if Path(p).match("test_*.py")} - ignored
+        # Native-only modules may contribute zero portable nodes. The
+        # unfiltered baseline must still collect every declared module.
+        full_ids = collect_ids(command, [f"--ignore={p}" for p in sorted(ignored)], paths, env) if "-m" in flags else ids
+        if {i.partition("::")[0] for i in full_ids} != all_modules or not set(ids) <= set(full_ids):
+            raise SystemExit("incomplete checkout test inventory")
+    expected = []
+    modules = set()
+    for item in ids:
+        path, *parts, name = item.split("::")
+        modules.add(path)
+        expected.append(".".join([path[:-3].replace("/", "."), *parts]) + "::" + name)
+    if any(p.endswith(".py") and p not in modules for p in paths):
+        raise SystemExit("mapped module collected no assigned tests")
+    with tempfile.TemporaryDirectory() as tmp:
+        report = Path(tmp) / "result.xml"
+        code, _ = pytest_probe([*command, "-n", "auto", "--maxprocesses=4", f"--junitxml={report}",
+                               *flags, *paths], env, phase="run", report=report)
+        if code:
+            # Only public, checked-in module and function names. Never emit streams or parameter values.
+            if report.is_file():
+                for c in ET.parse(report).findall(".//testcase"):
+                    if c.find("failure") is not None or c.find("error") is not None:
+                        module, case = c.get("classname", ""), c.get("name", "").split("[", 1)[0]
+                        if (module.replace(".", "/") + ".py" in modules and re.fullmatch(r"test_\w+", case)
+                                and any(i.startswith(module + "::" + case) for i in expected)):
+                            print("failing test:", module.split(".")[-1], case)
+            raise SystemExit("pytest execution failed")
+        passed = receipt(expected, report)
+    if lane == "mac" and not {
+        "tests.test_rebuild_installed::test_installed_discovery",
+        "tests.single_modes.test_rebuild_named::test_installed_board_refresh_checks_current_rights",
+        "tests.test_rebuild_worker::test_canaries_denied",
+        "tests.test_rebuild_worker::test_installed_fixed_strategy",
+        "tests.single_strategy.test_single_registry::test_external_package_in_restricted_runtime",
+        "tests.single_strategy.test_single_registry::test_external_strategy_uses_only_staged_features",
+        "tests.single_strategy.test_single_registry::test_verified_dependencies_in_sandbox",
+    } <= passed:
+        raise SystemExit("missing native or installed CLI evidence")
+    return dict(lane=lane, tested=os.environ["GITHUB_SHA"], attempt=os.getenv("GITHUB_RUN_ATTEMPT"),
+                          paths=paths, filters=flags, passed=len(passed), skipped=0,
+                          passed_ids_sha256=hashlib.sha256(json.dumps(sorted(passed)).encode()).hexdigest())
 
 
-# Only audited public fixtures may expose a skipped ID in a receipt. This is
-# independent of the observed reason and does not authorize a mapped skip.
-PUBLIC_SKIPS = {name for name, _ in LINUX_SKIPS} | {
-    "tests.test_container_executor::test_schema_v2_protected_and_shadow_stages_run_frozen_python_in_the_container",
-    "tests.test_container_executor::test_real_container_strategy_runs_discovery_and_records_boundary",
-    "tests.test_container_executor::test_container_cannot_read_a_host_sentinel_or_open_a_network_socket",
-    "tests.test_container_executor::test_trusted_side_rejects_invalid_container_weights",
-} | {
-    "tests.test_legacy_etf_artifacts_cli::test_historical_etf_artifacts_continue_on_current_cli"
-    f"[{policy}-{stage}]"
-    for policy in ("carry-forward", "strict-close")
-    for stage in ("discovery-replay", "formal-and-shadow")
-}
-
-
-# Non-isolation cases use pytest.importorskip inside the test, not at collection.
-# A missing optional extra must account for every case but cannot pass any of them.
-SDK_MODULE = "tests.test_v2_shared_pinned_sdk"
-SDK_CASES = {
-    f"{SDK_MODULE}::test_pinned_sdk_actual_operations_use_governed_transport_without_network[{params}]"
-    for params in (
-        "login-socket_timeout-0-login",
-        "query_trade_dates-socket_timeout-1-query_trade_dates",
-        "query_stock_basic-socket_timeout-2-query_stock_basic",
-        "continuation-socket_timeout-3-query_stock_basic",
-        "query_daily_history_k_AStock-socket_timeout-3-query_daily_history_k_AStock",
-        "logout-socket_timeout-4-logout",
-        "deadline_at_receive-timeout-1-query_trade_dates",
-        "extra_send-source_query_bound-1-query_trade_dates",
-        "login_policy-source_policy_stop-0-login",
-        "logout_policy-source_policy_stop-4-logout",
-        "None-None-4-logout",
-    )
-}
-
-
-def sdk_expectation(lane, paths):
-    path = "tests/test_v2_shared_pinned_sdk.py"
-    in_scope = path in paths if paths else Path(path).is_file()
-    if lane not in {"fast", "ml4t"} or not in_scope:
-        return None
-    present = importlib.util.find_spec("baostock") is not None
-    try:
-        version = importlib.metadata.version("baostock")
-    except importlib.metadata.PackageNotFoundError:
-        if not present:
-            return "missing"
-    else:
-        if present and version == "0.9.4":
-            return "installed"
-    raise SystemExit("inconsistent or unpinned optional SDK installation")
-
-
-def verify_case_ids(lane, passing, skipped, *, sdk=None, details=()):
-    allowed = set(PUBLIC_SKIPS) if lane in {"fast", "ml4t"} else set()
-    sdk_passed = {name for name in passing if name.startswith(SDK_MODULE + "::")}
-    if sdk_passed != (SDK_CASES if sdk == "installed" else set()):
-        raise SystemExit("unexpected or incomplete SDK pass evidence")
-    if sdk == "missing" and lane in {"fast", "ml4t"}:
-        if (not SDK_CASES.issubset(skipped) or len(details) != len(skipped)
-                or any(detail != ("pytest.skip", "missing_baostock")
-                       for name, detail in zip(skipped, details, strict=True) if name in SDK_CASES)):
-            raise SystemExit("unexpected or incomplete SDK skip evidence")
-        allowed.update(SDK_CASES)
-    if lane in {"fast", "mac"}:
-        allowed.update(f"::tests.test_{name}" for name in EXTRAS)
-    if len(skipped) != len(set(skipped)) or not set(skipped) <= allowed:
-        raise SystemExit("unsafe skip evidence for mapped or full run")
-    if (len(passing) != len(set(passing)) or not set(passing).isdisjoint(skipped)
-            or any(not re.fullmatch(r"[A-Za-z_]\w*(?:\.\w+)*::test_\w+(?:\[.*\])?", name)
-                   for name in passing)):
-        raise SystemExit("unsafe passed test identities")
-
-
-# Exact built-in exception names only. These hints never determine a receipt or retry.
-_LINUX_FAILURE_HINTS = {
-    "ArithmeticError": "arithmetic", "AttributeError": "attribute", "IndexError": "lookup",
-    "KeyError": "lookup", "OSError": "io", "OverflowError": "arithmetic",
-    "RuntimeError": "runtime", "TypeError": "type", "ValueError": "value", "ZeroDivisionError": "arithmetic",
-}
-
-
-def failure_kind(case, *, linux_hints=False):
-    """Diagnostic hints only. Never publish JUnit values or decide retry from them."""
-    failure = case.find("failure")
-    if failure is None:
-        message = case.find("error").get("message", "")
-        stage = "unknown"
-        for phase in ("setup", "teardown"):
-            prefix = f'failed on {phase} with "'
-            if message.startswith(prefix):
-                stage, message = phase, message[len(prefix):]
-                break
-        if message.startswith("collection failure"):
-            stage = "collect"
-    else:
-        stage, message = "call", failure.get("message", "")
-    kind = message.partition(":")[0].split("\n", 1)[0]
-    if message.startswith("assert ") or kind == "AssertionError":
-        return "assertion", stage
-    if kind in {"TimeoutError", "subprocess.TimeoutExpired", "TimeoutExpired"}:
-        return "timeout", stage
-    if kind in {"subprocess.CalledProcessError", "CalledProcessError"}:
-        return "subprocess_exit", stage
-    if kind in {"FileNotFoundError", "PermissionError", "ModuleNotFoundError", "ImportError"}:
-        return "environment", stage
-    if linux_hints:
-        detail = failure if failure is not None else case.find("error")
-        structured = detail.get("type")
-        # Pytest xunit2 usually omits type. Only its exact leading "Name: " token
-        # (or the entire bare name) is eligible; never search the traceback.
-        token = (structured.removeprefix("builtins.") if structured is not None
-                 else message.partition(": ")[0])
-        return _LINUX_FAILURE_HINTS.get(token, "unknown"), stage
-    return "unknown", stage
-
-
-_NATIVE_ETF_BATCH_CASE = (
-    "tests.test_v2_native_etf_validation::test_installed_freeze_locked_risk_and_external_etf_and_batch"
-)
-_NATIVE_ETF_TRACE_PROPERTY = "p424_native_etf_cli_v1"
-_NATIVE_ETF_TRACE_STAGES = tuple(
-    f"{strategy}_{stage}"
-    for strategy in ("low_vol", "risk_parity", "external_mix")
-    for stage in ("preview", "run", "freeze", "freeze_pinned", "reject_unknown_lock")
-) + (
-    "authorize_first", "authorize_second", "reject_tampered_lock", "history_before_use",
-    "run_batch", "reuse_batch", "history_after_use", "admit", "reject_revoked_report", "reject_shadow",
-)
-
-
-def _unique_trace_object(items):
-    result = dict(items)
-    if len(result) != len(items):
-        raise ValueError("duplicate diagnostic key")
-    return result
-
-
-def _diagnostic_property(case, name, *, passed=False):
-    status = [child.tag for child in case if child.tag in ("failure", "error", "skipped")]
-    allowed = ([],) if passed else (["failure"], ["error"])
-    if status not in allowed:
-        return None
-    # Only accept the flat pytest xunit2 shape. A contradictory status or
-    # nested property must never enable the optional public projection.
-    if set(case.attrib) - {"classname", "name", "time"} or (case.text or "").strip():
-        return None
-    containers = case.findall("properties")
-    if len(containers) != 1 or containers[0].attrib or (containers[0].text or "").strip():
-        return None
-    for child in case:
-        if (child.tail or "").strip():
-            return None
-        if child.tag == "properties":
-            continue
-        if child.tag not in {"failure", "error", "system-out", "system-err"} or len(child):
-            return None
-        if set(child.attrib) - {"message", "type"}:
-            return None
-    props = []
-    for prop in containers[0]:
-        if (prop.tag != "property" or len(prop) or prop.text is not None or (prop.tail or "").strip()
-                or set(prop.attrib) != {"name", "value"}):
-            return None
-        if prop.get("name") == name:
-            props.append(prop.get("value"))
-    if len(props) != 1:
-        return None
-    text = props[0]
-    if not text or len(text) > 4096 or not text.isascii():
-        return None
-    try:
-        return json.loads(text, object_pairs_hook=_unique_trace_object)
-    except (ValueError, RecursionError):
-        return None
-
-
-NATIVE_PHASES = {"setup_init": "installation", "setup_upgrade": "installation", "setup_verify": "preflight",
-                 "etf_history": "data", "etf_dataset": "data", "etf_preview": "preparation", "etf_run": "strategy",
-                 "etf_resume": "readback", "etf_compare": "readback"}
-
-
-def _public_native_timeout(case):
-    row = _diagnostic_property(case, "native_timeout_v1")
-    if type(row) is not dict or row.keys() - {"etf_stages"} != {
-        "command", "budget_s", "exit", "wall_s", "cpu_s", "cmd_wall_s", "interval_cpu_s", "phase_wall_s",
-    }:
-        return None
-
-    def valid(value, maximum, low=0):
-        return value is None or (type(value) is int and low <= value <= maximum)
-
-    command, exit_kind, phases = row["command"], row["exit"], row["phase_wall_s"]
-    if (type(command) is not str or command not in (*NATIVE_PHASES, "unknown")
-            or exit_kind not in ("timeout", "unknown")
-            or (exit_kind == "unknown" and (command != "unknown"
-                or any(row[k] is not None for k in ("budget_s", "cmd_wall_s", "interval_cpu_s"))))
-            or not valid(row["budget_s"], RUN_TIMEOUT_SECONDS, 1) or not valid(row["wall_s"], RUN_TIMEOUT_SECONDS)
-            or not valid(row["cpu_s"], RUN_TIMEOUT_SECONDS * 16)
-            or not valid(row["cmd_wall_s"], RUN_TIMEOUT_SECONDS)
-            or not valid(row["interval_cpu_s"], RUN_TIMEOUT_SECONDS * 16) or type(phases) is not dict
-            or not phases.keys() <= set(NATIVE_PHASES.values())
-            or not all(valid(v, RUN_TIMEOUT_SECONDS) for v in phases.values())):
-        return None
-    def exceeds(part, whole):
-        return part is not None and whole is not None and part > whole
-
-    wall, cmd_wall = row["wall_s"], row["cmd_wall_s"]
-    measured = [v for v in phases.values() if v is not None]
-    # These synchronous helper spans do not overlap. Each rounded category
-    # and the rounded case may differ from its true value by up to 0.5s.
-    if (exceeds(cmd_wall, wall) or exceeds(row["interval_cpu_s"], row["cpu_s"])
-            or exceeds(cmd_wall, phases.get(NATIVE_PHASES.get(command)))
-            or any(exceeds(span, wall) for span in measured)
-            or (wall is not None and sum(measured) > wall + (len(measured) + 1) // 2)):
-        return None
-    extra = {}
-    if "etf_stages" in row and command in ("etf_run", "etf_resume", "etf_compare") and exit_kind == "timeout" and row["budget_s"] is not None:
-        try:
-            from scripts.ci_etf_stages import public
-        except ImportError:
-            pass
-        else:
-            if stages := public(row["etf_stages"], cmd_wall):
-                extra["etf_stages"] = stages
-    return {**extra, "command": command, "budget_s": row["budget_s"], "exit": exit_kind, "wall_s": row["wall_s"],
-            "cpu_s": row["cpu_s"], "cmd_wall_s": row["cmd_wall_s"], "interval_cpu_s": row["interval_cpu_s"],
-            "phase_wall_s": {key: phases[key] for key in sorted(phases)}}
-
-
-def _native_etf_failure_trace(case, cases):
-    """Rebuild one known-case diagnostic; never forward arbitrary JUnit content."""
-    if sum(c.get("classname", "") + "::" + c.get("name", "") == _NATIVE_ETF_BATCH_CASE for c in cases) != 1:
-        return None
-    rows = _diagnostic_property(case, _NATIVE_ETF_TRACE_PROPERTY)
-    if type(rows) is not list or not 1 <= len(rows) <= len(_NATIVE_ETF_TRACE_STAGES):
-        return None
-
-    result = []
-    for index, row in enumerate(rows):
-        if type(row) is not dict or row.keys() != {"stage", "elapsed_ms", "return_code", "failure"}:
-            return None
-        stage, elapsed, returned, failure = (row[key] for key in ("stage", "elapsed_ms", "return_code", "failure"))
-        if (stage != _NATIVE_ETF_TRACE_STAGES[index] or type(elapsed) is not int or not 0 <= elapsed <= 120_000
-                or type(returned) not in (int, str, type(None)) or returned not in (None, 0, 1, 2, 3, 86, 87,
-                                                                                   "signal", "other")):
-            return None
-        expected = 2 if stage.startswith("reject_") or stage.endswith("_reject_unknown_lock") else 0
-        if index < len(rows) - 1:
-            valid = returned == expected and failure == ("expected_refusal" if expected else None)
-        elif failure == "unexpected_exit":
-            valid = returned is not None and returned != expected
-        elif failure in ("timeout", "launch_error"):
-            valid = returned is None
-        elif failure in ("assertion_error", "invalid_response", "other_error"):
-            valid = returned in (None, expected)
-        else:
-            valid = failure == "postcondition_error" and returned == expected
-        if not valid:
-            return None
-        result.append({"stage": stage, "elapsed_ms": elapsed, "return_code": returned, "failure": failure})
-    return result
-
-
-def completed_etf_totals(cases):
-    try:
-        from scripts import ci_etf_stages
-    except ImportError:
-        return {}  # Optional diagnostic; direct isolated-script invocations may lack the helper.
-    totals = {}
-    for case in cases:
-        sample = _diagnostic_property(case, "etf_completed_v1", passed=True)
-        for cmd, group in ci_etf_stages.completed_rows(sample).items():
-            ci_etf_stages.accumulate(totals, cmd, group["commands"], group["wall_ms"], group["stages"])
-    return totals
-
-
-def checked_cases(report, code, lane, sdk=None):
-    if not report.is_file():
-        print("missing pytest report; no coverage receipt", file=sys.stderr)
-        raise SystemExit(code or 1)
-    try:
-        cases = ET.parse(report).findall(".//testcase")
-    except (OSError, ET.ParseError, LookupError, ValueError):
-        print("unreadable pytest report; no coverage receipt", file=sys.stderr)
-        raise SystemExit(code or 1) from None
-    # Diagnostic only, across passing cases, never associated with a case identifier.
-    if lane == "mac" and (summary := completed_etf_totals(cases)):
-        print("etf_completed_v1=" + json.dumps(summary, separators=(",", ":")), file=sys.stderr)
-    passing = []
-    skipped = []
-    details = []
-    for case in cases:
-        name = case.get("classname", "") + "::" + case.get("name", "")
-        if case.find("failure") is not None or case.find("error") is not None:
-            failed = hashlib.sha256(name.encode()).hexdigest()
-            category, stage = failure_kind(case, linux_hints=lane in {"fast", "ml4t"})
-            print(f"pytest reported a case failure or error; first_failed_id_sha256={failed}; "
-                  f"category={category} stage={stage}; "
-                  "no coverage receipt", file=sys.stderr)
-            if code and lane == "mac" and (category, stage) == ("timeout", "call") and (hint := _public_native_timeout(case)):
-                print("native_timeout_v1=" + json.dumps(hint, separators=(",", ":")), file=sys.stderr)
-            if (code and lane == "mac" and name == _NATIVE_ETF_BATCH_CASE
-                    and (trace := _native_etf_failure_trace(case, cases))):
-                print("native_etf_cli_failure_v1=" + json.dumps(trace, separators=(",", ":")), file=sys.stderr)
-            raise SystemExit(code or 1)
-        skip = case.find("skipped")
-        if skip is None:
-            passing.append(name)
-        else:
-            skipped.append(name)
-            details.append(skip_detail(skip))
-    if code:
-        raise SystemExit(code)
-    if not passing:
-        raise SystemExit("no passing tests")
-    verify_case_ids(lane, passing, skipped, sdk=sdk, details=details)
-    return cases, passing, skipped, details
-
-
-def run_tests(lane, decision):
-    paths = decision["selected"] if decision["execute"] == "selected" else []
-    marker = "isolation" if lane == "mac" else "not isolation"
-    sdk = sdk_expectation(lane, paths)
-    audit = paths or (decision["selected"] if decision.get("eligible") else [])
-    if audit:
-        scope = expected_cases(lane, marker, audit)
-    if lane == "ml4t":
-        # Keep the deployed fast entry byte-identical. The explicit probe uses
-        # the existing pytest passthrough so JUnit and paths are not discarded.
-        workers = os.getenv("PYTEST_WORKERS", "auto")
-        command = ["scripts/test.sh", "-q", "-m", marker]
-        if workers != "0":
-            command.extend(("-n", workers, "--dist", "worksteal"))
-    else:
-        command = [sys.executable, "-m", "pytest", "-m", marker, "-n", "auto",
-                   "--dist", "worksteal", "-q", "--durations=25"]
-        if lane == "mac":
-            command.append("--maxprocesses=4")
-    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-    if lane == "ml4t":
-        env["PYTHON"] = sys.executable
-    with tempfile.TemporaryDirectory() as directory:
-        report = Path(directory) / "report.xml"
-        code, _ = pytest_probe([*command, f"--junitxml={report}", *paths], env, phase="run", report=report)
-        cases, passing, skipped, details = checked_cases(report, code, lane, sdk)
-    if audit:
-        verify_mapped_cases(lane, scope, cases, subset=bool(paths))
-    # A green job must exercise its distinguishing boundary, even on small PRs.
-    required = {"fast": {"test_import_boundaries"}, "mac": {"test_discovery_workspace"},
-                "ml4t": {"test_ml4t_research_extra", "test_ml4t_decision_runtime_extra"}}[lane]
-    modules = {name.split("::")[0].split(".")[-1] for name in passing}
-    if not required <= modules or any(name.split("::")[0].split(".")[-1] in required
-                                      for name in skipped):
-        raise SystemExit("missing or skipped required lane probes")
-    if tested := os.getenv("GITHUB_SHA"):
-        verify_checkout(tested, after=True)
-    print(json.dumps(dict(passed=len(passing), passed_ids_sha256=digest(passing),
-                          skipped=skipped, skip_details=details)), flush=True)
-
-
-def check_skills():
-    target = "tests/test_workspace_setup.py::test_workspace_only_registers_v2_skills_and_retro_is_opt_in"
-    with tempfile.TemporaryDirectory() as folder:
-        report = Path(folder) / "skills.xml"
-        code = subprocess.call([sys.executable, "-B", "-m", "pytest", "-q", target, f"--junitxml={report}"])
-        checked_cases(report, code, "fast")
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--extras-only", action="store_true")
-    parser.add_argument("lane", choices=["route", "skills", "draft", "quick", "plan", "fast", "mac", "ml4t", "lint", "editable", "wheel"])
-    args = parser.parse_args()
-    lane = args.lane
-    if lane == "skills":
-        check_skills()
-        return
+def main(lane):
     stage = {"true": "draft", "false": "ready"}.get(os.getenv("CI_DRAFT"))
+    decision = plan(stage)
+    if lane == "plan":
+        print(json.dumps(decision))
+        return
+    verify_checkout(os.environ["GITHUB_SHA"])
     if lane == "route":
-        decision = plan(stage)
         mode = decision["mode"]
-        verify_checkout(decision["tested"])
         if mode in {"docs", "skills"}:
             check_docs(decision["base"], decision["changes"])
         elif mode == "quick" and (pages := [p for p in decision["changes"] if document(p)]):
@@ -1053,23 +587,34 @@ def main():
                 print("skills=true", file=output)
         print(json.dumps(decision, sort_keys=True))
         return
-    decision = plan(stage if lane == "quick" else "draft" if lane == "draft" else None)
-    if lane in {"draft", "quick"}:
-        if decision["mode"] != lane:
-            raise SystemExit("selected lane changed")
-        lane = "fast"
-    if args.extras_only:
-        if lane != "ml4t":
-            parser.error("--extras-only requires ml4t")
-        decision = dict(decision, execute="selected", reason="required ML4T modules",
-                        selected=sorted(f"tests/test_{module}.py" for module in EXTRAS))
-    if lane == "plan":
-        print(json.dumps(decision, sort_keys=True))
+    if lane == "skills":
+        check_skills()
         return
-    print(json.dumps({**decision, **evidence(lane)}, sort_keys=True), flush=True)
-    if lane in ("fast", "mac", "ml4t"):
-        run_tests(lane, decision)
+    flags = []
+    if lane in ("draft", "quick"):
+        if lane != decision["mode"]:
+            raise SystemExit("selected lane changed")
+        paths = decision["selected"]
+        flags = ["-m", "not isolation"]
+    elif lane == "fast":
+        # All portable nodes, including future files. The two optional-only
+        # suites have a separate mandatory job with their full dependency stack.
+        paths = ["tests"]
+        flags = ["-m", "not isolation", *(f"--ignore={path}" for path in OPTIONAL)]
+    elif lane == "ml4t":
+        import ml4t.backtest  # noqa: F401
+        import pandas  # noqa: F401
+        import polars  # noqa: F401
+        paths = ML4T
+    elif lane == "mac" and sys.platform == "darwin" and os.environ.get("PRAJNA_BIN"):
+        paths = ["tests"]
+        flags = [f"--ignore={path}" for path in OPTIONAL]
+    else:
+        raise SystemExit("unsupported lane or missing isolated installation")
+    result = run_suite(lane, paths, flags)
+    verify_checkout(os.environ["GITHUB_SHA"], after=True)
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1])

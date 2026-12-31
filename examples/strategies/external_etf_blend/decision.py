@@ -4,7 +4,7 @@ from math import fsum, isclose, isfinite
 
 from strategy.risk_base import risk_allocation
 
-from prajna_core.contracts import TargetAllocationIntent
+from prajna.contracts import TargetAllocationIntent
 
 
 def capped(weights, cap):

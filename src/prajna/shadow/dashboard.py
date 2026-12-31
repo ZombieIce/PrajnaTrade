@@ -1,0 +1,119 @@
+"""Loopback-only read model of settled named Shadow accounts."""
+
+import json
+import sqlite3
+from datetime import UTC, datetime
+from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+from prajna.app import _identity_code, execute
+
+from .update import check_pair, run_each
+
+
+def snapshot(root, names, *, paired=False, quote=None, workspace=None, etf_workspace=None):
+    names = tuple(names)
+    if not names or len(set(names)) != len(names) or (paired and len(names) != 2):
+        raise ValueError("Expected distinct accounts")
+    source = workspace or etf_workspace
+    if source and (quote or (workspace and etf_workspace)):
+        raise ValueError("Expected independent named Shadow windows")
+    if paired:
+        check_pair(root, *names, workspace=workspace, etf_workspace=etf_workspace)
+    results = run_each(names, lambda name: execute(
+        root, name, mode="shadow", show=True, workspace=workspace, etf_workspace=etf_workspace,
+        pair=names if paired and source else None), paired)
+    unavailable = [name for name, report in results.items() if report["status"] == "unavailable"]
+    reports = [report for name, report in results.items() if name not in unavailable]
+    rows, observed = [], {}
+    as_of = datetime.now(UTC)
+    for report in reports[:1] if paired else reports:
+        other = reports[1] if paired else report
+        curve, trades, fills = [], [], []
+        for row, reference in zip(report["rows"], other["rows"], strict=False):
+            if (row["day"], row["phase"]) != (reference["day"], reference["phase"]):
+                raise ValueError("Unaligned Shadow accounts")
+            state = row["state"]
+            if row["phase"] == "open":
+                fills = state["fills"]
+                continue
+            trades.extend(dict(date=row["day"], **fill) for fill in fills)
+            compared = reference["state" if paired else "benchmark"]
+            curve.append(dict(date=row["day"], tracking=float(state["nav"]), backtest=float(compared["nav"]),
+                              cash=state["cash"], positions=state["positions"], pending=state["pending"],
+                              missed=state.get("no_decision", False)))
+        rows.append(dict(name=report["name"], strategy=report["strategy"], initial=float(report["account"]["cash"]),
+                         curve=curve, trades=trades, waiting=not curve or report["phases"] != other["phases"]
+                         or report["phases"] % 2 != 0))
+        if (quote or source) and report["rows"] and report["rows"][-1]["phase"] == "open":
+            latest = report["rows"][-1]
+            book = latest["state"]
+            if source:
+                from .feed import marks
+
+                try:
+                    codes = [_identity_code(s) for s in book["positions"]]
+                    latest_marks = marks(source, report["name"], bool(etf_workspace), codes, latest["day"], as_of, observed)
+                except (KeyError, OSError, ValueError, RuntimeError, TypeError):
+                    continue
+            estimate = Decimal(book["cash"]) + sum(Decimal(c["amount"]) for c in book["receivables"])
+            for symbol, quantity in book["positions"].items():
+                code = _identity_code(symbol)
+                if not source and code not in observed:
+                    try:
+                        observed[code] = quote(code)
+                    except (KeyError, OSError, ValueError, RuntimeError):
+                        observed[code] = None
+                mark = latest_marks[code] if source else observed[code]
+                if not mark or mark[0].date().isoformat() != latest["day"]:
+                    break
+                estimate += Decimal(mark[1]) * quantity / 10000
+            else:
+                rows[-1]["estimate"] = str(estimate)
+    return dict(rows=rows, unavailable=unavailable, comparison=names[1] if paired else "基准", paired=paired)
+
+
+def render(model):
+    directory = Path(__file__).with_name("board")
+    html = (directory / "index.html").read_text(encoding="utf-8")
+    for key, file in (("STYLE", "board.css"), ("MODEL_JS", "model.js"), ("BOARD_JS", "board.js")):
+        html = html.replace(f"__{key}__", (directory / file).read_text(encoding="utf-8"))
+    return html.replace("__MODEL__", json.dumps(model, ensure_ascii=False, allow_nan=False).replace("<", r"\u003c"))
+
+
+def open_board(root, names, *, paired=False, port=0, open_browser=False, workspace=None, etf_workspace=None):
+    """Every refresh rechecks authority. No mutating requests, external assets or quote fetches."""
+    names = tuple(names)
+
+    class Board(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            if self.path != "/" or self.headers.get("Host") != address:
+                return self.send_error(404)
+            try:
+                body = render(snapshot(root, names, paired=paired, workspace=workspace,
+                                       etf_workspace=etf_workspace)).encode()
+            except (OSError, ValueError, sqlite3.Error):
+                return self.send_error(403)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
+                             "style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'")
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer(("127.0.0.1", port), Board) as server:
+        address = f"127.0.0.1:{server.server_port}"
+        print(f"本机跟踪看板 http://{address}/  ·  Ctrl+C 关闭", flush=True)
+        if open_browser:
+            import webbrowser
+            webbrowser.open("http://" + address + "/")
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
