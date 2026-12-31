@@ -78,13 +78,22 @@ Measure new runs through saved output and process exit. Report installation,
 first ingestion, updates, optional preview, ordinary viewing and explicit input
 verification separately. Compare equal inputs and independent ledgers.
 Record cold and subsequent results, failures, access bounds and actual costs.
-The 30 s run and 2 s ordinary view targets do not establish measured performance.
+Time each long run against 30 s and each ordinary view against 2 s, including
+the first call. For A1354, aim for medians of 20 s and 1.5 s respectively.
+Report the actual distribution and any misses.
 
 For retirements, check direct, conditional, installed and recovery consumers.
-Remove superseded implementations and dedicated tests together after equivalent
-behavior is verified. Retain shared assertions and historical evidence. Count
-product changes net of replacements against the 125,690-line baseline in #350.
-The target is at most 62,845 product lines. Report tests, tools and docs separately.
+Remove unused code and its dedicated tests once equivalent behavior is
+verified and the last consumer has moved. Keep shared assertions and evidence.
+For temporary overlap, list remaining callers, exit conditions and the batch
+responsible. A new wrapper alone does not retire its underlying implementation.
+
+Prioritize the refactor and review simplification in every batch. Aim for at
+least 50% fewer product lines against the 125,690 lines at `c0ec7434` (#350).
+This is a stretch goal with no hard cap or module quotas. Report actual
+additions, deletions, net change and total. Explain growth by separating
+necessary behavior from transitional code. Count replacements once, keep
+unmerged results separate, and report tests, tools and docs independently.
 
 ## Current delivery: ETF research
 

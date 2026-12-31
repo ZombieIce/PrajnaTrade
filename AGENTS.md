@@ -13,7 +13,9 @@ Dot coordinates product engineering. Use the [ownership rules](docs/agents/deliv
 for mixed changes and user-assigned specialist work.
 
 For Prajna Data, check [personal research and reuse](docs/agents/delivery.md#personal-research-and-data-reuse)
-before adding preparation or permission steps.
+before adding preparation or permission steps. For the [four-module target](docs/architecture/v2-overview.md#four-module-target),
+check [reuse and retirement](docs/agents/delivery.md#personal-research-and-data-reuse)
+in every batch. Preserve active research and recovery until a separate cutover decision.
 
 ## Agent skills
 

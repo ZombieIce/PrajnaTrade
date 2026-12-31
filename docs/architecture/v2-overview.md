@@ -4,7 +4,7 @@
 
 - **Installed workflows.** Check the [capability guide](../CAPABILITIES.md) and
   the installed version. [#430](https://github.com/ZombieIce/PrajnaTrade/issues/430)
-  governs existing ETF member storage. Existing grants, fixed cycles, reports
+  covers maintenance and recovery of existing ETF storage only. Existing grants, fixed cycles, reports
   and accounts stay with their original environment.
 - **Independent daily catalog.** [#471](https://github.com/ZombieIce/PrajnaTrade/issues/471)
   uses TDX daily packages for incremental updates and Quark for history and
@@ -20,24 +20,34 @@
 ### Four-module target
 
 [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414#四模块最小架构)
-defines the target. Stage 0 tested limited examples. Product migration remains
-pending. Data supplies facts from the independent catalog. Factor reuses
-definitions and evaluates eligible inputs within each stage. A pool change
-requires new cross-sectional ranks. Labels and research scores stay outside
-decisions. Engine shares daily execution and accounting rules across Discovery,
-Validation and Shadow while keeping accounts independent. App owns entry
-points, status, usage records and the dashboard.
+defines the target. Stage 0 covered limited examples. The independent catalog
+and the report reader candidate have not replaced installed workflows.
 
-Development runs directly inside an environment containing only its released
-slice. Apply both business-date and visibility cutoffs. Record exposure before
-atomic publication. Record validation use separately before reading. Supply
-restricted daily inputs to an isolated validation worker. Renaming a study
-or deleting a report cannot reset usage.
+- **Data** ingests, checks and versions facts once. Preserve field provenance,
+  missing values and availability in typed ETF columns. Reuse stock layout B.
+  Restrict physical reads to the permitted scope, including any warm-up.
+- **Factor** shares definitions across stages. Reuse values within a stage
+  only for equivalent inputs, revisions, timing, preprocessing and prior state.
+  Recompute ranks when the pool changes. Exclude labels and evaluation scores
+  from decisions.
+- **Engine** runs one set of daily rules for Discovery, Validation and Shadow
+  with independent accounts. Commit each opening and close once. Check the
+  previous account state, reject conflicts and settle late orders without
+  another decision. Resume from checkpoints without replaying settled history.
+  Before retiring the separate band cash calculation, verify fills, fees,
+  retries, dividends and restart behavior for every consumer.
+- **App** owns commands, the dashboard and both usage records. The trusted
+  side records exposure before atomic publication of a development slice,
+  cutting by business date and visibility. Record validation use separately
+  before reading. Development sees only its slice. Validation strategies
+  receive daily inputs without disk or network access. Only the engine emits
+  approved summaries. Renaming, deleting reports or restoring a backup cannot
+  restore first-use eligibility. Unknown prior exposure stays unknown.
 
-No legacy format or account migration layer is planned. Retire dependencies
-only after active scenarios pass. Start an account explicitly or verify a
-handoff including pending orders and entitlements. The remaining sections
-describe existing paths under the [ADR index](../adr/README.md).
+Keep active accounts and unsettled items intact. At an authorized cutover,
+prefer an explicit new account with a separate performance history. A verified
+handoff needs its own decision. Retire old formats after consumers move.
+The remaining sections describe existing paths under the [ADR index](../adr/README.md).
 
 ## Named ETF data reuse
 

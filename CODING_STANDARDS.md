@@ -8,6 +8,12 @@ CI; this file does not restate them. Where a rule has a mechanical check, it
 names the check instead. Architecture and the test map live in
 [`docs/agents/architecture.md`](docs/agents/architecture.md).
 
+Prefer an existing implementation or a mature library when it meets the
+contract. A new layer needs a concrete consumer and a verified gap. If it
+leaves duplicate logic in place, identify what it will replace and when.
+Apply the [retirement checks](docs/agents/delivery.md#personal-research-and-data-reuse)
+before removing shared behavior.
+
 For [named ETF data](docs/architecture/v2-overview.md#named-etf-data-reuse),
 review whether a new persistent copy, full-window scan or manual step is
 necessary. Ask which fact the current version lacks and why selecting a
