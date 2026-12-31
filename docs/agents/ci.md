@@ -1,7 +1,7 @@
 # CI scheduling and review
 
-[tests.yml](../../.github/workflows/tests.yml) classifies the actual merge checkout
-once. All PR targets share this policy. The [#427 diagnostics](ci-stability.md),
+[tests.yml](../../.github/workflows/tests.yml) classifies the actual checkout once. PRs use their base
+branch, never their head branch. Pushes use the exact full branch ref. The [#427 diagnostics](ci-stability.md),
 work budgets and native macOS isolation remain in force. Older integration
 pilots below describe their original workflows only.
 
@@ -29,7 +29,9 @@ wrong tested SHA fails the job.
 
 | Event or change | Required checks |
 |---|---|
-| Main push, rerun of all jobs or `ci:full` | Full coverage, including documentation changes |
+| Rerun of all jobs, manual dispatch or PR labelled `ci:full` | Full coverage including native isolation, regardless of target or diff |
+| Push to `main` | Only a verified documentation-only range gets the documentation checks below; all other pushes require full coverage |
+| Ordinary PR targeting `refactor/minimal` (Draft or Ready), or push to that branch | Ruff and selected Ubuntu tests: four-module probes plus affected tests. Check changed guides and Skill instructions as applicable. Skill inventory changes fall back to full |
 | Only listed Markdown guides or edits to existing Skill instructions | Whitespace and local inline links in changed pages, plus incoming links to deleted pages. Skill edits also check the actual registered files, metadata and installation |
 | Other Draft | Ruff and selected non-isolation pytest, for feedback only |
 | Other Ready PR, including each subsequent head | Full coverage |
@@ -37,14 +39,31 @@ wrong tested SHA fails the job.
 The workflow listens for opening, reopening, synchronization, transition
 to Ready and label additions. Adding `ci:full` starts a check on the current
 head. Keep it applied to request full coverage on later Draft pushes.
-A Ready product PR cannot use Draft results. A docs-only change can finish
+A Ready product PR targeting main cannot use Draft or short-branch results. A docs-only change can finish
 without product jobs. Skipped jobs never count as executed tests.
+
+For pushes, verify the event's before and after commits, tested HEAD, complete
+history and before-to-after ancestry. Inspect both the net diff and every commit
+introduced in the range, including intermediate changes later reverted. A
+created, deleted or forced ref, missing commit or empty net diff cannot prove a
+docs-only push. The same document checker uses the exact before commit and
+checks incoming links to deleted pages. No event path filter or manual list of
+the last commit's paths can substitute for that proof.
+
+The short branch is not a release channel. Its quick run probes Data contracts,
+Factor returns, Engine portfolio rules and the App's personal dataset CLI
+boundary, plus package import boundaries. Add existing impact groups, changed
+test modules and matching test files for changed core sources. The fast runner
+rechecks the event selection before running, collects the selected non-isolation
+IDs independently and reconciles them with actual results. This is *not* the
+full V1/V2, optional dependency or macOS gate. If a mapped module cannot supply
+the expected coverage, the job fails; never treat its omitted cases as passes.
 
 Draft selection uses reviewed impact groups and core import and contract
 probes. Unmapped changes get those core probes. File names alone cannot
 establish marker or optional dependency ownership. CI changes include
 selector and native scheduling tests. Skill inventory changes require full
-coverage even on Draft. Ready and forced runs
+coverage even on Draft. Main Ready product PRs and forced runs
 keep all six public results. The base Ubuntu job runs all non-isolation
 tests without the optional stack. The existing ML4T check installs
 `.[test,ml4t]` separately and uses `scripts/ci.py ml4t --extras-only` for
