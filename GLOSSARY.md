@@ -160,7 +160,7 @@ Deferring a paused scheduled monthly signal to the first recovered valid session
 
 ## Frozen V1 Legacy Terms
 
-These terms remain valid solely within the frozen `src/prajnatrade/` surface and its operator docs (`ADR 0001`, [docs/legacy-v1-cli.md](docs/legacy-v1-cli.md)):
+These terms remain valid solely within the frozen `src/prajnatrade/` surface and its operator docs (`ADR 0001`, docs/legacy-v1-cli.md (`bcc2c87:docs/legacy-v1-cli.md`)):
 
 **Sealed snapshot**:
 Frozen V1 content-addressed input bundle outside Git; normally split into three partitions (`discovery`, `validation`, `final_holdout`), or discovery-only when sealed under an authorized full-history workflow.

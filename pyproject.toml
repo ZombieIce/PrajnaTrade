@@ -5,41 +5,24 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "prajnatrade"
 version = "0.1.0"
-description = "Local-first autonomous quantitative research for a five-ETF portfolio"
+description = "Local Development research with restricted data and daily account simulation"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = [
-    "jsonschema>=4.23",
-    "numpy>=2.0",
-    "pandas>=2.2",
-    "pyarrow>=20",
-    "pyarrow==26.0.1; python_full_version == '3.12.*' and platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin'",
-    "packaging>=24.2",
-    "polars>=1.0",
-    "scipy>=1.14",
-    "scikit-learn>=1.6",
-    "PyYAML>=6.0",
-]
+dependencies = ["duckdb==2.0.1", "pyarrow==26.0.1", "numpy>=2.0", "jsonschema>=4.23", "PyYAML>=6.0", "packaging>=24"]
 
 [project.optional-dependencies]
-test = ["pytest>=8.0", "pytest-xdist>=3.6", "ruff>=0.9", "uv>=0.9"]
-source = ["baostock==0.9.4"]
-ml4t = ["ml4t-backtest==0.2.2", "polars>=1.0"]
+ml4t = ["ml4t-backtest==0.2.2", "polars>=1.0", "pandas>=2.2"]
+test = ["pytest>=8.0", "pytest-xdist>=3.6", "ruff>=0.9"]
 
 [project.scripts]
-prajnatrade = "prajnatrade.cli:main"
-prajnatrade-agent = "prajnatrade.cli:agent_main"
-prajna-validation = "prajna_core.governance.cli:main"
-prajna-shadow = "prajna_core.shadow.cli:main"
-prajna-data = "prajna_core.data.cli:main"
-prajna-universe = "prajna_core.universe.cli:main"
-prajna-factor = "prajna_core.factor.cli:main"
-prajna-define = "prajna_core.registry.define:main"
-prajna-discovery = "prajna_core.discovery:main"
-prajna-setup = "prajna_core.workspace.cli:main"
+prajna-discovery = "prajna.app:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["prajna", "prajna.*"]
+
+[tool.setuptools.package-data]
+"prajna.shadow" = ["board/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -47,8 +30,3 @@ markers = [
     "isolation: requires the real macOS sandbox_init boundary; excluded in nested/sandboxed sessions",
     "docker: requires a local Docker/Colima daemon and the issue 27 runner image; skipped when unavailable",
 ]
-
-[tool.setuptools.package-data]
-"prajna_core.shadow" = ["board/*.html", "board/*.css", "board/*.js"]
-"prajna_core.data" = ["layout430-macos26-arm64.bin"]
-"prajna_core.factor" = ["etf_multi_board.html"]

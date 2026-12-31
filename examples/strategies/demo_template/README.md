@@ -8,7 +8,7 @@ Copy this directory into an **external** Strategy Workspace before developing a
 private strategy. Never put private strategies, data, or research in this repo.
 
 ```bash
-python -m prajna_core.registry --strategies-root /external/PrajnaStrategies
+python -m prajna.registry --strategies-root /external/PrajnaStrategies
 # Alternatively set PRAJNA_STRATEGIES_DIR; no workspace default exists.
 ```
 
@@ -37,7 +37,7 @@ continues to execute its immutable sealed bytes, not newly edited disk files.
 
 ## Restricted execution
 
-Use `RestrictedRunner` from `prajna_core.registry`, never import the strategy in
+Use `RestrictedRunner` from `prajna.registry`, never import the strategy in
 the orchestrator. Both `normalize_plugin_parameters(package)` and
 `decide(package, context, strategy_state, parameters=None, history=...)` load the
 multi-file sealed package in a fresh restricted child. Each child installs the

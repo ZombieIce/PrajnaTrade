@@ -278,7 +278,7 @@ run name and, if confirming a preview, an ID for the exact bounds. Omitting both
 keeps the original full-dataset operation and its existing receipts. This
 method neither re-cuts data nor restores an old research grant. A requested
 strict dividend result still needs strict evidence for the actual dates.
-The manual installed [synthetic rehearsal](../../tests/acceptance_etf_scoring_window.py)
+The manual installed [synthetic rehearsal](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/tests/acceptance_etf_scoring_window.py)
 checks a 120-session prefix and exact day-by-day NAV, cash, holdings, fills and
 costs for each ledger. It is not acceptance of a real strategy or data window.
 

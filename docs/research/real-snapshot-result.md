@@ -276,7 +276,7 @@ cut-off — not a data discrepancy.
 
 ## Machine cross-check
 
-[`scripts/reconcile_real_etf_baseline.py`](../../scripts/reconcile_real_etf_baseline.py)
+[`scripts/reconcile_real_etf_baseline.py`](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/scripts/reconcile_real_etf_baseline.py)
 is a standard-library-only second implementation that does not import
 `snapshot_baseline`. It verified the snapshot ID and Discovery hash, recomputed
 the derived series, the 2022-05-23 buy, fees, receivables, NAV path and gaps,

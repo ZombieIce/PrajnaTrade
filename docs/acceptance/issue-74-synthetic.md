@@ -38,7 +38,7 @@ scripts/test.sh \
 
 ## 端到端合成场景与逐日预期/实测对账
 
-验收测试（[test_issue74_e2e_synthetic_acceptance_cli.py](../../tests/test_issue74_e2e_synthetic_acceptance_cli.py)）通过公开 CLI 依次执行：
+验收测试（[test_issue74_e2e_synthetic_acceptance_cli.py](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/tests/test_issue74_e2e_synthetic_acceptance_cli.py)）通过公开 CLI 依次执行：
 `snapshot seal` → `project init` → `plugin register` → `campaign create`（`actual-open-lot-v1` + `carry-forward-suspended-v1` + `after-close-common-v1` + `--monthly-deferral` + `--lot-size 100` + `--discovery-split 70/30`）→ `experiment submit`（本地插件 V1 与内置等权 V2）→ `round open/submit/validate/revalidate/review` → `shadow export-feed/update/report/compare`。
 
 前瞻合成账本设置初始现金 `100,000.00`、手续费 `5 bps`、滑点 `0`、每手 `100` 份，包含 2 个批准前预热交易日（W1、W2）与跨越月边界的 7 个活跃交易日（D1–D7：D1/D2 属月 M，D3–D7 属月 M+1）。下表按日核对预期与实测结果（测试以绝对误差 `1e-8` 校验）：

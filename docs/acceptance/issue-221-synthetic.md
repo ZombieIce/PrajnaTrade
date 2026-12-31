@@ -3,7 +3,7 @@
 **Synthetic, historical replay only.** The reference implementation is #217
 (`4d9a6f3`). This is a comparison target, not a verified exchange calendar,
 a real ETF result, forward performance or human sign-off. The independent
-[expected accounts](../../tests/fixtures/issue221-synthetic.json) contain
+[expected accounts](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/tests/fixtures/issue221-synthetic.json) contain
 no mutable IDs, workspace paths or clock times.
 
 ## Reproduce offline
@@ -16,7 +16,7 @@ uv sync --offline --frozen --python 3.12 --extra test
 PYTHON=.venv/bin/python scripts/test.sh -q tests/test_v2_etf_baseline.py
 ```
 
-The [two cases](../../tests/test_v2_etf_baseline.py) create separate temporary
+The [two cases](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/tests/test_v2_etf_baseline.py) create separate temporary
 workspaces. They reuse the [threshold example](../../examples/threshold/README.md),
 the Tencent/Sina-format loopback source, and the public commands behind
 definition, `prajna-data sync` and `discover`. The second case also exercises
