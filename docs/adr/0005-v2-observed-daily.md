@@ -3,7 +3,7 @@
 **Status:** Decision for [#196](https://github.com/ZombieIce/PrajnaTrade/issues/196)
 in this revision. It does not describe the installed capabilities of an older
 workspace. Check the active pin with `prajna-setup verify`; use the explicit
-[upgrade procedure](../workspace-setup.md) to change it.
+[upgrade procedure](https://github.com/ZombieIce/PrajnaTrade/blob/86de436d340a5fa01d1a86ab5e7bce239a87b88c/docs/workspace-setup.md) to change it.
 
 **Amends:** [ADR 0004](0004-v2-architecture-and-boundaries.md) §§2–4, 6 for
 the daily `observed_union` workflow only. See the [conflict index](README.md).
@@ -63,7 +63,7 @@ The data policy is therefore an explicit part of the research identity.
    days. Historical `replay` is separate from `forward` even with real
    historical prices. Synthetic results and replay are **not forward
    performance**. No broker orders, standing service or Global Shadow UI
-   are implied. See the [account contract](../contracts/observed-shadow.md).
+   are implied. See the [account contract](https://github.com/ZombieIce/PrajnaTrade/blob/86de436d340a5fa01d1a86ab5e7bce239a87b88c/docs/contracts/observed-shadow.md).
 
 ## Compatibility and consequences
 
@@ -73,5 +73,5 @@ Explicit migration of an unfrozen strategy is different from a one-off
 override. Neither converts old evidence. ADRs 0002/0003 apply when selected;
 authority still enforces its own evidence checks and overlapping-use quota.
 Repeated observations are not independent validation. The
-[synthetic evidence map](../acceptance/issue-196-synthetic.md) tests the
+[synthetic evidence map](https://github.com/ZombieIce/PrajnaTrade/blob/86de436d340a5fa01d1a86ab5e7bce239a87b88c/docs/acceptance/issue-196-synthetic.md) tests the
 mechanism, not exchange completeness or investment performance.

@@ -1,7 +1,7 @@
 # ADR conflict index / 冲突索引
 
 See [scope and transition](../architecture/v2-overview.md#scope-and-transition)
-for the current source policy and future architecture. A fixed 70/30 cut
+for the current package. This index describes earlier releases. A fixed 70/30 cut
 applies to the cycles that require it. Personal ETF research can select its
 boundary. Earlier decisions retain their original scope.
 

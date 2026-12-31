@@ -145,7 +145,7 @@ Other observations:
 
 ### 4.5 Earlier ETF comparison: cash-distribution inventory gaps (#416 P1)
 
-This section tracks **strict reviewed** inventory only. Personal Discovery may separately use pinned issuer reports under the [research-tier rules](etf-research-income.md), without extending the strict inventory.
+This section tracks **strict reviewed** inventory only. Personal Discovery may separately use pinned issuer reports under the [research-tier rules](https://github.com/ZombieIce/PrajnaTrade/blob/86de436d340a5fa01d1a86ab5e7bce239a87b88c/docs/research/etf-research-income.md), without extending the strict inventory.
 
 
 Official material reviewed on **2026-12-19 (Asia/Shanghai)**. This supplement

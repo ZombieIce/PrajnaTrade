@@ -1,12 +1,12 @@
 # Coding standards
 
-> **V1 vs V2 scope:** Rules #1, #4, #5, and #8 apply repository-wide. Rules #2, #3, #6, and #7 govern the **frozen V1 surface** (`src/prajnatrade/`, `prajnatrade-agent`, and `issue-17` acceptance artifacts). New V2 modules under `src/prajna_core/` follow [ADR 0004](docs/adr/0004-v2-architecture-and-boundaries.md) (single `src/prajna_core/adapters/legacy_v1.py` seam, zero circular imports inside `prajna_core`, and three-directory isolation).
+> Rules #1, #4, #5 and #8 apply repository-wide. Rules #2, #3, #6 and #7 apply to frozen V1 evidence and recovery only. See [earlier policy](https://github.com/ZombieIce/PrajnaTrade/blob/86de436d340a5fa01d1a86ab5e7bce239a87b88c/CODING_STANDARDS.md) for the original boundaries.
 
 Review-axis standards for PrajnaTrade: the judgement calls a reviewer must make,
 not the mechanical ones. Formatting, import order and lint belong to `ruff` and
 CI; this file does not restate them. Where a rule has a mechanical check, it
-names the check instead. Architecture and the test map live in
-[`docs/agents/architecture.md`](docs/agents/architecture.md).
+names the check instead. See the [architecture](docs/architecture/v2-overview.md#four-module-target)
+and [test map](tests/README.md).
 
 Prefer an existing implementation or a mature library when it meets the
 contract. A new layer needs a concrete consumer and a verified gap. If it
@@ -32,11 +32,11 @@ window boundaries and idempotent recovery in the existing test suite.
    #24/#26/#27 prerequisites are external, so the honest record is the only
    guard against over-claiming end-to-end acceptance.
 3. **Checked-in generated artifacts are deterministic and regenerate from
-   source.** Re-render and commit artifacts such as
-   `docs/acceptance/issue-17-report.md` in the same change, with no timestamps,
+   source.** Keep the archived #17 report with its original manifest.
+   Generate artifacts in their matching release with no timestamps,
    randomness, wall-clock values or machine-specific paths. *Why:* the
-   acceptance test byte-compares the checked-in report with a fresh render, and
-   a machine path leaks an environment and breaks reproducibility.
+   archive test checks the manifest digest and the blocked verdict.
+   Machine paths compromise privacy and reproducibility.
 4. **Tests must run alone and own their state.** Every test must pass when
    selected individually; a module-scoped fixture may build an immutable
    template, but each test copies it so no test depends on another test's
@@ -69,6 +69,7 @@ window boundaries and idempotent recovery in the existing test suite.
 
 Reviewed against these plus
 [ADR 0001](docs/adr/0001-synthetic-only-protected-research.md) and the
-[glossary](GLOSSARY.md). Legacy V1 commands and formats stay in
-`docs/legacy-v1-cli.md` (`bcc2c87:docs/legacy-v1-cli.md`); test practice stays in
+[glossary](GLOSSARY.md). See the archived
+[V1 CLI](https://github.com/ZombieIce/PrajnaTrade/blob/bcc2c87b28ae07ebb95d3313ac0c46c46921aa15/docs/legacy-v1-cli.md)
+for that release only. Current test practice is in
 [`docs/agents/testing.md`](docs/agents/testing.md).
