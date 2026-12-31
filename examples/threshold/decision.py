@@ -2,7 +2,7 @@
 
 from decimal import Decimal
 
-from prajna_core.contracts import TargetAllocationIntent
+from prajna.contracts import TargetAllocationIntent
 
 
 def crossing(current, references, threshold_pct):

@@ -70,5 +70,5 @@ window boundaries and idempotent recovery in the existing test suite.
 Reviewed against these plus
 [ADR 0001](docs/adr/0001-synthetic-only-protected-research.md) and the
 [glossary](GLOSSARY.md). Legacy V1 commands and formats stay in
-[`docs/legacy-v1-cli.md`](docs/legacy-v1-cli.md); test practice stays in
+`docs/legacy-v1-cli.md` (`bcc2c87:docs/legacy-v1-cli.md`); test practice stays in
 [`docs/agents/testing.md`](docs/agents/testing.md).

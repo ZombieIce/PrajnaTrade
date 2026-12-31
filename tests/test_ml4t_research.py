@@ -1,55 +1,58 @@
-"""Discovery-facing adapter tests; base Pandas path requires no ML4T extra."""
-
-import pandas as pd
+"""Optional arithmetic never opens or authorizes a source."""
 import pytest
+from test_rebuild_stock_window import sample as sample_window  # noqa: E402,F401
 
-from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
-from test_dev_projection import full_interval, materialize
+pd = pytest.importorskip("pandas")
+from prajna.research import ML4TResearchAdapter  # noqa: E402
 
 
-def test_adapter_features_and_training_never_read_across_the_cut(tmp_path):
-    source = full_interval()
-    result = materialize(tmp_path / "dev_snapshots", source)
-    adapter = ML4TResearchAdapter(result.path)
+def sample(n=70, gap=None):
+    dates = pd.date_range("2024-01-01", periods=n, freq="B").strftime("%Y-%m-%d").tolist()
+    bars = [dict(date=d, symbol="510300", open=100+i, high=102+i, low=99+i, close=101+i, volume=200)
+            for i, d in enumerate(dates) if i != gap]
+    return ML4TResearchAdapter(bars, dates)
+
+
+def test_lags_and_development_cut():
+    adapter = sample()
     features = adapter.features(lookback=2)
-    assert features.iloc[0]["past_return"] != features.iloc[0]["past_return"]  # no history
+    assert pd.isna(features.iloc[0]["past_return"])
     assert features.iloc[3]["past_return"] == pytest.approx(103 / 101 - 1)
     training = adapter.training_set(horizon=3, lookback=2)
-    assert training["date"].max() == source["calendar"][66]["date"]
-    assert training["label_end"].max() == source["calendar"][69]["date"]
+    assert training["date"].max() == adapter.calendar[66]
+    assert training["label_end"].max() == adapter.calendar[69]
     assert training.iloc[0]["forward_return"] == pytest.approx(107 / 104 - 1)
-    assert training["label_end"].le(result.projection.dev_as_of).all()
-
-    changed = full_interval()
-    for row in changed["raw_bars"][70:]:
-        row["close"] *= 100
-    other = ML4TResearchAdapter(materialize(tmp_path / "other", changed).path)
-    assert features.to_csv(index=False) == other.features(lookback=2).to_csv(index=False)
-    assert training.to_csv(index=False) == other.training_set(horizon=3, lookback=2).to_csv(index=False)
+    with pytest.raises(ValueError, match="Outside"):
+        ML4TResearchAdapter(sample(71).tables["bars"], adapter.calendar)
 
 
-def test_adapter_rejects_modified_artifact_instead_of_trusting_manifest(tmp_path):
-    result = materialize(tmp_path / "dev_snapshots", full_interval())
-    frame = pd.read_parquet(result.path / "bars.parquet")
-    frame.loc[0, "close"] = 1234567.0
-    frame.to_parquet(result.path / "bars.parquet", index=False)
-    with pytest.raises(ValueError, match="digest"):
-        ML4TResearchAdapter(result.path)
-
-
-def test_training_horizon_uses_calendar_not_next_available_bar(tmp_path):
-    source = full_interval()
-    source["raw_bars"] = [row for index, row in enumerate(source["raw_bars"]) if index != 65]
-    adapter = ML4TResearchAdapter(materialize(tmp_path / "dev_snapshots", source).path)
+def test_training_horizon_uses_calendar_not_next_available_bar():
+    adapter = sample(gap=65)
     training = adapter.training_set(horizon=3, lookback=2)
-    assert source["calendar"][62]["date"] not in set(training["date"])
-    assert source["calendar"][66]["date"] not in set(training["date"])
-    assert training["date"].max() == source["calendar"][64]["date"]
+    assert adapter.calendar[62] not in set(training["date"])
+    assert adapter.calendar[66] not in set(training["date"])
+    assert training["date"].max() == adapter.calendar[64]
+    empty = adapter.training_set(horizon=70)
+    assert empty.empty
+    assert {"date", "symbol", "past_return", "label_end", "forward_return"} <= set(empty)
 
 
-def test_training_horizon_covering_all_dev_sessions_has_no_eligible_labels(tmp_path):
-    adapter = ML4TResearchAdapter(materialize(tmp_path / "dev_snapshots", full_interval()).path)
-    training = adapter.training_set(horizon=70)
-    assert training.empty
-    assert {"date", "symbol", "past_return", "label_end", "forward_return"} <= set(training)
+@pytest.mark.parametrize("sample_window", ["decision"], indirect=True)
+def test_named_research_respects_revocation(tmp_path, monkeypatch, sample_window):
+    from test_rebuild_stock_window import control
 
+    from prajna.app import execute
+
+    owner = tmp_path.parent / (tmp_path.name + "-owner")
+    owner.mkdir(mode=0o700)
+    monkeypatch.setenv("PRAJNA_DATA_DIR", str(owner))
+    output = tmp_path.parent / (tmp_path.name + "-account")
+    control(tmp_path, data_kind="synthetic")
+    options = dict(workspace=tmp_path, period=1)
+    execute(output, "three", **options)
+    adapter = execute(output, "three", show=True, research=True, **options)
+    assert adapter.frame()["close"].tolist() == [10.0002, 10.0003, 10.0006]
+    assert adapter.warmup == 1
+    control(tmp_path, active=False)
+    with pytest.raises(PermissionError):
+        execute(output, "three", show=True, research=True, **options)

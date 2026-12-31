@@ -156,7 +156,7 @@ This form without a version requires one existing named freeze. It does not
 register a new dataset. With an explicit parent version and no maintenance flag the command still
 derives a strict subset. Pinned history replay without a dataset stays read-only.
 
-The [locked writer](../../native/layout430/README.md) groups column chunks
+The [locked writer](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/native/layout430/README.md) groups column chunks
 across the original warmup and Development days only. The operator checks
 current rights and the original evidence for open, close, suspension and the
 associated clocks. The derived files are keyed to the source, Build, dataset,

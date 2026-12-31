@@ -10,7 +10,7 @@
 
 ## 复跑
 
-被验收的应用源码来自提交 `215ebdbadac26d72834f031a4c127003d24ce2bb`，本次交付增加回放测试与证据索引。复跑时从包含[验收测试](../../tests/test_issue35_synthetic_acceptance_cli.py)的交付提交运行以下命令，`code-commit.txt` 记录该次实际 checkout。
+被验收的应用源码来自提交 `215ebdbadac26d72834f031a4c127003d24ce2bb`，本次交付增加回放测试与证据索引。复跑时从包含[验收测试](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/tests/test_issue35_synthetic_acceptance_cli.py)的交付提交运行以下命令，`code-commit.txt` 记录该次实际 checkout。
 
 ```sh
 python -m pip install -e '.[test]'

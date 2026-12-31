@@ -17,6 +17,20 @@ before adding preparation or permission steps. For the [four-module target](docs
 check [reuse and retirement](docs/agents/delivery.md#personal-research-and-data-reuse)
 in every batch. Preserve active research and recovery until a separate cutover decision.
 
+## Single-package rebuild
+
+Follow [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414#四模块最小架构)
+and [the retirement checks](docs/agents/review-acceptance.md#four-module-review).
+Keep Data, Factor, Engine and App in one product package, `src/prajna`.
+Use the [takeover criteria](https://github.com/ZombieIce/PrajnaTrade/issues/414#单包业务接管验收).
+The development lead owns App and integration. Three parallel contributors
+own Data, Factor and Engine. Reuse working algorithms and ingestion evidence.
+Connect the normal research, validation and tracking commands in one batch.
+Use focused tests while developing. The lead verifies the integrated package
+once and reuses unaffected development-window results under the review rules.
+Keep named research to one step within coverage. Leave active installations,
+accounts and scheduled work untouched until a separate cutover decision.
+
 ## Agent skills
 
 ### Engineering delivery
@@ -41,9 +55,7 @@ Use the single-context root [glossary](GLOSSARY.md) and [ADR index](docs/adr/REA
 
 ## Context
 
-- **V2 Architecture:** [docs/architecture/v2-overview.md](docs/architecture/v2-overview.md) and [ADR 0004](docs/adr/0004-v2-architecture-and-boundaries.md) with [ADR 0005](docs/adr/0005-v2-observed-daily.md) for #196 observed daily only and [ADR 0006](docs/adr/0006-v2-calendar-migration.md) for new #218 consumers — `src/prajna_core/` Strangler-Fig layout, ML4T + `a-stock-data` boundaries, and three-directory isolation.
-- **V2 Contracts:** [docs/contracts/README.md](docs/contracts/README.md) — cross-module logical contracts.
-- **Legacy V1 Architecture (Frozen):** [docs/agents/architecture.md](docs/agents/architecture.md) — frozen `src/prajnatrade/` modules, trusted stores, and v1 CLI flows (no new V2 features).
+- V1 and V2 references describe prior installations and recovery. New work follows #414.
 - **Tests:** [docs/agents/testing.md](docs/agents/testing.md) — how the suite is run and what each test file covers.
 - **Standards:** [CODING_STANDARDS.md](CODING_STANDARDS.md) — review judgement calls; mechanical rules live in ruff/CI.
 - **Worktrees:** [docs/agents/worktrees.md](docs/agents/worktrees.md) — parallel worktree workflow.

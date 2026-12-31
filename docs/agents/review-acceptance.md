@@ -17,6 +17,58 @@ Record each outcome separately. Not run, partial, blocked and not applicable
 are not passes. A user verdict binds the reviewed SHA, sample scope, entry,
 expected vs actual result and explicit decision with date. Silence is pending.
 
+## Four-module review
+
+Apply [#350](https://github.com/ZombieIce/PrajnaTrade/issues/350#架构精简与等价验收)
+in the existing review above.
+
+- For each new check or lock, name the ordinary failure and why existing
+  transactions or isolation cannot handle it. Exclude deliberate writes
+  bypassing SQLite locks. Test ordinary concurrency, recovery and isolation.
+- Keep sample names and parameters in configuration. Exercise a second
+  configuration without changing the shared path. Reuse ingestion checks.
+- Test business outcomes and actual reads. Check runtime callers, packaging
+  and recovery. Move useful assertions and remove obsolete code with its
+  exclusive tests. A test alone does not justify retaining a retired path.
+- Probe removal of both legacy packages and layout430 in a disposable clone.
+  Record the first failure. Count only delivered deletions. Remove unused groups
+  immediately. For live capabilities, name the last consumer, verify its
+  replacement, then remove the old path in the same batch.
+- Install the wheel offline in a clean environment outside the repository.
+  Check static and lazy imports, worker startup, external strategy execution
+  and rejection of in-repository strategies. Neither legacy package may resolve.
+  Exercise ingestion, month consolidation, event and minute reads, restore and
+  append, Validation usage, Web refresh and idempotent paired account recovery.
+- Use small cases during development. Do not run the long portfolio windows
+  in individual workstreams or at intermediate integration points. After the
+  batch is frozen, the lead verifies the complete flow once. For each window,
+  cite prior results and their original version if inputs and relevant behavior
+  are demonstrably unchanged. Run affected or uncertain windows once each,
+  including changes to signals, timing or accounting. After a fix, check only
+  the affected cases. Keep release CI and native isolation checks separate.
+
+For [single-package acceptance](https://github.com/ZombieIce/PrajnaTrade/issues/414#单包业务接管验收),
+use the same evidence record and distinguish the installed system from the candidate.
+
+- Round registered ETF units once per account. At a ratio of 0.36555 rounded
+  up, 4,000 plus 6,000 becomes 3,656. Conserve lots and suspended NAV through
+  the close and resumption. Compare targets, costs, benchmark and fills under
+  the same frozen strategy, including an all-negative ranking.
+- Apply limits, dividends and corrections as known at the relevant time.
+  Never use final daily volume to size opening fills. Label price-only trials.
+  Track stable security and field usage plus frozen requests across recovery.
+- Start from an empty workspace via normal commands. Replay admitted inputs
+  through existing source adapters. Check increments, missing status, corrected
+  cash distributions and restart. Compare stock and ETF factors across horizons,
+  reopen saved variants and evaluate fixed definitions in the strategy. Reuse
+  the optional Polars comparison where applicable. Freeze a candidate, validate
+  on synthetic holdout data and start a separate tracking account explicitly
+  in the isolated workspace. Sample fallbacks do not qualify.
+- Keep HTTP reads local. Share quotes for valuation only. Check independent
+  failures and separate daily close evidence. Exercise the scheduler entry
+  offline with persisted retry and concurrent restarts. Check one update per book.
+  Keep external strategies and Validation restricted. No live cutover.
+
 ## What can carry forward?
 
 Classify by **highest impact**, not extension. Risk is neither [CI execution
@@ -26,8 +78,9 @@ Use the [current routing rules](ci.md) for documentation and Draft feedback.
 Require all six checks for product acceptance, independent review and native
 approvals. Apply `ci:full` to trigger full coverage on a Draft or documentation
 change. Verify the latest merge tree, run and attempt, full base and macOS
-results and both ML4T extra modules. Never reuse a cancelled run or count a
+results and the complete ML4T research lane. Never reuse a cancelled run or count a
 skipped job as executed. Stage and overall reviews require full coverage.
+Stage and final acceptance also require independent wheel and editable installation checks.
 
 | Risk | Impact | Review focus |
 |---|---|---|

@@ -13,7 +13,7 @@ a named second researcher, and it reads only the sealed Discovery partition.
 | Discovery partition | 656 sessions, 2022-05-20..2025-01-27, hash `1fb6d1db77c25c35ded5ea5e82655b81e3581878ee3d74526bdc57d324e75f54` |
 | Baseline (base case) | [`real-discovery-baseline.json`](real-discovery-baseline.json) — 100,000 cash, 5 bps, 0 slippage |
 | Baseline (high cost) | [`real-discovery-baseline-high-cost.json`](real-discovery-baseline-high-cost.json) — 100,000 cash, 20 bps, 10 bps slippage |
-| Script | [`scripts/reconcile_real_etf_baseline.py`](../../scripts/reconcile_real_etf_baseline.py) — standard library only; does **not** import `prajnatrade.snapshot_baseline` (or any package module) |
+| Script | [`scripts/reconcile_real_etf_baseline.py`](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/scripts/reconcile_real_etf_baseline.py) — standard library only; does **not** import `prajnatrade.snapshot_baseline` (or any package module) |
 | Machine output | [`real-snapshot-reconciliation.json`](real-snapshot-reconciliation.json) |
 
 The script verifies that the snapshot ID is the SHA-256 of the canonical

@@ -1,12 +1,29 @@
 # PrajnaTrade 现有功能与使用边界
 
+**单包接管范围**　按 [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414#单包业务接管验收) 整批核正常入口。覆盖按名首建和日增量、股票及 ETF 因子复用与权益、发现、独立验证、跟踪、网页及盘后续接。下列旧版记录仅证明各自版本，新包离线结果与现场切换分列。
+
+**本次交付**　下方旧版记录仅作历史对照，禁止 BaoStock 新调用或回退。重建安装只提供 `prajna-discovery`，旧研究循环、预审批比较、旧验收报告生成和旧 HTML 面板已退。旧版未结事项由原环境核对。
+
+个人研究沿用已配置的独立受信目录 `PRAJNA_DATA_DIR` 和已入库的 Development 工作区。受信目录须为当前用户私有的绝对路径，与账户目录分开。每个账户根用 `state.sqlite`，用样与撤销留在受信端的 `owner.sqlite`。只备份账户不能保留这两类记录。活跃 WAL 库应使用 SQLite 在线备份，勿单独复制数据库主文件。
+
+```sh
+prajna-discovery --root "$ACCOUNT" run three --stock-workspace "$STOCK"
+prajna-discovery --root "$ACCOUNT" run history-a --etf-workspace "$ETF"
+```
+
+同范围复读用 `show`，核验历史和输入用 `audit`。十股样例默认 20 日，改周期用 `--period`。ETF 样例沿用 120 日预热。指定已存在的受限策略包用 `--strategy`，参数用 `--parameters` 传符合包声明的 JSON 对象。真实 Development 不开放验证和影账。验证和影账只作合成测试，不能据恢复副本认定首次盲验。
+
+## 旧版与独立候选记录
+
+以下各节是先前安装与独立验收的历史索引；其中的工具名、默认口径和安装步骤均不代表新包入口。既有 BaoStock 归档仅按原权利离线复用，缺档即停；不启用新请求、日历、重试或回退。
+
 本文回答三个问题：**现在能做什么？从哪个入口开始？要完成新的研究还差哪一步？** 以已合入 main 的实现为准。研究工作区可能固定在旧版，先用 `prajna-setup verify` 核对安装版本。
 
 首轮盘点基线为 [affe51b0](https://github.com/ZombieIce/PrajnaTrade/commit/affe51b01362fcd1aee7c00e4b8a36ab234b6aaf)（2026-12-17）。文末按合入记录维护。这里只记录产品能力与证据边界。ETF 稳定版见 [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414)，[#218](https://github.com/ZombieIce/PrajnaTrade/issues/218) 保留历史结论，命令细节见各节链接。本清单不授予取数、验证、账户或发布权限。
 
 [当前排期 #218](https://github.com/ZombieIce/PrajnaTrade/issues/218) · [共用数据读取设计](architecture/v2-overview.md#named-etf-data-reuse) · [交付分工 #350](https://github.com/ZombieIce/PrajnaTrade/issues/350)。下文的产品阶段、旧批次和证据编号仅用于识别适用范围。
 
-**范围提示**　[当前来源与架构边界](architecture/v2-overview.md#scope-and-transition)区分主线、独立日线库和四模块目标。当前项目不启用 BaoStock。历史来源、安装依赖和旧档格式仅说明已有实现。独立看板的验收记录不代表本版已切换。#430 只保留现库维护与恢复。四模块是重构目标，独立候选的实测不代表主线已经交付。
+**范围提示**　[当前来源与架构边界](architecture/v2-overview.md#scope-and-transition)区分主线、独立日线库和四模块目标。当前项目不启用 BaoStock。历史来源、安装依赖和旧档格式仅说明已有实现。独立看板的验收记录不代表本版已切换。#430 只保留现库维护与恢复。四模块的本地验收不代替主线托管回归，也不代表现用环境已经切换。
 
 **本地看板联调范围**　已有原固定篮子且明确选择样本内探索时，看板价格样例可用 `--dataset 名称`，无需手填版本编号。只取当月已结算价格和状态，不产生交易。普通样本不能用来开正式账户。见[原入口与边界](contracts/etf-personal-dataset.md#ordinary-dashboard-price-sample)。
 
@@ -29,13 +46,19 @@
 
 ## 2. 三条数据路径怎么选
 
+**[独立日线库](contracts/daily-lake.md)（#471，隔离候选）**。只接获准的独立开发区。保留现用入口、研究报告和账户，未部署或切换。
+
+- **按名研究**。受信端准备独立根、当前许可与来源证据，环境预置 `daily` 和离线扩展。ETF 原价组合首次运行可由 `ensure_prices` 建库。已有覆盖用 `prajna-discovery etf` 或 `prajna-discovery stock` 直接运行，可预览、续看和比较。缩池、换窗、改参复用已备数据。每次只读所需范围和预热，复核现权、时点、实体和留出。缺件拒绝，不回退。
+- **行情更新**。受信端用 `acquire_tdx_daily` 和 `tdx_daily.publish_day` 按交易日共用通达信原包，无须当日 Quark。股票历史年片独立核准，稳定月按日分行组。受限小池使用共享精确片，更正同步切换来源和覆盖，旧版可复读。用 `inspect_status` 区分已证状态与未明缺口。可查询价格不代表可成交。
+- **已测范围**。连续三日真包覆盖沪深北股票样本、研究 ETF 和指定指数。按名查看用 `prajna-discovery stock --workspace <独立根> prices --dataset <名称> --session YYYY-MM-DD`，可用 `--symbols` 缩池。另以独立历史输入验证六 ETF 和十股原价研究。分钟按需，跟踪池竞价独列。含息、全市场策略、正式 Validation 和 Shadow 另验。
+
 **最容易混淆的是选了代码、取得行情、获准让策略读取行情这三步。** 它们由不同入口完成。先确认使用哪条路径，再谈扩展。
 
 ### 2.1 个人 ETF 历史与原三 ETF 实测范围
 
 新个人命名数据集用 `etf-history --dataset` 入库、`etf-dataset` 确认切点。新研究可在首次确定范围时明确选 `--explore`，只用已开放历史，保存预热与计分区间。因子和回测结果标记样本内，不开放正式验证或跟踪。未选仍需确定保护切点，原留出不变。已有冻结直接改参，旧研究按原 Grant 复读。 #457 在原归档、当前许可和同一保护日历内，可用[独立历史预览和确认](contracts/etf-history.md#independent-history-within-one-original-frozen-archive) 为新篮子选独立连续预热起点，确认来源后沿用原命名切点入口；旧冻结与普通缩池规则不变。
 main 已含 #442 的 513500 份额拆分和 #444 的计分子窗、探索含息入口。真实含息验收待补。
-独立合成入库已验证无逐日行情副本的跨日列块、旧版混合增量、固定复读、备份恢复与中断续写。pip 和 uv 从主包使用同一[固定摘要的原生组件](../native/layout430/README.md)。本候选个人 ETF 新入库按标的和不可变内容写一份行情文件，日线和状态不再另写逐日行情正文。保留原件、规范包、日历、证券信息和签收。原生目标按列连续，其他平台保留标准单文件日行组。Darwin arm64 的 CPython 3.12 安装固定 PyArrow 26.0.1，其预编译轮子最低为 macOS 12。原生写入仍要求 Darwin 25 及以上，其他平台安装不比较内核版本。
+独立合成入库已验证无逐日行情副本的跨日列块、旧版混合增量、固定复读、备份恢复与中断续写。pip 和 uv 从主包使用同一[固定摘要的原生组件](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/native/layout430/README.md)。本候选个人 ETF 新入库按标的和不可变内容写一份行情文件，日线和状态不再另写逐日行情正文。保留原件、规范包、日历、证券信息和签收。原生目标按列连续，其他平台保留标准单文件日行组。Darwin arm64 的 CPython 3.12 安装固定 PyArrow 26.0.1，其预编译轮子最低为 macOS 12。原生写入仍要求 Darwin 25 及以上，其他平台安装不比较内核版本。
 
 固定十二只合成配方可在隔离工程环境对照逐日布局和跨日连续列块。物理索引和签收身份不同，不能互换冻结。个人研究入口不变。
 
@@ -60,7 +83,7 @@ prajna-setup verify
 prajna-data etf-history --start 2020-01-01 --end 2025-12-31 --preview
 ```
 
-1. **旧档复用。** 按 [#454](https://github.com/ZombieIce/PrajnaTrade/issues/454) 禁止 BaoStock 新取数、日历、重试和隐式回退。用原范围与 `--offline --version` 精确复读已获准的分片。缺档报告并停止。参见 [入口实现](../src/prajna_core/data/etf_history.py)。
+1. **旧档复用。** 按 [#454](https://github.com/ZombieIce/PrajnaTrade/issues/454) 禁止 BaoStock 新取数、日历、重试和隐式回退。用原范围与 `--offline --version` 精确复读已获准的分片。缺档报告并停止。参见 [入口实现](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/src/prajna_core/data/etf_history.py)。
 2. **质量与时点。** 保留未复权价格、单位、缺报、零成交和隔离原因。获准私存的原生 BaoStock 未复权 ETF 日线按来源和单位判定，不按代码放行；整元成交额超出价量两界不超过 0.50 元时保留原值并提示，区间内的小数成交额正常保留；真实冲突及占位价不能冒充有效成交。经济生效、历史可见证据、实际收件和可查询时间分开。精确证据、可信同期上界和 L3 探索假设需要区分。今天下载不能证明当日系统已收到。
 3. **旧 Grant 路径的授权与切分。** 从同一发布版本经 `authorize-etf-research` → `build-daily --cycle-reference` → `cycle-daily` → `project-daily`。Build 固定读哪些版本、字段和区间，周期固定共同起点、预热及一次 70/30 切分。按交易日取前 70% 向下取整为 Discovery，其余为 Validation。各策略不因参数变化重新切分，后续缺口仍留在日历上。研究代码只得到允许的投影。[Build 契约](contracts/daily-build.md) · [周期契约](contracts/daily-cycle.md)
 4. **使用和撤权。** 新许可按明确期限签发；只有来源明确允许的个人归档探索研究才可显式选择持续到撤销，来源限制仍生效。 审阅、研究、拟合权限分开。读取和缓存复用都核对现权。可用 `revoke-etf-research` 撤销。升级后旧授权不继承，只有可核验的历史链能跨代撤销。重叠计数只计可证明属于同一物理工作区的历史；链不完整时显示未知，不能据此宣称样本独立。[撤权](https://github.com/ZombieIce/PrajnaTrade/pull/409) · [重叠披露](https://github.com/ZombieIce/PrajnaTrade/pull/410)
@@ -138,11 +161,11 @@ prajna-data etf-history --start 2020-01-01 --end 2025-12-31 --preview
 
 **个人探索含息（#416，由 #444 合入）。** `prajna-data etf-income` 可准备已证实区间的版本，`etf preview/run --dividends research --income-version …` 在现有授权内离线使用。区分实际事件、已核实零分红和缺证，个人研究不等于严格 reviewed。新浪基金分红历史与后复权因子是同源核对；在线未留原件只供诊断、不得用于含息；已留存的定期报告和必要的实施公告由操作人核实，本工具不声称自动审阅 PDF。任何标的证据不足时全组合只算价格。见[准备与验收边界](research/etf-research-income.md)。未做新真实采集、六 ETF 实测、正式验证或 M2 验收。
 
-**可选现金分红研究。** 场内公告的登记、除息和红利发放日期仅接受本次分红方案后能完整识别的确定日期栏（已支持的登记、除息、发放、划拨/清算/结算栏）；未知栏目/残留和无法区分的场所标签不认定事件；金额和份额单位必须来自完整方案栏的明确正数和单一单位；V2 公告归档遇缺失或零金额时拒绝覆盖证明，不据此认定已核实零分红；旧 V1 沪深采集遇已识别的现金分红公告无法解析时同样中止本次同步，保留既有版本，不将此公告解释为无事件；这不扩展旧来源权限或其他覆盖规则。不以后一栏的日期补前一栏，只有场外发放日、场内日期不唯一或只给出备选日期/日期范围时不认定本次现金事件。 在组合的 `etf preview` 和 `etf run` 使用相同的 `--dividends reviewed`。复用[已核对的交易所公告枚举](research/real-etf-data-sources.md#4-corporate-actions)，不下载行情。仅当所有标的及全可见区间均有证明、估值完整时，按登记日收盘份额和场内到账日计算含现金分红的总收益。缺覆盖只做价格研究，已核实权益单列但不注入资金。价格收益在含息账户中为同一组实际模拟成交扣除累计分红的贡献，并非重跑不分红策略。历史默认报告仍按原口径恢复，不与新口径混排。流水、风险输入、非可用应收和到账日收盘的转换见[合成金样](../tests/test_v2_etf_income.py)。本批未执行真实研究、未验收 M2，亦不代表单独支持任意货币 ETF 收益分配方式。
+**可选现金分红研究。** 场内公告的登记、除息和红利发放日期仅接受本次分红方案后能完整识别的确定日期栏（已支持的登记、除息、发放、划拨/清算/结算栏）；未知栏目/残留和无法区分的场所标签不认定事件；金额和份额单位必须来自完整方案栏的明确正数和单一单位；V2 公告归档遇缺失或零金额时拒绝覆盖证明，不据此认定已核实零分红；旧 V1 沪深采集遇已识别的现金分红公告无法解析时同样中止本次同步，保留既有版本，不将此公告解释为无事件；这不扩展旧来源权限或其他覆盖规则。不以后一栏的日期补前一栏，只有场外发放日、场内日期不唯一或只给出备选日期/日期范围时不认定本次现金事件。 在组合的 `etf preview` 和 `etf run` 使用相同的 `--dividends reviewed`。复用[已核对的交易所公告枚举](research/real-etf-data-sources.md#4-corporate-actions)，不下载行情。仅当所有标的及全可见区间均有证明、估值完整时，按登记日收盘份额和场内到账日计算含现金分红的总收益。缺覆盖只做价格研究，已核实权益单列但不注入资金。价格收益在含息账户中为同一组实际模拟成交扣除累计分红的贡献，并非重跑不分红策略。历史默认报告仍按原口径恢复，不与新口径混排。流水、风险输入、非可用应收和到账日收盘的转换见[合成金样](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/tests/test_v2_etf_income.py)。本批未执行真实研究、未验收 M2，亦不代表单独支持任意货币 ETF 收益分配方式。
 
 **组合数据投影（工程优化）。** 已核对的同次 Discovery 分区头只复用内存中的元数据；每个行情分区仍在读取前重新核验当前许可、截止时间和原始内容。现有策略、冻结切分、含息与价格口径以及回执格式不变。见[性能与边界证据](research/etf-discovery-projection-performance.md)。
 
-[合成回归](../tests/test_v2_etf_research.py)仅验证工程机制。新增组合真实本地使用、许可内补数、同口径五 ETF 对照和 M1 用户结论见 [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414) 与 [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415)，未有对应记录前均待验。不可用 #247/#297 原案例推定 M1 通过，或据此进入正式验证及模拟账户。
+[合成回归](https://github.com/ZombieIce/PrajnaTrade/blob/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344/tests/test_v2_etf_research.py)仅验证工程机制。新增组合真实本地使用、许可内补数、同口径五 ETF 对照和 M1 用户结论见 [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414) 与 [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415)，未有对应记录前均待验。不可用 #247/#297 原案例推定 M1 通过，或据此进入正式验证及模拟账户。
 
 M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程验证**：已准备的离线依赖环境可通过正式 Discovery 入口执行示例策略并恢复同一回执。冷准备诊断曾触及现有超时，未作为通过或新增 CI 门槛。真实五 ETF 原研究的恢复、运行和 M1③ 人工验收仍待办；本阶段不读取 Validation。
 
@@ -251,8 +274,8 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 ## 8. 安装、旧版兼容和工程保障
 
 - `prajna-setup` 负责 `init`、`verify`、`repair`、`upgrade`。平台、研究工作区和私有数据分开管理。用 `verify --require-isolation` 检查隔离能力。升级后旧授权不会自动变成新版读权限，撤销前代授权需要可信工作区链。
-- [架构说明](agents/architecture.md)与[旧版 CLI](legacy-v1-cli.md)保留 V1 的 `prajnatrade`、`prajnatrade-agent`、快照、研究批次、准入与跟踪路径。旧项目可查 [prajnatrade-research](../.github/skills/prajnatrade-research/SKILL.md)。新研究优先查本文的 V2 分阶段入口，旧项目记录不自动跨版本通用。
-- [ML4T 回测适用范围](acceptance/issue-152-ml4t-backtest-verdict.md)限相应研究场景。独立回测适配器列入退役计划，研究能力单列。依赖可用和正式策略验证是两项不同的判断。
+- [架构说明](agents/architecture.md)与旧版 CLI (`bcc2c87:docs/legacy-v1-cli.md`)保留 V1 的 `prajnatrade`、`prajnatrade-agent`、快照、研究批次、准入与跟踪路径。旧项目可查 [prajnatrade-research](../.github/skills/prajnatrade-research/SKILL.md)。新研究优先查本文的 V2 分阶段入口，旧项目记录不自动跨版本通用。
+- [ML4T 回测适用范围](acceptance/issue-152-ml4t-backtest-verdict.md)为历史评估。保留 ML4T 研究投影，成交回放使用原生 A 股适配器。
 - macOS 分组隔离测试将合成工作区放在较浅的独立临时目录。只改变测试目录，旧 Grant 与个人命名入口的运行规则和核验次数不变。
 - [CI 规则](agents/ci.md)按实际目标分支区分纯文档检查、Draft 快测、短期重构分支四模块快测和完整回归。main 推送仅在整段可证为纯文档时走文档检查。每个重构批次核清入口、共享依赖与消费者并随批补映射，未明影响回全量；共享读写、安装、CI 和适配器清退的首次组合继续走完整门禁。完整回归覆盖基础和 ML4T 环境、导入、代码检查、原生 macOS 隔离及分片汇总。[工程诊断](agents/ci-stability.md)记录脱敏错误类型和超时边界。可选依赖跳过项需按对应验收要求单独核实。CI 通过不能替代真实数据体验。Linux CI 失败时只补充固定类别的诊断提示；不公布异常原文，不改变放行条件或研究能力。
 
@@ -266,9 +289,11 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 
 | 合入索引 | 对功能清单的影响 |
 |---|---|
+| 四模块 P0 单包 | 仓内仅保留 `prajna`。按名运行、查看与显式审计沿用独立账户。因子定义排除未来收益统计，严格双账在同日共同收盘前显示待结。仓外安装、原生隔离及已准开发窗本地复验，不代签托管 CI、发布、现场切换或新数据授权。 |
 | 短期分支四模块快测与 main 纯文档推送 | 功能无变化。仅调整 CI 路由；main 代码合入、手动全量与原生隔离门禁不减。个人研究入口、入库、复用和运行权限不变。 |
 | 四模块重构与精简口径 | 功能无变化。核对现库维护、候选与主线范围、接续和清退条件。个人研究入口、数据与账户不变。 |
 | PR 检查提速 | 功能无变化。核对同 PR 取消、文档和 Draft 分流、Ready 与强制全量、基础环境及 ML4T 专属模块。个人研究入口、入库与运行权限不变。 |
+| #471 · 独立日线候选 | 通达信日包、股票月片、按名受限读及原价研究，复用解码、快照和执行器。合并版本查询，清理重复别名。现用数据路径、旧报告和账户保留。 |
 | #430 · 迁移后价格回测与共享执行器 | 原版或精确父版成员优先，复用单次准入证据并保留冻结分片顺序。共享执行器对稀疏 ETF 历史逐帧转换一次。发布前核对选中成员和更正来源。修订前两次真实开发区长窗新算均低于 30 秒，查看仍超 2 秒。 |
 | #454 / #430 · 看板联调候选 | 固定价格样例账按名称引用普通样本内成员，同批报价不记账，按当月有效日接续。独立依赖看板入口，未开启真实 Shadow 账户或自动调度。 |
 | #430 · 原供数版本整理 | 区分旧开发列与原归档。隔离样例验证逐日整理、重叠引用、重复与恢复。日常取数仍受原字段和阶段约束。 |
@@ -342,3 +367,6 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [#394](https://github.com/ZombieIce/PrajnaTrade/issues/394) · 通用 ETF 因子框架与用户入口 | 复用原有 #393 算子、现有 Data 及收藏；合成覆盖自由标的/窗口、共同参数样本、表达式和固定交接。按冻结数据分组浏览、收藏选择已有策略，不需内部编号；不读额外市场正文、不授予决策权。真实报告仅只读兼容，#273 尚待用户。 |
 | 股票历史日线个人研究（候选） | 既有 Data 原档只读复用，明确个人盘后假设与实收分列；停牌后派生值按同一原指标桥接，无假造价格，原严格模式、事件时点及 ETF 路径保留。采用原股票收盘信号、次日模拟撮合、估值，非正式验证。日级独立候选不受全部成员交集限制，成交与估值分列，停牌及风险警示不虚构回款。物理旧版全量校验仍保留。 |
 | [#466](https://github.com/ZombieIce/PrajnaTrade/pull/466) · 文档分工和版本边界 | 功能无变化。核对现库 ETF 读取、来源限制、因子与报告复用、验证和跟踪范围。总工直接办理纯文档，安装、数据与调度不变。 |
+| 单包接管规范（本地） | 本次仅调整验收。开发用定向小样，合流冻结后一次验完整入口，受影响长窗各核一次，其他注明原证据版本。未发布或切换。 |
+| 1A-1 入口（本地候选） | 个人研究沿用 `prajna-discovery etf … resume`。具名价格报告按现权复读封存结果，`--verify-inputs` 另核输入。退役 ML4T 回测适配器，保留研究接口。 |
+| [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414#单包业务接管验收) · 四模块 P0 交付候选 | Data、Factor、Engine、App 统一单包，Development 按名运行、复读与显式审计；冻结因子、合成验证与独立双账、缺项与并发恢复通过本地验收。真实向前行情、正式验证/跟踪、发布与安装切换均不在本次范围。托管 CI 以本次提交实际结果为准。 |

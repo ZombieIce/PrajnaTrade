@@ -48,6 +48,11 @@ The user decides business changes, human acceptance, Ready, merge and release.
 An ownership change alone grants none of those permissions. Keep existing
 review and CI requirements. Authors cannot supply their own independent review.
 
+- **Four-module development lead** owns App, Validation, Shadow, integration
+  and scheduling. Three parallel contributors handle Data, Factor and Engine.
+  [Current acceptance](review-acceptance.md#four-module-review) covers the
+  isolated candidate. Live accounts and schedules keep their existing owners.
+
 ## Assignment checklist
 
 ### 每次派工、接单和验收必核的八条
@@ -65,7 +70,7 @@ review and CI requirements. Authors cannot supply their own independent review.
 | 7 自主权限 | 明确可自行处理的修复、测试和恢复，以及停止条件。有效范围内不重复请示；缺权、撤回或耗尽不得绕行。真实留出、账户、合入和发布沿用原决定边界。 |
 | 8 个人研究 | 写清原步骤、改后步骤、等待与手工操作增减及必要性。已有覆盖不重取、重洗、重登、重切或要求手工制包，保留现权、完整性、时点和留出隔离。 |
 
-缺项由派工人和接单人用现有证据补齐；只有影响方向、权限或不可逆动作的缺口才暂停对应部分。总工审设计、重复建设与最终用户结果，Dot 负责工程组织、技术选择与交付证据。沿用已有独立评审，不新增审批、会签或固定等待。
+缺项由派工人和接单人用现有证据补齐；只有影响方向、权限或不可逆动作的缺口才暂停对应部分。总工审设计、重复建设与最终用户结果，执行负责人负责工程组织、技术选择与交付证据。沿用已有独立评审，不新增审批、会签或固定等待。
 
 ## Personal research and Data reuse
 
@@ -106,7 +111,8 @@ user steps, ingestion versus run work, checks performed and remaining gaps.
 Keep [#413](https://github.com/ZombieIce/PrajnaTrade/pull/413) closed for
 traceability. Use #393 and #394 for factor scope and #465 for the shipped work.
 
-Do not infer any permission to download, retain, validate,
+Use only the temporary `refactor/minimal` branch for authorized rebuild PRs.
+Keep retired work and unrelated PRs out of the assignment. Do not infer any permission to download, retain, validate,
 trade or publish from the technical plan.
 
 Use the current issue bodies. Earlier plans, comments, test names and archived
@@ -193,7 +199,7 @@ strategy, main-board history, purchase or main merge is required for #247.
 Before scoping a feature, compare the [capability guide](../CAPABILITIES.md)
 with current main. Describe the user task, reusable workflow, verified data
 scope, remaining gap and smallest user-visible acceptance case.
-For every PR into main, the owner updates affected sections and adds one log entry
+For every PR into main, the delivery owner updates affected sections and adds one log entry
 in the same PR. For unchanged behavior, record what was checked and why
 there is no capability change. Independent review checks the claims against
 the candidate and distinguishes synthetic evidence from real use. The owner

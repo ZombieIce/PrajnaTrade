@@ -70,8 +70,8 @@ full traces, SQLite ledgers, JSON summary, environment hashes and container
 inspection receipts. The summary SHA-256 is
 `bd13bdc8738e148d9c1cdedac0cbcd70d2bef2353e7aab61d6368d134b500120`.
 
-To replay, use [the acceptance script](../../scripts/acceptance_real_discovery_mock.py)
-with a fresh output directory inside both containers. The trusted phase runs
+The [historical script](https://github.com/ZombieIce/PrajnaTrade/blob/c0ec74345c264a0d6251c153fbb212ee4d1f086c/scripts/acceptance_real_discovery_mock.py)
+used a fresh output directory inside both containers. The trusted phase runs
 `python /mock.py /projects setup --store /snapshot --snapshot-id <approved-snapshot-id>`
 with only the two approved files under that snapshot ID. The offline research
 phase omits that mount and runs `python /mock.py /projects verify --forbid <path>`.

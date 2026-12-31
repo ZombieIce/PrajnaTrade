@@ -3,6 +3,12 @@ name: prajna-discovery
 description: Preview, run, compare or resume ETF portfolio research (永久组合、全天候、风险平价、季度调仓), run V2 Discovery, or prepare an eligible frozen submission.
 ---
 
+# Select by installed release
+
+For the single-package release, use the [named Development commands](../../../README.md) and [current capability limits](../../../docs/CAPABILITIES.md). A named study, current permission and the admitted offline window are required. Use `show` for the saved report, `audit` to verify inputs. Do not open a new account, download data, register a new freeze or upgrade an installation to read an existing study.
+
+The following procedures apply **only to the prior V2 installation**. They are not commands for the single-package release. Keep BaoStock offline-only: stop on a gap; never use it as an online fallback.
+
 # V2 Discovery
 
 仅在 Discovery 数据上研究和比较策略代码。报告按大名、小名及周期定位；
@@ -86,9 +92,8 @@ completed counts separately; use the new exact run name on a retry.
    plugin execution: `run_discovery` cannot spawn a `RestrictedRunner` worker.
    If the host cannot provide both isolation boundaries, stop.
 3. **Explore with ML4T.** Use native `ml4t-strategy-workflow` and the relevant
-   installed `ml4t-*` skills for methodology. Preserve existing Discovery
-   replays using `ML4TBacktestAdapter`. Avoid new dependencies on this adapter
-   pending its planned retirement under [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414).
+   installed `ml4t-*` skills for methodology. Use
+   `ML4TResearchAdapter.ml4t_prices()` with the authorized `dev_calendar`.
    ML4T results are Discovery evidence, not A-share execution evidence.
 4. **Precheck A-share rules before submission.** Use
    `PrajnaTradeAShareAdapter(decision).run(..., partition_name="discovery")`

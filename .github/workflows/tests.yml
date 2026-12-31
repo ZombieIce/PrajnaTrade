@@ -40,11 +40,11 @@ jobs:
             (github.event_name != 'pull_request' || !github.event.pull_request.number ||
             !github.event.pull_request.labels || contains(github.event.pull_request.labels.*.name, 'ci:full'))) }}
         run: python -I scripts/ci.py route
-      - name: Check skill installation
-        if: steps.route.outputs.mode == 'skills' || steps.route.outputs.skills == 'true'
+      - name: Check repository skill inventory
+        if: steps.route.outputs.mode == 'full' || steps.route.outputs.mode == 'skills' || steps.route.outputs.skills == 'true'
         run: |
-          python -m pip install -e ".[test]"
-          python -I scripts/ci.py skills
+          python -m pip install PyYAML
+          python -IB scripts/ci.py skills
 
   test-fast:
     needs: plan
@@ -70,7 +70,9 @@ jobs:
           CI_HEAD: ${{ github.event_name == 'push' && github.event.after || github.event.pull_request.head.sha }}
           CI_DRAFT: ${{ toJSON(github.event.pull_request.draft) }}
           CI_FORCE_FULL: ${{ needs.plan.outputs.mode != 'draft' && needs.plan.outputs.mode != 'quick' }}
-        run: python -I scripts/ci.py ${{ needs.plan.outputs.mode == 'quick' && 'quick' || needs.plan.outputs.mode == 'draft' && 'draft' || 'fast' }}
+        run: |
+          python -I scripts/ci_daily.py
+          python -I scripts/ci.py ${{ needs.plan.outputs.mode == 'quick' && 'quick' || needs.plan.outputs.mode == 'draft' && 'draft' || 'fast' }}
 
   ml4t-fast:
     needs: plan
@@ -86,161 +88,27 @@ jobs:
       - *checkout
       - *cached_python
       - run: python -m pip install -e ".[test,ml4t]"
-      - run: python -I scripts/ci.py ml4t --extras-only
-
-  mac_plan:
-    needs: plan
-    if: *full
-    name: macOS isolation plan or single run
-    runs-on: ${{ vars.PRAJNA_MAC_ADAPTIVE == 'enabled' && !vars.PRAJNA_MAC_MODE && github.run_attempt == '1' && github.repository == 'ZombieIce/PrajnaTrade' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository)) && 'ubuntu-latest' || 'macos-latest' }}
-    timeout-minutes: 45
-    outputs:
-      route: ${{ steps.plan.outputs.route }}
-      checksum: ${{ steps.plan.outputs.checksum }}
-      binding: ${{ steps.plan.outputs.binding }}
-    env: &mac_env
-      CI_BASE: ${{ github.event.pull_request.base.sha }}
-      CI_HEAD: ${{ github.event.pull_request.head.sha }}
-      CI_FORCE_FULL: "true"
-      MAC_ADAPTIVE: ${{ vars.PRAJNA_MAC_ADAPTIVE == 'enabled' && !vars.PRAJNA_MAC_MODE && github.run_attempt == '1' && github.repository == 'ZombieIce/PrajnaTrade' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository)) }}
-      MAC_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-      MAC_MODE: ${{ vars.PRAJNA_MAC_MODE }}
-      CI_ISOLATION_INSTALL_PROFILE: pip-no-cache-v1
-    steps:
-      - &exact_checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with: {fetch-depth: 0, persist-credentials: false}
-      - &mac_python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
-        with: {python-version: '3.12'}
-      - &mac_install
-        name: Install isolation dependencies
-        shell: bash
-        run: |
-          if ! python -m pip install --no-cache-dir -e '.[test]' >/dev/null 2>&1; then
-            echo 'Isolation installation failed.'; exit 1
-          fi
-      - name: Select once and collect or run the original lane
-        id: plan
-        run: python -I scripts/ci_mac.py
-      - name: Publish frozen inventory
-        if: steps.plan.outputs.route == 'pair'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with: &mac_upload
-          name: isolation-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
-          path: ${{ runner.temp }}/mac-evidence/${{ github.job }}.json
-          if-no-files-found: error
-          retention-days: 3
-
-  mac_a: &mac_shard
-    needs: mac_plan
-    if: ${{ needs.mac_plan.outputs.route == 'pair' || needs.mac_plan.outputs.route == 'adaptive' }}
-    runs-on: macos-latest
-    permissions: {contents: read, actions: read}
-    timeout-minutes: ${{ needs.mac_plan.outputs.route == 'adaptive' && 40 || 35 }}
-    env: *mac_env
-    outputs:
-      checksum: ${{ steps.worker.outputs.checksum }}
-      ready_digest: ${{ steps.prepare.outputs.ready_digest }}
-      result_digest: ${{ steps.worker.outputs.result_digest }}
-    steps:
-      - *exact_checkout
-      - *mac_python
-      - *mac_install
-      - name: Read frozen inventory
-        if: needs.mac_plan.outputs.route == 'pair'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: isolation-${{ github.run_id }}-${{ github.run_attempt }}-mac_plan
-          path: ${{ runner.temp }}/mac-evidence
-      - name: Prepare native identity
-        if: needs.mac_plan.outputs.route == 'adaptive'
-        id: prepare
-        env:
-          PLANNER_BINDING: ${{ needs.mac_plan.outputs.binding }}
-        run: python -I scripts/ci_mac.py prepare
-      - name: Publish preflight
-        if: needs.mac_plan.outputs.route == 'adaptive'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: adaptive-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-ready
-          path: ${{ runner.temp }}/adaptive/${{ github.job }}.ready.json
-          if-no-files-found: error
-          retention-days: 3
-      - name: Bounded peer rendezvous
-        if: needs.mac_plan.outputs.route == 'adaptive'
-        timeout-minutes: 3
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PREFIX: adaptive-${{ github.run_id }}-${{ github.run_attempt }}
-          PEER: ${{ steps.prepare.outputs.peer }}
-        shell: bash
-        run: |
-          set -eu
-          for i in {1..40}; do
-            count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$PREFIX-$PEER-ready" --jq '.total_count' 2>/dev/null) || { echo 'stage=mac_preflight category=artifact_lookup'; exit 1; }
-            if [ "$count" = 1 ]; then exit 0; fi
-            test "$count" = 0 || { echo 'stage=mac_preflight category=ambiguous_artifact'; exit 1; }
-            sleep 3
-          done
-          echo 'stage=mac_preflight category=peer_timeout'; exit 1
-      - name: Read peer identity
-        if: needs.mac_plan.outputs.route == 'adaptive'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: adaptive-${{ github.run_id }}-${{ github.run_attempt }}-${{ steps.prepare.outputs.peer }}-ready
-          path: ${{ runner.temp }}/adaptive
-      - name: Run assigned native isolation cases
-        id: worker
-        env:
-          PLANNER_BINDING: ${{ needs.mac_plan.outputs.binding }}
-          OWN: ${{ steps.prepare.outputs.ready_digest }}
-          MAC_PLAN_SHA: ${{ needs.mac_plan.outputs.checksum }}
-        run: python -I scripts/ci_mac.py
-      - name: Publish shard receipt
-        if: needs.mac_plan.outputs.route == 'pair'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with: *mac_upload
-
-      - name: Publish outcome
-        if: needs.mac_plan.outputs.route == 'adaptive'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: adaptive-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-done
-          path: ${{ runner.temp }}/adaptive/${{ github.job }}.done.json
-          if-no-files-found: error
-          retention-days: 3
-
-  mac_b: *mac_shard
+      - run: python -I scripts/ci_daily.py
+      - run: python -I scripts/ci.py ml4t
 
   test-isolation:
     name: pytest (isolation, macos)
-    needs: [mac_plan, mac_a, mac_b]
-    if: ${{ !cancelled() && needs.mac_plan.result != 'skipped' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env: *mac_env
+    needs: plan
+    if: *full
+    timeout-minutes: 45
+    runs-on: macos-latest
     steps:
-      - *exact_checkout
-      - *mac_python
-      - name: Read this attempt's plan and two receipts
-        if: needs.mac_plan.outputs.route == 'pair'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: isolation-${{ github.run_id }}-${{ github.run_attempt }}-mac_*
-          path: ${{ runner.temp }}/mac-evidence
-          merge-multiple: true
-      - name: Read bound adaptive evidence
-        if: needs.mac_plan.outputs.route == 'adaptive'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: adaptive-${{ github.run_id }}-${{ github.run_attempt }}-*
-          path: ${{ runner.temp }}/adaptive
-          merge-multiple: true
-      - name: Require complete macOS coverage
-        env:
-          MAC_JOBS: ${{ toJSON(needs) }}
-        run: python -I scripts/ci_mac.py
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {fetch-depth: 0, persist-credentials: false}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: {python-version: "3.12"}
+      - run: |
+          python -m pip install --no-cache-dir -e ".[test]"
+          python -I scripts/ci_daily.py
+          python -m venv "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/bin/python" -m pip install --no-cache-dir .
+          (cd "$RUNNER_TEMP" && "$RUNNER_TEMP/clean/bin/python" -I -c 'from importlib.util import find_spec; import prajna.app, prajna.engine; assert not any(map(find_spec, ("prajnatrade", "prajna_core", "prajna_layout430")))')
+          PRAJNA_BIN="$RUNNER_TEMP/clean/bin/prajna-discovery" python -I scripts/ci.py mac
 
   lint:
     needs: plan
@@ -285,7 +153,7 @@ jobs:
           wheels="$GITHUB_WORKSPACE/.venv/wheels"
           "$python" -m pip wheel --no-deps --wheel-dir "$wheels" "$GITHUB_WORKSPACE"
           "$python" -m pip install "$wheels/"*.whl
-      - name: Import both packages and the V1 bridge outside the checkout
+      - name: Verify single package outside the checkout
         run: >-
           "$GITHUB_WORKSPACE/.venv/bin/python" -I -c
-          'import prajnatrade; import prajna_core; import prajna_core.adapters.legacy_v1'
+          'from importlib.util import find_spec; import prajna.app, prajna.data, prajna.engine, prajna.factor; assert not any(map(find_spec, ("prajnatrade", "prajna_core", "prajna_layout430")))'

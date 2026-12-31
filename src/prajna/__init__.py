@@ -1,0 +1,1 @@
+"""Independent named research application."""
