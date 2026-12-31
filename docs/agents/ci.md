@@ -57,11 +57,22 @@ modules, including unchanged affected consumers. Account for known additions,
 deletions and both sides of renames, and retain all obligations across the
 pushed commits. Unknown source or shared test-harness changes, non-regular file
 changes or missing mapped tests require full coverage; filename resemblance is
-not an impact mapping. The fast runner
-rechecks the event selection before running, collects the selected non-isolation
+not an impact mapping. The fast runner rechecks the event selection before running, collects the selected non-isolation
 IDs independently and reconciles them with actual results. This is *not* the
 full V1/V2, optional dependency or macOS gate. If a mapped module cannot supply
 the expected coverage, the job fails; never treat its omitted cases as passes.
+
+Before each refactor batch, review its exact entry points, shared dependencies,
+and consumers. Reuse impact groups and extend the reviewed mapping in the same
+batch, with failing-then-passing checks of unchanged consumer selection and
+its actual execution, plus negative cases. List actual selected tests, reasons
+for full fallback, and any outstanding mapping work. Keep unknown impacts full
+and reject insufficient evidence; do not leave known routine changes on full
+indefinitely. The quick time target applies only to mapped routine changes.
+The initial #472/T1 combination of shared reads/writes, install and CI changes
+and adapter retirement requires one complete check on its exact combined head,
+not a short-branch exception. The final integration into main also requires the
+existing full gate.
 
 Draft selection uses reviewed impact groups and core import and contract
 probes. Unmapped changes get those core probes. File names alone cannot
