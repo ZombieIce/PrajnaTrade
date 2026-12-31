@@ -69,6 +69,7 @@ window boundaries and idempotent recovery in the existing test suite.
 
 Reviewed against these plus
 [ADR 0001](docs/adr/0001-synthetic-only-protected-research.md) and the
-[glossary](GLOSSARY.md). Legacy V1 commands and formats stay in
-`docs/legacy-v1-cli.md` (`bcc2c87:docs/legacy-v1-cli.md`); test practice stays in
+[glossary](GLOSSARY.md). See the archived
+[V1 CLI](https://github.com/ZombieIce/PrajnaTrade/blob/bcc2c87b28ae07ebb95d3313ac0c46c46921aa15/docs/legacy-v1-cli.md)
+for that release only. Current test practice is in
 [`docs/agents/testing.md`](docs/agents/testing.md).

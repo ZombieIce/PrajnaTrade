@@ -42,8 +42,11 @@ Keep existing research and account roots separate.
    part to be approved by the cutoff. The caller must supply ordered expected
    sessions and an independently checked cutoff. No historical publication
    model for mixed per-day clocks is implied.
-4. `backup(new_path)` and `DailyLake.restore(backup_path, new_path, scope)`
-   audit retained snapshots and use SQLite backup plus private file copies.
+4. Use `backup` and `DailyLake.restore` for new destinations. Both audit
+   retained snapshots and use SQLite backup plus private file copies.
+   For annual originals, pass `annual_permit=permit` to **both** methods
+   to recheck the whole annual input and its supporting evidence in
+   addition to ordinary scope, including after relocation.
    Run exclusively under maintenance authority. External source controls are
    not copied or restored as grants. Uncommitted shards are never queried.
 
@@ -117,7 +120,7 @@ The stock and ETF research commands resolve their own named scopes.
 Stock intake prepares missing shared slices once, under current permission.
 A blocked research window never produces a binding. A valid stock price
 or suspension can remain in Data even when the execution policy rejects it.
-Use the named research command for a subwindow, pool subset or pinned version.
+Use the named research command for an admitted subwindow or pool subset.
 
 The offline Tencent ETF adapter accepts a pinned response. Convert reported
 lots to shares. Missing turnover remains unavailable.
@@ -136,9 +139,18 @@ A missing earlier day blocks later days. Late events stay observational.
 
 ## Annual stocks and exact stock projections
 
-Use [stock_year](../../src/prajna/data/stock_year.py) for annual intake
-and [stock_month](../../src/prajna/data/stock_month.py) for publication
-and scoped selection. A stable month has one file with daily row groups.
+Use [stock_year.archive_year](../../src/prajna/data/stock_year.py) to
+register a sealed Quark year without re-encoding. Bind the permit to the
+manifest, calendar, membership and any exception evidence. Use
+[stock_month.refresh_year](../../src/prajna/data/stock_month.py) with
+`replaces` set to the previous manifest digest and the current `permit`
+for a revision. Supply the verified `through` date for an open year.
+Retain the original and prior snapshots. Receipt time alone cannot
+establish when the market knew a value.
+
+A stable month has one file with daily row groups. The trusted caller can
+use `stock_year.select_stock` for an approved subset of an archived year.
+Research never falls back to scanning the mixed original.
 Prepare missing exact projections under the intake permit before a smaller
 pool reads them. Reuse unchanged slices. Keep the original and round
 decimal turnover half up to cents, stored in ten-thousandths. Missing
@@ -166,9 +178,10 @@ never substitutes a price or volume into the Quark series.
 
 ### Tracked observations and year close
 
-The trusted observer can pass a synchronous `retain(feed, day, cutoff, packet)`
-callback to `pool_minutes.poll`. Call `tracked_minutes.admit` there with the
-approved pool and current permission check. Persist before advancing the cursor.
+Use `pool_minutes.poll(..., lake=lake)` for durable observation.
+It calls `tracked_minutes.admit_prefix` with the approved pool and current
+permission check before returning. Advance the cursor only after persistence.
+Without a lake the call decodes the packet without storing it.
 Only the new tail is returned for observation. Changes to previously received
 bars stay in the same DuckLake as sparse, timestamped projections. An exact
 retry adds no rows. Feed identity includes provider, market, native period,
@@ -198,13 +211,12 @@ The exact sessions and disclosure set are part of the review identity.
 Each distinct notice is stored once. All requested daily price bands are
 preserved with their evidence independently of trading assumptions.
 
-Use stock_terms.read with the live window, authorized symbols and dates,
+Use `stock_terms.read` with the live window, authorized symbols and dates,
 an explicit cutoff and the current access check. The reader restricts
 Parquet reads to the selected groups, filters notices by their time of
 publication and checks actual receipt and admission in forward mode.
 Terms are observations, including any later corrections. The research
-caller chooses decision times. Accounting and order rules belong to the
-Engine applies the economic rules.
+caller chooses decision times. Engine applies the economic rules.
 
 The DuckLake stock_terms index is append-only and belongs to the Data
 snapshot. The workspace binding carries its digest and snapshot number.
@@ -212,7 +224,7 @@ Backup and relocation recheck the source permissions and all retained objects.
 Reopen a restored snapshot under an independently verified current scope.
 The correction interval is open at the previous decision and closed at
 the current cutoff. For varying decision times pass the previous cutoff
-as since, also for a multi-session request. The default assumes an unchanged
+as `since`, also for a multi-session request. The default assumes an unchanged
 decision time on the previous session.
 
 ### Stock status and changed partitions

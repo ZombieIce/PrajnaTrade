@@ -163,9 +163,3 @@ the store or Validation data. Use only synthetic tests externally. In Git,
 hosted CI, issues, PRs, attachments and Agent conversations allow only
 redacted aggregates and opaque references for private evidence, never raw
 market data, rows, caches, paths, raw logs or credentials.
-
-## Historical integration
-
-Consult the [original #317 and #218 clearance record](https://github.com/ZombieIce/PrajnaTrade/blob/86de436d340a5fa01d1a86ab5e7bce239a87b88c/docs/agents/review-acceptance.md#w7--first-integration-and-final-clearance)
-only for that delivery. Use the [current delivery gates](delivery.md#delivery-gates)
-for the single package. Preserve the original user decisions and evidence.

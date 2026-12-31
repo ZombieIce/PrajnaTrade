@@ -165,5 +165,8 @@ from any intermediate integration branches. Keep private artifacts local.
   required checks intact. Record readiness or the precise blocked step.
   Only close a capability after all applicable checks and real-data
   requirements pass. Never close a human decision automatically.
-- Apply [W7](review-acceptance.md) for first integration and final project
-  clearance. Preserve permission boundaries for Validation and Shadow.
+- Review the original #317 integration against its
+  [W7 record](https://github.com/ZombieIce/PrajnaTrade/blob/86de436d340a5fa01d1a86ab5e7bce239a87b88c/docs/agents/review-acceptance.md#w7--first-integration-and-final-clearance).
+  For #218 final clearance retain the independent review of all applicable
+  deliveries, prior acceptance evidence and explicit user decisions.
+  Preserve permission boundaries for Validation and Shadow.
