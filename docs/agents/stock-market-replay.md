@@ -1,5 +1,7 @@
 # Main-board market evidence replay
 
+> Historical replay on the previous installation. For the current stock workspace use [named research](../workspace-setup.md#named-research). The single-package CLI does not provide `prajnatrade data sync`.
+
 Use `prajnatrade data sync --data-root <private-root> --input <request.json>` to
 acquire or replay a response set. `data verify --build-id <id>` reports the
 frozen market conclusions and links each security date to archived inputs.

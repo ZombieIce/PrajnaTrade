@@ -1,7 +1,7 @@
 # Architecture map (Legacy V1 — Frozen)
 
 > [!IMPORTANT]
-> This map describes the **frozen V1 `src/prajnatrade/` surface**. No new V2 features are added here. For V2 architecture (`src/prajna_core/` Strangler-Fig modules, ML4T + `a-stock-data` integration, and three-directory isolation), see [docs/architecture/v2-overview.md](../architecture/v2-overview.md) and [ADR 0004](../adr/0004-v2-architecture-and-boundaries.md).
+> For current development, see the [four-module implementation map](../architecture/v2-overview.md#four-module-target). This page describes the former V1 package. [ADR 0004](../adr/0004-v2-architecture-and-boundaries.md) describes the former V2 boundary. Both are historical references.
 
 A one-page navigation map for PrajnaTrade V1. Domain terms are defined once in
 [`GLOSSARY.md`](../../GLOSSARY.md); the trust/research policy and its rationale

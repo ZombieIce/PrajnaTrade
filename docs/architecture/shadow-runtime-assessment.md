@@ -1,5 +1,7 @@
 # Shadow Runtime Assessment (Phase 0, #154)
 
+> Historical assessment of the previous runtime. The current [single-package scope](v2-overview.md#scope-and-transition) separates synthetic Shadow checks from existing scheduled accounts.
+
 **Recommendation:** Retain PrajnaTrade's `shadow.py` as the A-share daily
 Shadow Live accounting authority. Do not adopt `ml4t-live`'s built-in Shadow
 matching for this market. Lock the operator read model independently of that
