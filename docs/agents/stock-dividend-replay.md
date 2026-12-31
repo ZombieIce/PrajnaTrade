@@ -1,5 +1,7 @@
 # Stock dividend evidence replay
 
+> Historical evidence format for the previous installation. See [current capabilities](../CAPABILITIES.md) for the tested scope of dividend accounting. This page does not configure single-package intake.
+
 Archive each source observation separately in the operator's `data sync` input.
 Use `dividend_announcement` for cash disclosures and
 `share_adjustment_announcement` for separately evidenced share terms. The
