@@ -232,6 +232,26 @@ def test_tencent_etf_receipt_no_amount(tmp_path):
         DailyLake(lake.root, lambda *_: True).read(code, days, ("amount_e4",), as_of=receipt)
 
 
+def test_daily_entries_reject_minute_session_type_before_source_access(tmp_path):
+    from prajna_core.data.daily_lake import MinuteLake, PriceLake
+    from prajna_core.data.market_daily import ingest_etf
+
+    assert DailyLake.session_type is PriceLake.session_type is date
+    assert MinuteLake.session_type is datetime
+    minute = MinuteLake(tmp_path, lambda *_: True)
+    absent = tmp_path / "not-an-authorized-source"
+
+    def forbidden(*_):
+        pytest.fail("daily type validation must precede source permission")
+
+    with pytest.raises(ValueError, match="Expected daily table"):
+        ingest(minute, (absent, "0" * 64), {A: D[:1]}, permit=forbidden)
+    with pytest.raises(ValueError, match="Expected ETF daily dates"):
+        ingest_etf(minute, absent, "0" * 64, "511260.XSHG", D[:1], part="2025",
+                   received=NOW, approved=NOW, permit=forbidden)
+    assert not absent.exists()
+
+
 def test_raw_decimal_must_roundtrip_without_epsilon(tmp_path):
     from prajna_core.data.market_daily import normalized_bars
 

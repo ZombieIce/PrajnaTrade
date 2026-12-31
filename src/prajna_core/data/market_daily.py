@@ -144,7 +144,7 @@ def ingest_bars(
         or any(c.startswith("INDEX:") != index for c in expected)
     ):
         raise ValueError("Unexpected instrument family")
-    if lake._type is not date:
+    if lake.session_type is not date:
         raise ValueError("Expected daily table")
     return ingest_delivery(
         lake,
@@ -270,7 +270,7 @@ def ingest_etf(
     from prajna_core.adapters.a_stock_data import parse_tencent_window
 
     code, venue = symbol.split(".")
-    if not days or lake._type is not date or venue not in {"XSHG", "XSHE"}:
+    if not days or lake.session_type is not date or venue not in {"XSHG", "XSHE"}:
         raise ValueError("Expected ETF daily dates")
 
     def decode(data):

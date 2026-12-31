@@ -325,7 +325,7 @@ def audit_archive(lake, permit):
 
 class DailyLake:
     _table, _coverage, _sql_type = "daily", "coverage", "date"
-    _type = date
+    session_type = date
     _fields = FIELDS
     _columns = "open_e4 bigint, high_e4 bigint, low_e4 bigint, close_e4 bigint, volume bigint, amount_e4 bigint"
 
@@ -582,7 +582,7 @@ class DailyLake:
             and re.fullmatch(r"(INDEX:)?[0-9]{6}\.(XSHE|XSHG|XBSE)", part.symbol)
             and part.sessions
             and tuple(sorted(set(part.sessions))) == part.sessions
-            and all(type(d) is self._type for d in part.sessions)
+            and all(type(d) is self.session_type for d in part.sessions)
             and part.received.utcoffset() is not None
             and part.approved.utcoffset() is not None
             and self.closed(part.sessions[-1]) <= part.received <= part.approved
@@ -699,7 +699,7 @@ class DailyLake:
                 not days
                 or tuple(sorted(set(days))) != days
                 or any(
-                    type(d) is not self._type or (isinstance(d, datetime) and d.utcoffset() is None)
+                    type(d) is not self.session_type or (isinstance(d, datetime) and d.utcoffset() is None)
                     for d in days
                 )
                 for days in plan.values()
@@ -875,7 +875,7 @@ class MinuteLake(DailyLake):
     """The same writer, catalog, snapshots and physical checks for closed minute bars."""
 
     _table, _coverage, _sql_type = "minutes", "minute_coverage", "timestamptz"
-    _type = datetime
+    session_type = datetime
 
     @staticmethod
     def closed(d):
