@@ -5,7 +5,7 @@ on:
     branches: [main, refactor/minimal]
   workflow_dispatch:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, edited]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.run_attempt == '1' && github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}

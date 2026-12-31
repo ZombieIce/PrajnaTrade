@@ -61,6 +61,13 @@ GROUPS = {
     """,
     "skills": "workspace_setup v2_define_cli v2_knowledge",
     "docs": "v2_define_cli",
+    # Expression evaluation reaches both personal ETF studies and fixed-factor
+    # projection, not just the similarly named unit tests.
+    "expression": """
+        v2_etf_framework v2_factor_fixed v2_factor_market_clock v2_etf_multi_study
+        v2_etf_board_ux v2_etf_multi_board v2_etf_close_extensions v2_etf_trend_pair
+        v2_native_etf_factor v2_etf_volume_study v2_etf_momentum_diagnostics v2_etf_cycle_upgrade
+    """,
 }
 
 LEAVES = {
@@ -80,6 +87,14 @@ for skill, scope in {
     "validation": "validation", "shadow": "validation",
 }.items():
     LEAVES[f".github/skills/prajna-{skill}/SKILL.md"] = f"skills {scope}"
+
+
+# Extra reviewed short-branch mappings do not expand the older #327 selector.
+QUICK_LEAVES = {
+    "src/prajna_core/factor/expression.py": "factors expression",
+}
+QUICK_CI = {".github/workflows/tests.yml", "scripts/ci.py",
+            "tests/test_ci_plan.py", "tests/test_ci_mac.py", "tests/test_ci_adaptive.py"}
 
 
 def git(*args):
@@ -165,37 +180,51 @@ def plan(stage=None):
         if not raw or parts.pop() or len(parts) % 2:
             return dict(result, reason="empty or incomplete diff")
         changes = {}
+        quick_groups = set()
+        quick_tests = set()
+        unknown_impact = False
         docs_only = True
         for status, name in zip(parts[::2], parts[1::2], strict=True):
             regular = status.startswith(":100644 100644 ") and status.endswith(" M")
+            plain = regular or status.startswith((":000000 100644 ", ":100644 000000 "))
             changes[name] = LEAVES.get(name, "full") if regular else "full"
             if "/skills/" in name and not regular and (push or stage is not None):
                 return dict(result, reason="skill inventory changed")
-            if not document(name) or not (regular or status.startswith((":000000 100644 ", ":100644 000000 "))):
+            if not document(name) or not plain:
                 docs_only = False
+            if quick:
+                # Accumulate per occurrence: a subsequent deletion must not erase
+                # the consumer obligations from an earlier commit in the range.
+                mapped = QUICK_LEAVES.get(name, LEAVES.get(name))
+                if not plain:
+                    unknown_impact = True
+                elif mapped:
+                    quick_groups.update(mapped.split())
+                elif name in QUICK_CI:
+                    pass
+                elif re.fullmatch(r"tests/test_\w+\.py", name):
+                    quick_tests.add(name)
+                elif not document(name):
+                    unknown_impact = True
         result["changes"] = changes
         if not quick and (push or stage is not None) and docs_only:
             mode = "skills" if any("/skills/" in path for path in changes) else "docs"
             return dict(result, mode=mode, execute=mode, selected=[], reason="documentation only")
         if not quick and (push or stage == "ready" or stage is None and "full" in changes.values()):
             return dict(result, reason="ready or unmapped change")
-        groups = set(" ".join(changes.values()).split()) - {"full"}
-        if not quick:
-            groups.add("always")
+        if quick and unknown_impact:
+            return dict(result, reason="unmapped short-branch impact")
+        groups = quick_groups if quick else {"always", *" ".join(changes.values()).split()} - {"full"}
         selected = {f"tests/test_{m}.py" for group in groups for m in GROUPS[group].split()}
         tests = set(git("ls-tree", "-rz", "--name-only", tested, "--", "tests").split("\0"))
         inventory = {p for p in tests if Path(p).match("test_*.py")}
         if quick:
             selected.update(f"tests/test_{module}.py" for module in QUICK)
-            selected.update(inventory.intersection(changes))
-            # Conventional consumers of changed sources supplement reviewed impact groups.
-            for name in changes:
-                if name.startswith("src/prajna_core/") and name.endswith(".py"):
-                    stem = Path(name).stem
-                    selected.update(inventory & {f"tests/test_{stem}.py", f"tests/test_v2_{stem}.py"})
+            selected.update(quick_tests)
         if stage == "draft" or quick:
             # Only audited groups have known Linux owners and skip rules.
-            if any(path.startswith((".github/workflows/", "scripts/ci", "tests/test_ci_")) for path in changes):
+            if (bool(QUICK_CI.intersection(changes)) if quick else
+                    any(path.startswith((".github/workflows/", "scripts/ci", "tests/test_ci_")) for path in changes)):
                 selected.update({"tests/test_ci_plan.py", "tests/test_ci_mac.py", "tests/test_ci_adaptive.py"})
             else:
                 selected.discard("tests/test_ci_plan.py")

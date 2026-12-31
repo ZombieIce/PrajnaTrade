@@ -31,20 +31,27 @@ def candidate(tmp_path):
     for source in (ROOT / "tests").glob("test_*.py"):
         if source.name != "test_v2_shared_pinned_sdk.py":  # Optional SDK has its own exact inventory.
             (tmp_path / "tests" / source.name).touch()
-    for name in ("README.md", ".github/skills/prajna-data/SKILL.md", "src/prajna_core/factor/trend.py", "src/prajna_core/data/indicators.py",
+    for name in ("README.md", ".github/skills/prajna-data/SKILL.md", "src/prajna_core/factor/trend.py", "src/prajna_core/factor/expression.py", "src/prajna_core/data/indicators.py",
                  "src/prajna_core/universe/analysis.py", "src/prajna_core/contracts/data.py",
                  "src/prajna_core/adapters/decision_runtime.py", "src/prajna_core/workspace/storage.py",
                  "uv.lock", ".github/workflows/tests.yml", "scripts/ci.py", "tests/conftest.py"):
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("base")
+        path.write_text("" if name == "tests/conftest.py" else "base")
     shutil.copy2(CI, tmp_path / "scripts/ci.py")
     git(tmp_path, "add", ".")
     git(tmp_path, "commit", "-qm", "base")
     base = git(tmp_path, "rev-parse", "HEAD")
     git(tmp_path, "checkout", "-qb", "feature")
 
-    def merge(*changes):
+    def merge(*changes, prepare=None):
+        nonlocal base
+        if prepare is not None:
+            prepare()
+            git(tmp_path, "add", ".")
+            git(tmp_path, "commit", "-qm", "synthetic baseline fixtures")
+            base = git(tmp_path, "rev-parse", "HEAD")
+            git(tmp_path, "branch", "-f", "integration", base)
         for name in changes:
             path = tmp_path / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -337,7 +344,7 @@ def test_protected_checks_and_no_event_path_filter():
     assert {p.name for p in workflows.glob("*.y*ml")} == {"tests.yml"}
     workflow = yaml.safe_load((workflows / "tests.yml").read_text())
     assert workflow[True] == {"push": {"branches": ["main", "refactor/minimal"]}, "workflow_dispatch": None, "pull_request": {
-        "types": ["opened", "synchronize", "reopened", "ready_for_review", "labeled"]}}
+        "types": ["opened", "synchronize", "reopened", "ready_for_review", "labeled", "edited"]}}
     assert workflow["concurrency"] == {
         "group": ("${{ github.workflow }}-${{ github.run_attempt == '1' && github.event.pull_request.number && "
                   "format('pr-{0}', github.event.pull_request.number) || "
@@ -1278,7 +1285,6 @@ def invoke_route(path, env, lane="route"):
 
 @pytest.mark.parametrize("event,draft", [("push", ""), ("pull_request", "true"), ("pull_request", "false")])
 def test_short_branch_route_and_runner_use_identical_impact(tmp_path, candidate, event, draft):
-    (tmp_path / "tests/conftest.py").write_text("")
     extra = "tests/test_new_batch.py"
     (tmp_path / extra).write_text("def test_added_consumer(): pass\n")
     for path in QUICK_CORE:
@@ -1377,3 +1383,69 @@ def test_short_branch_pure_skill_still_checks_skill_install_and_four_modules(tmp
     assert choice["mode"] == "quick" and QUICK_CORE <= set(choice["selected"])
     assert "tests/test_v2_standard_coordination.py" in choice["selected"]
     assert (tmp_path.parent / (tmp_path.name + ".route")).read_text().splitlines() == ["mode=quick", "skills=true"]
+
+
+@pytest.mark.parametrize("event", ["push", "pull_request"])
+def test_quick_requires_unchanged_affected_expression_consumers(tmp_path, candidate, event):
+    consumer = "tests/test_v2_etf_framework.py"
+    expected = {"tests/test_v2_factor_expression.py", consumer, "tests/test_v2_factor_fixed.py",
+                "tests/test_v2_etf_multi_study.py", "tests/test_v2_etf_multi_board.py"}
+    def prepare():
+        (tmp_path / "tests/conftest.py").write_text("")
+        for path in (tmp_path / "tests").glob("test_*.py"):
+            path.write_text("def test_fixture(): pass\n")
+        (tmp_path / consumer).write_text("def test_regression(): assert False\n")
+    env = candidate("src/prajna_core/factor/expression.py", prepare=prepare)
+    env.update(GITHUB_EVENT_NAME=event, GITHUB_BASE_REF="refactor/minimal", CI_DRAFT="false",
+               GITHUB_REF="refs/heads/refactor/minimal" if event == "push" else "refs/pull/77/merge")
+    if event == "push":
+        env["CI_HEAD"] = env["GITHUB_SHA"]
+    route = json.loads(invoke_route(tmp_path, env).stdout)
+    assert route["mode"] == "quick" and expected <= set(route["selected"])
+    assert expected.isdisjoint(route["changes"])
+    actual = invoke_route(tmp_path, env, "quick")
+    assert actual.returncode and "pytest reported a case failure" in actual.stderr
+
+
+@pytest.mark.parametrize("path", [
+    "src/prajna_core/unmapped/returns.py", "src/prajna_core/data/new_module.py",
+    "tests/conftest.py", "uv.lock", "src/prajna_core/registry/packages.py",
+    "src/prajna_core/factor/operators.py",
+])
+def test_short_branch_does_not_guess_unknown_impact(tmp_path, candidate, path):
+    env = candidate(path)
+    env.update(GITHUB_BASE_REF="refactor/minimal", CI_DRAFT="false")
+    assert json.loads(invoke_route(tmp_path, env).stdout)["mode"] == "full"
+
+
+def test_ready_pr_retarget_to_main_never_keeps_the_short_branch_plan(tmp_path, candidate):
+    env = candidate("src/prajna_core/factor/expression.py")
+    env.update(GITHUB_BASE_REF="refactor/minimal", CI_DRAFT="false")
+    for target, mode in (("refactor/minimal", "quick"), ("main", "full"), ("refactor/minimal", "quick")):
+        decision = json.loads(invoke_route(tmp_path, dict(env, GITHUB_BASE_REF=target)).stdout)
+        assert decision["mode"] == mode and decision["tested"] == env["GITHUB_SHA"]
+
+
+@pytest.mark.parametrize("mutation", ["delete", "rename", "repeat"])
+def test_quick_unions_known_impact_across_source_changes(tmp_path, candidate, mutation):
+    env = candidate("src/prajna_core/factor/trend.py")
+    # The push starts after the earlier modification; all affected paths
+    # now arrive only through removal, rename or remove/re-add statuses.
+    env["CI_BASE"] = env["GITHUB_SHA"]
+    source = "src/prajna_core/factor/trend.py"
+    if mutation == "rename":
+        git(tmp_path, "rm", "src/prajna_core/factor/expression.py")
+        git(tmp_path, "mv", source, "src/prajna_core/factor/expression.py")
+    else:
+        git(tmp_path, "rm", source)
+    git(tmp_path, "commit", "-qm", "remove or rename mapped source")
+    if mutation == "repeat":
+        (tmp_path / source).write_text("replacement")
+        git(tmp_path, "add", source)
+        git(tmp_path, "commit", "-qm", "restore after removal")
+    sha = git(tmp_path, "rev-parse", "HEAD")
+    env.update(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/refactor/minimal", CI_HEAD=sha, GITHUB_SHA=sha)
+    route = json.loads(invoke_route(tmp_path, env).stdout)
+    assert route["mode"] == "quick"
+    assert {"tests/test_v2_factor_trend.py", "tests/test_v2_factor_registry.py"} <= set(route["selected"])
+    assert "tests/test_v2_factor_trend.py" not in route["changes"]

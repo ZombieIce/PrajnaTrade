@@ -37,7 +37,7 @@ wrong tested SHA fails the job.
 | Other Ready PR, including each subsequent head | Full coverage |
 
 The workflow listens for opening, reopening, synchronization, transition
-to Ready and label additions. Adding `ci:full` starts a check on the current
+to Ready, label additions and edits (including retargeting an unchanged PR to main). Adding `ci:full` starts a check on the current
 head. Keep it applied to request full coverage on later Draft pushes.
 A Ready product PR targeting main cannot use Draft or short-branch results. A docs-only change can finish
 without product jobs. Skipped jobs never count as executed tests.
@@ -52,8 +52,12 @@ the last commit's paths can substitute for that proof.
 
 The short branch is not a release channel. Its quick run probes Data contracts,
 Factor returns, Engine portfolio rules and the App's personal dataset CLI
-boundary, plus package import boundaries. Add existing impact groups, changed
-test modules and matching test files for changed core sources. The fast runner
+boundary, plus package import boundaries. Add reviewed path-to-consumer impact groups and directly changed test
+modules, including unchanged affected consumers. Account for known additions,
+deletions and both sides of renames, and retain all obligations across the
+pushed commits. Unknown source or shared test-harness changes, non-regular file
+changes or missing mapped tests require full coverage; filename resemblance is
+not an impact mapping. The fast runner
 rechecks the event selection before running, collects the selected non-isolation
 IDs independently and reconciles them with actual results. This is *not* the
 full V1/V2, optional dependency or macOS gate. If a mapped module cannot supply
