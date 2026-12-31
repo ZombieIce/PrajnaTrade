@@ -167,6 +167,8 @@ from any intermediate integration branches. Keep private artifacts local.
   requirements pass. Never close a human decision automatically.
 - Review the original #317 integration against its
   [W7 record](https://github.com/ZombieIce/PrajnaTrade/blob/86de436d340a5fa01d1a86ab5e7bce239a87b88c/docs/agents/review-acceptance.md#w7--first-integration-and-final-clearance).
-  For #218 final clearance retain the independent review of all applicable
-  deliveries, prior acceptance evidence and explicit user decisions.
+  For #218 final clearance apply the W7 final review requirements. Recheck
+  the complete delivery on both axes, including #247, #297 and #273.
+  A changed final candidate requires renewed review and #316. Only the
+  user can clear #316. Reconcile actual main deliveries before closure.
   Preserve permission boundaries for Validation and Shadow.
