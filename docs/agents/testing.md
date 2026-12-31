@@ -113,7 +113,8 @@ PYTHONPATH=src python -m pytest -q tests/test_acceptance_cli.py
 `pytest (fast, ubuntu)` runs `-m "not isolation"` with `pytest-xdist` on Linux,
 `pytest (isolation, macos)` runs `-m isolation` with `pytest-xdist` on macOS,
 and `ruff` runs on Linux. See the [impact selector and full fallback](ci.md)
-for Draft and Ready PRs. Run the relevant CLI tests first for local iteration.
+for Draft and Ready PRs, the short branch’s four-module probes and main push
+range verification. Run the relevant CLI tests first for local iteration.
 If a provider test raises `PermissionError` while binding a loopback HTTP
 server, run that test on the host or use the full CI result for the same commit.
 

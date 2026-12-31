@@ -22,6 +22,10 @@ from urllib.parse import unquote, urlsplit
 # Fail closed on unknown event state. Roll back here after a full-CI review.
 ENABLE_L1 = True
 INTEGRATION = "codex/issue-218-v2"
+MINIMAL = "refactor/minimal"
+# Existing non-isolation tests for Data, Factor, Engine and App, plus the lane boundary.
+QUICK = {"v2_data_contracts", "v2_factor_returns", "v2_etf_portfolio",
+         "etf_personal_dataset_cli_boundary", "import_boundaries"}
 MAX_COLLECT_BYTES = 8 * 1024 * 1024
 COLLECTION_TIMEOUT_SECONDS = 120
 RUN_TIMEOUT_SECONDS = 30 * 60
@@ -57,6 +61,13 @@ GROUPS = {
     """,
     "skills": "workspace_setup v2_define_cli v2_knowledge",
     "docs": "v2_define_cli",
+    # Expression evaluation reaches both personal ETF studies and fixed-factor
+    # projection, not just the similarly named unit tests.
+    "expression": """
+        v2_etf_framework v2_factor_fixed v2_factor_market_clock v2_etf_multi_study
+        v2_etf_board_ux v2_etf_multi_board v2_etf_close_extensions v2_etf_trend_pair
+        v2_native_etf_factor v2_etf_volume_study v2_etf_momentum_diagnostics v2_etf_cycle_upgrade
+    """,
 }
 
 LEAVES = {
@@ -76,6 +87,14 @@ for skill, scope in {
     "validation": "validation", "shadow": "validation",
 }.items():
     LEAVES[f".github/skills/prajna-{skill}/SKILL.md"] = f"skills {scope}"
+
+
+# Extra reviewed short-branch mappings do not expand the older #327 selector.
+QUICK_LEAVES = {
+    "src/prajna_core/factor/expression.py": "factors expression",
+}
+QUICK_CI = {".github/workflows/tests.yml", "scripts/ci.py",
+            "tests/test_ci_plan.py", "tests/test_ci_mac.py", "tests/test_ci_adaptive.py"}
 
 
 def git(*args):
@@ -98,6 +117,8 @@ def check_docs(base, paths):
     pages = git("ls-files", "-z", "--", "*.md").split("\0")[:-1] if removed else paths
     for name in pages:
         page = Path(name)
+        if page.is_symlink() or page.parent.resolve() != page.absolute().parent:
+            raise SystemExit("unverified Markdown source")
         if not page.exists():
             continue
         for link in re.findall(r"\]\(<?([^\s)>]+)", page.read_text(encoding="utf-8")):
@@ -117,55 +138,100 @@ def plan(stage=None):
     tested = os.getenv("GITHUB_SHA", "")
     result = dict(base=base, head=head, tested=tested, eligible=False, mode="full", execute="full",
                   selected=["all"], omitted=[], changes={})
-    if os.getenv("CI_FORCE_FULL") != "false":
-        return dict(result, reason="full requested or ordinary PR not confirmed")
+    if os.getenv("CI_FORCE_FULL") != "false" or os.getenv("GITHUB_RUN_ATTEMPT", "1") != "1":
+        return dict(result, reason="forced, rerun or unconfirmed event")
+    event = os.getenv("GITHUB_EVENT_NAME")
+    push = event == "push"
     target = os.getenv("GITHUB_BASE_REF")
-    if (os.getenv("GITHUB_EVENT_NAME") != "pull_request" or not target
-            or stage not in {None, "draft", "ready"} or stage is None and target != INTEGRATION):
+    ref = os.getenv("GITHUB_REF")
+    if push:
+        if ref not in {"refs/heads/main", f"refs/heads/{MINIMAL}"}:
+            return dict(result, reason="not a routed branch push")
+        target = ref.removeprefix("refs/heads/")
+    elif (event != "pull_request" or not target or stage not in {None, "draft", "ready"}
+          or stage is None and target != INTEGRATION):
         return dict(result, reason="unknown or ineligible PR state")
+    quick = target == MINIMAL
+    if (quick or push) and os.getenv("GITHUB_RUN_ATTEMPT") != "1":
+        return dict(result, reason="not a verified first attempt")
     try:
         if not all(re.fullmatch("[a-f0-9]{40}", sha) for sha in (base, head, tested)):
             return dict(result, reason="missing candidate identity")
-        if git("rev-list", "--parents", "-1", "HEAD").split() != [tested, base, head]:
+        if push:
+            if (head != tested or git("rev-parse", "HEAD").strip() != tested
+                    or git("rev-parse", "--is-shallow-repository").strip() != "false"):
+                return dict(result, reason="incomplete push identity or history")
+            git("merge-base", "--is-ancestor", base, tested)
+        elif git("rev-list", "--parents", "-1", "HEAD").split() != [tested, base, head]:
             return dict(result, reason="checkout is not the exact merge pair")
-        if stage is None:
+        elif stage is None:
             git("merge-base", "--is-ancestor", base, head)
             if git("rev-parse", f"{tested}^{{tree}}") != git("rev-parse", f"{head}^{{tree}}"):
                 return dict(result, reason="candidate differs from tested tree")
-        raw = git("diff", "--raw", "-z", "--no-renames", "--no-ext-diff",
-                  "--ignore-submodules=none", base, tested, "--")
+        flags = ["--raw", "-z", "--no-renames", "--no-ext-diff", "--ignore-submodules=none"]
+        raw = git("diff", *flags, base, tested, "--")
+        if push and raw:
+            # Include side commits and intermediate code that vanished from the net diff.
+            history = git("log", "--format=", "--diff-merges=first-parent", *flags, f"{base}..{tested}", "--")
+            if not history:
+                return dict(result, reason="missing push history")
+            raw += history
         parts = raw.split("\0")
         if not raw or parts.pop() or len(parts) % 2:
             return dict(result, reason="empty or incomplete diff")
         changes = {}
+        quick_groups = set()
+        quick_tests = set()
+        unknown_impact = False
         docs_only = True
         for status, name in zip(parts[::2], parts[1::2], strict=True):
             regular = status.startswith(":100644 100644 ") and status.endswith(" M")
+            plain = regular or status.startswith((":000000 100644 ", ":100644 000000 "))
             changes[name] = LEAVES.get(name, "full") if regular else "full"
-            if "/skills/" in name and not regular and stage is not None:
+            if "/skills/" in name and not regular and (push or stage is not None):
                 return dict(result, reason="skill inventory changed")
-            if not document(name) or not (regular or status.startswith((":000000 100644 ", ":100644 000000 "))):
+            if not document(name) or not plain:
                 docs_only = False
+            if quick:
+                # Accumulate per occurrence: a subsequent deletion must not erase
+                # the consumer obligations from an earlier commit in the range.
+                mapped = QUICK_LEAVES.get(name, LEAVES.get(name))
+                if not plain:
+                    unknown_impact = True
+                elif mapped:
+                    quick_groups.update(mapped.split())
+                elif name in QUICK_CI:
+                    pass
+                elif re.fullmatch(r"tests/test_\w+\.py", name):
+                    quick_tests.add(name)
+                elif not document(name):
+                    unknown_impact = True
         result["changes"] = changes
-        if stage is not None and docs_only:
+        if not quick and (push or stage is not None) and docs_only:
             mode = "skills" if any("/skills/" in path for path in changes) else "docs"
             return dict(result, mode=mode, execute=mode, selected=[], reason="documentation only")
-        if stage == "ready" or (stage is None and "full" in changes.values()):
+        if not quick and (push or stage == "ready" or stage is None and "full" in changes.values()):
             return dict(result, reason="ready or unmapped change")
-        groups = {"always", *" ".join(changes.values()).split()} - {"full"}
+        if quick and unknown_impact:
+            return dict(result, reason="unmapped short-branch impact")
+        groups = quick_groups if quick else {"always", *" ".join(changes.values()).split()} - {"full"}
         selected = {f"tests/test_{m}.py" for group in groups for m in GROUPS[group].split()}
         tests = set(git("ls-tree", "-rz", "--name-only", tested, "--", "tests").split("\0"))
         inventory = {p for p in tests if Path(p).match("test_*.py")}
-        if stage == "draft":
+        if quick:
+            selected.update(f"tests/test_{module}.py" for module in QUICK)
+            selected.update(quick_tests)
+        if stage == "draft" or quick:
             # Only audited groups have known Linux owners and skip rules.
-            if any(path.startswith((".github/workflows/", "scripts/ci", "tests/test_ci_")) for path in changes):
-                selected.update({"tests/test_ci_mac.py", "tests/test_ci_adaptive.py"})
+            if (bool(QUICK_CI.intersection(changes)) if quick else
+                    any(path.startswith((".github/workflows/", "scripts/ci", "tests/test_ci_")) for path in changes)):
+                selected.update({"tests/test_ci_plan.py", "tests/test_ci_mac.py", "tests/test_ci_adaptive.py"})
             else:
                 selected.discard("tests/test_ci_plan.py")
         if not selected or not selected <= inventory:
             return dict(result, reason="missing test mapping")
-        if stage == "draft":
-            return dict(result, mode="draft", execute="selected", reason="draft feedback only",
+        if stage == "draft" or quick:
+            return dict(result, mode="quick" if quick else "draft", execute="selected", reason="branch or draft feedback only",
                         selected=sorted(selected), omitted=sorted(inventory - selected))
         return dict(result, eligible=True, execute="selected" if ENABLE_L1 else "full",
                     reason="mapped leaf" if ENABLE_L1 else "shadow only",
@@ -966,27 +1032,31 @@ def check_skills():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--extras-only", action="store_true")
-    parser.add_argument("lane", choices=["route", "skills", "draft", "plan", "fast", "mac", "ml4t", "lint", "editable", "wheel"])
+    parser.add_argument("lane", choices=["route", "skills", "draft", "quick", "plan", "fast", "mac", "ml4t", "lint", "editable", "wheel"])
     args = parser.parse_args()
     lane = args.lane
     if lane == "skills":
         check_skills()
         return
+    stage = {"true": "draft", "false": "ready"}.get(os.getenv("CI_DRAFT"))
     if lane == "route":
-        stage = {"true": "draft", "false": "ready"}.get(os.getenv("CI_DRAFT"))
         decision = plan(stage)
         mode = decision["mode"]
         verify_checkout(decision["tested"])
         if mode in {"docs", "skills"}:
             check_docs(decision["base"], decision["changes"])
-        print(json.dumps(decision, sort_keys=True))
+        elif mode == "quick" and (pages := [p for p in decision["changes"] if document(p)]):
+            check_docs(decision["base"], pages)
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print(f"mode={mode}", file=output)
+            if mode == "quick" and any("/skills/" in p for p in decision["changes"]):
+                print("skills=true", file=output)
+        print(json.dumps(decision, sort_keys=True))
         return
-    decision = plan("draft" if lane == "draft" else None)
-    if lane == "draft":
-        if decision["mode"] != "draft":
-            raise SystemExit("draft selection changed")
+    decision = plan(stage if lane == "quick" else "draft" if lane == "draft" else None)
+    if lane in {"draft", "quick"}:
+        if decision["mode"] != lane:
+            raise SystemExit("selected lane changed")
         lane = "fast"
     if args.extras_only:
         if lane != "ml4t":

@@ -2,9 +2,10 @@ name: tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, refactor/minimal]
+  workflow_dispatch:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, edited]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.run_attempt == '1' && github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
@@ -29,16 +30,18 @@ jobs:
           python-version: "3.12"
       - id: route
         env:
-          CI_BASE: ${{ github.event.pull_request.base.sha }}
-          CI_HEAD: ${{ github.event.pull_request.head.sha }}
+          CI_BASE: ${{ github.event_name == 'push' && github.event.before || github.event.pull_request.base.sha }}
+          CI_HEAD: ${{ github.event_name == 'push' && github.event.after || github.event.pull_request.head.sha }}
           CI_DRAFT: ${{ toJSON(github.event.pull_request.draft) }}
           CI_FORCE_FULL: >-
-            ${{ github.event_name != 'pull_request' || !github.event.pull_request.number ||
-            !github.event.pull_request.labels || github.run_attempt != '1' ||
-            contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+            ${{ github.run_attempt != '1' || (github.event_name == 'push' &&
+            (toJSON(github.event.forced) != 'false' || toJSON(github.event.deleted) != 'false' ||
+            toJSON(github.event.created) != 'false')) || (github.event_name != 'push' &&
+            (github.event_name != 'pull_request' || !github.event.pull_request.number ||
+            !github.event.pull_request.labels || contains(github.event.pull_request.labels.*.name, 'ci:full'))) }}
         run: python -I scripts/ci.py route
       - name: Check skill installation
-        if: steps.route.outputs.mode == 'skills'
+        if: steps.route.outputs.mode == 'skills' || steps.route.outputs.skills == 'true'
         run: |
           python -m pip install -e ".[test]"
           python -I scripts/ci.py skills
@@ -50,7 +53,7 @@ jobs:
     name: pytest (fast, ubuntu)
     runs-on: ubuntu-latest
     steps:
-      - if: needs.plan.result != 'success' || (needs.plan.outputs.mode != 'draft' && needs.plan.outputs.mode != 'full')
+      - if: needs.plan.result != 'success' || (needs.plan.outputs.mode != 'draft' && needs.plan.outputs.mode != 'quick' && needs.plan.outputs.mode != 'full')
         run: exit 1
       - *checkout
       - &cached_python
@@ -63,10 +66,11 @@ jobs:
         run: python -m pip install -e ".[test]"
       - name: Run fast test suite
         env:
-          CI_BASE: ${{ github.event.pull_request.base.sha }}
-          CI_HEAD: ${{ github.event.pull_request.head.sha }}
-          CI_FORCE_FULL: ${{ needs.plan.outputs.mode != 'draft' }}
-        run: python -I scripts/ci.py ${{ needs.plan.outputs.mode == 'draft' && 'draft' || 'fast' }}
+          CI_BASE: ${{ github.event_name == 'push' && github.event.before || github.event.pull_request.base.sha }}
+          CI_HEAD: ${{ github.event_name == 'push' && github.event.after || github.event.pull_request.head.sha }}
+          CI_DRAFT: ${{ toJSON(github.event.pull_request.draft) }}
+          CI_FORCE_FULL: ${{ needs.plan.outputs.mode != 'draft' && needs.plan.outputs.mode != 'quick' }}
+        run: python -I scripts/ci.py ${{ needs.plan.outputs.mode == 'quick' && 'quick' || needs.plan.outputs.mode == 'draft' && 'draft' || 'fast' }}
 
   ml4t-fast:
     needs: plan
@@ -240,7 +244,7 @@ jobs:
 
   lint:
     needs: plan
-    if: ${{ needs.plan.outputs.mode == 'draft' || needs.plan.outputs.mode == 'full' }}
+    if: ${{ needs.plan.outputs.mode == 'draft' || needs.plan.outputs.mode == 'quick' || needs.plan.outputs.mode == 'full' }}
     timeout-minutes: 8
     name: ruff
     runs-on: ubuntu-latest

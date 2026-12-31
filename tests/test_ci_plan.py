@@ -31,20 +31,27 @@ def candidate(tmp_path):
     for source in (ROOT / "tests").glob("test_*.py"):
         if source.name != "test_v2_shared_pinned_sdk.py":  # Optional SDK has its own exact inventory.
             (tmp_path / "tests" / source.name).touch()
-    for name in ("README.md", ".github/skills/prajna-data/SKILL.md", "src/prajna_core/factor/trend.py", "src/prajna_core/data/indicators.py",
+    for name in ("README.md", ".github/skills/prajna-data/SKILL.md", "src/prajna_core/factor/trend.py", "src/prajna_core/factor/expression.py", "src/prajna_core/data/indicators.py",
                  "src/prajna_core/universe/analysis.py", "src/prajna_core/contracts/data.py",
                  "src/prajna_core/adapters/decision_runtime.py", "src/prajna_core/workspace/storage.py",
                  "uv.lock", ".github/workflows/tests.yml", "scripts/ci.py", "tests/conftest.py"):
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("base")
+        path.write_text("" if name == "tests/conftest.py" else "base")
     shutil.copy2(CI, tmp_path / "scripts/ci.py")
     git(tmp_path, "add", ".")
     git(tmp_path, "commit", "-qm", "base")
     base = git(tmp_path, "rev-parse", "HEAD")
     git(tmp_path, "checkout", "-qb", "feature")
 
-    def merge(*changes):
+    def merge(*changes, prepare=None):
+        nonlocal base
+        if prepare is not None:
+            prepare()
+            git(tmp_path, "add", ".")
+            git(tmp_path, "commit", "-qm", "synthetic baseline fixtures")
+            base = git(tmp_path, "rev-parse", "HEAD")
+            git(tmp_path, "branch", "-f", "integration", base)
         for name in changes:
             path = tmp_path / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -336,8 +343,8 @@ def test_protected_checks_and_no_event_path_filter():
     workflows = ROOT / ".github/workflows"
     assert {p.name for p in workflows.glob("*.y*ml")} == {"tests.yml"}
     workflow = yaml.safe_load((workflows / "tests.yml").read_text())
-    assert workflow[True] == {"push": {"branches": ["main"]}, "pull_request": {
-        "types": ["opened", "synchronize", "reopened", "ready_for_review", "labeled"]}}
+    assert workflow[True] == {"push": {"branches": ["main", "refactor/minimal"]}, "workflow_dispatch": None, "pull_request": {
+        "types": ["opened", "synchronize", "reopened", "ready_for_review", "labeled", "edited"]}}
     assert workflow["concurrency"] == {
         "group": ("${{ github.workflow }}-${{ github.run_attempt == '1' && github.event.pull_request.number && "
                   "format('pr-{0}', github.event.pull_request.number) || "
@@ -351,18 +358,20 @@ def test_protected_checks_and_no_event_path_filter():
     assert jobs["plan"]["outputs"]["mode"] == "${{ steps.route.outputs.mode }}"
     assert route["env"]["CI_DRAFT"] == "${{ toJSON(github.event.pull_request.draft) }}"
     assert route["env"]["CI_FORCE_FULL"] == (
-        "${{ github.event_name != 'pull_request' || !github.event.pull_request.number || "
-        "!github.event.pull_request.labels || github.run_attempt != '1' || "
-        "contains(github.event.pull_request.labels.*.name, 'ci:full') }}")
-    assert jobs["plan"]["steps"][-1]["if"] == "steps.route.outputs.mode == 'skills'"
+        "${{ github.run_attempt != '1' || (github.event_name == 'push' && "
+        "(toJSON(github.event.forced) != 'false' || toJSON(github.event.deleted) != 'false' || "
+        "toJSON(github.event.created) != 'false')) || (github.event_name != 'push' && "
+        "(github.event_name != 'pull_request' || !github.event.pull_request.number || "
+        "!github.event.pull_request.labels || contains(github.event.pull_request.labels.*.name, 'ci:full'))) }}")
+    assert jobs["plan"]["steps"][-1]["if"] == "steps.route.outputs.mode == 'skills' || steps.route.outputs.skills == 'true'"
     assert jobs["plan"]["steps"][-1]["run"].strip().endswith("python -I scripts/ci.py skills")
     fast = jobs["test-fast"]
     assert fast["if"] == ("${{ !cancelled() && (needs.plan.result != 'success' || "
                           "(needs.plan.outputs.mode != 'docs' && needs.plan.outputs.mode != 'skills')) }}")
     assert fast["steps"][0]["run"] == "exit 1"
-    assert fast["steps"][-1]["run"] == "python -I scripts/ci.py ${{ needs.plan.outputs.mode == 'draft' && 'draft' || 'fast' }}"
-    assert fast["steps"][-1]["env"]["CI_FORCE_FULL"] == "${{ needs.plan.outputs.mode != 'draft' }}"
-    assert jobs["lint"]["if"] == "${{ needs.plan.outputs.mode == 'draft' || needs.plan.outputs.mode == 'full' }}"
+    assert fast["steps"][-1]["run"] == "python -I scripts/ci.py ${{ needs.plan.outputs.mode == 'quick' && 'quick' || needs.plan.outputs.mode == 'draft' && 'draft' || 'fast' }}"
+    assert fast["steps"][-1]["env"]["CI_FORCE_FULL"] == "${{ needs.plan.outputs.mode != 'draft' && needs.plan.outputs.mode != 'quick' }}"
+    assert jobs["lint"]["if"] == "${{ needs.plan.outputs.mode == 'draft' || needs.plan.outputs.mode == 'quick' || needs.plan.outputs.mode == 'full' }}"
     assert jobs["lint"]["steps"][-1]["run"] == "ruff check ."
     for job in ("package-imports", "ml4t-fast", "mac_plan"):
         assert jobs[job]["if"] == "${{ needs.plan.outputs.mode == 'full' }}"
@@ -377,9 +386,13 @@ def test_protected_checks_and_no_event_path_filter():
         checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
         assert checkout["with"] == {"fetch-depth": 0, "persist-credentials": False}
         env = route["env"] if key == "plan" else fast["steps"][-1]["env"] if key == "test-fast" else job["env"]
-        assert env["CI_BASE"] == "${{ github.event.pull_request.base.sha }}"
-        assert env["CI_HEAD"] == "${{ github.event.pull_request.head.sha }}"
-        if key not in {"plan", "test-fast"}:
+        if key in {"plan", "test-fast"}:
+            assert env["CI_BASE"] == "${{ github.event_name == 'push' && github.event.before || github.event.pull_request.base.sha }}"
+            assert env["CI_HEAD"] == "${{ github.event_name == 'push' && github.event.after || github.event.pull_request.head.sha }}"
+            assert env["CI_DRAFT"] == "${{ toJSON(github.event.pull_request.draft) }}"
+        else:
+            assert env["CI_BASE"] == "${{ github.event.pull_request.base.sha }}"
+            assert env["CI_HEAD"] == "${{ github.event.pull_request.head.sha }}"
             assert env["CI_FORCE_FULL"] == "true"
     names = {job.get("name", key):job["runs-on"] for key,job in jobs.items()}
     assert names == {
@@ -1252,3 +1265,187 @@ def test_skill_check_rejects_a_skipped_installation(tmp_path):
     result = subprocess.run([sys.executable, "-I", str(CI), "skills"], cwd=tmp_path,
                             env=exact_fixture_env(GITHUB_SHA=""), capture_output=True, text=True)
     assert result.returncode and "no passing tests" in result.stderr
+
+
+QUICK_CORE = {
+    "tests/test_import_boundaries.py", "tests/test_v2_data_contracts.py",
+    "tests/test_v2_factor_returns.py", "tests/test_v2_etf_portfolio.py",
+    "tests/test_etf_personal_dataset_cli_boundary.py",
+}
+
+
+def invoke_route(path, env, lane="route"):
+    output = path.parent / (path.name + ".route")
+    return subprocess.run(
+        [sys.executable, "-IB", "scripts/ci.py", lane], cwd=path, capture_output=True, text=True,
+        env=exact_fixture_env(GITHUB_OUTPUT=str(output), PYTEST_XDIST_AUTO_NUM_WORKERS="1",
+                              **{"GITHUB_RUN_ATTEMPT": "1", **env}),
+    )
+
+
+@pytest.mark.parametrize("event,draft", [("push", ""), ("pull_request", "true"), ("pull_request", "false")])
+def test_short_branch_route_and_runner_use_identical_impact(tmp_path, candidate, event, draft):
+    extra = "tests/test_new_batch.py"
+    (tmp_path / extra).write_text("def test_added_consumer(): pass\n")
+    for path in QUICK_CORE:
+        (tmp_path / path).write_text("def test_core(): pass\n")
+    env = candidate("docs/a.md")
+    env.update(GITHUB_EVENT_NAME=event, GITHUB_BASE_REF="refactor/minimal", CI_DRAFT=draft,
+               GITHUB_REF="refs/heads/refactor/minimal" if event == "push" else "refs/pull/77/merge")
+    if event == "push":
+        env["CI_HEAD"] = env["GITHUB_SHA"]
+    route = invoke_route(tmp_path, env)
+    assert route.returncode == 0, route.stderr
+    choice = json.loads(route.stdout)
+    assert choice["mode"] == "quick" and set(choice["selected"]) == QUICK_CORE | {extra}
+    actual = invoke_route(tmp_path, env, "quick")
+    assert actual.returncode == 0, actual.stderr
+    lines = [json.loads(line) for line in actual.stdout.splitlines() if line.startswith("{")]
+    assert lines[0]["selected"] == choice["selected"] and lines[-1]["passed"] == len(QUICK_CORE) + 1
+
+
+@pytest.mark.parametrize("files,expected", [
+    (["docs/start.md", "README.md"], "docs"),
+    ([".github/skills/prajna-data/SKILL.md", "docs/end.md"], "skills"),
+    (["tests/test_v2_indicators.py", "docs/end.md"], "full"),
+    ([".github/skills/new/SKILL.md", "README.md"], "full"),
+])
+def test_main_push_checks_entire_range_and_identity(tmp_path, candidate, files, expected):
+    env = candidate(*files)
+    env.update(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main", CI_HEAD=env["GITHUB_SHA"])
+    result = invoke_route(tmp_path, env)
+    assert result.returncode == 0, result.stderr
+    decision = json.loads(result.stdout)
+    assert decision["mode"] == expected and decision["base"] == env["CI_BASE"]
+    for patch in ({"CI_BASE": "0" * 40}, {"CI_BASE": env["CI_HEAD"]}, {"CI_HEAD": env["CI_BASE"]},
+                  {"GITHUB_REF": "refs/tags/refactor/minimal"}, {"GITHUB_REF": "refs/heads/refactor/minimal-2"},
+                  {"CI_FORCE_FULL": "true"}, {"GITHUB_RUN_ATTEMPT": "2"},
+                  {"GITHUB_EVENT_NAME": "workflow_dispatch"}):
+        result = invoke_route(tmp_path, {**env, **patch})
+        assert result.returncode == 0 and json.loads(result.stdout)["mode"] == "full", patch
+
+
+def test_short_branch_is_never_inferred_from_pr_head(tmp_path, candidate):
+    env = candidate("src/prajna_core/factor/trend.py")
+    env.update(GITHUB_BASE_REF="main", GITHUB_HEAD_REF="refactor/minimal", CI_DRAFT="false")
+    assert json.loads(invoke_route(tmp_path, env).stdout)["mode"] == "full"
+    env["GITHUB_BASE_REF"] = "refactor/minimal"
+    for patch in ({"CI_FORCE_FULL": "true"}, {"CI_DRAFT": "null"}, {"CI_HEAD": env["CI_BASE"]},
+                  {"GITHUB_RUN_ATTEMPT": "2"}, {"GITHUB_EVENT_NAME": "workflow_dispatch"}):
+        assert json.loads(invoke_route(tmp_path, {**env, **patch}).stdout)["mode"] == "full", patch
+
+
+def test_main_push_rejects_deleted_page_backlink_and_transient_code(tmp_path, candidate):
+    (tmp_path / "README.md").write_text("[guide](docs/old.md)\n")
+    old = tmp_path / "docs/old.md"
+    old.parent.mkdir()
+    old.write_text("old\n")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "existing guide")
+    before = git(tmp_path, "rev-parse", "HEAD")
+    git(tmp_path, "rm", "docs/old.md")
+    git(tmp_path, "commit", "-qm", "delete")
+    sha = git(tmp_path, "rev-parse", "HEAD")
+    env = dict(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main", CI_FORCE_FULL="false",
+               CI_BASE=before, CI_HEAD=sha, GITHUB_SHA=sha)
+    result = invoke_route(tmp_path, env)
+    assert result.returncode and "missing local Markdown target" in result.stderr
+    path = tmp_path / "code.py"
+    path.write_text("pass")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "add code")
+    git(tmp_path, "revert", "--no-edit", "HEAD")
+    sha = git(tmp_path, "rev-parse", "HEAD")
+    assert json.loads(invoke_route(tmp_path, dict(env, CI_HEAD=sha, GITHUB_SHA=sha)).stdout)["mode"] == "full"
+
+
+def test_short_branch_cannot_sign_an_incomplete_graph_or_quick_mapping(tmp_path, candidate):
+    env = candidate("docs/readme.md")
+    env.update(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/refactor/minimal", CI_HEAD=env["GITHUB_SHA"])
+    for base in ("1" * 40, "bad", "0" * 40):
+        assert json.loads(invoke_route(tmp_path, dict(env, CI_BASE=base)).stdout)["mode"] == "full"
+    prefix = git(tmp_path, "rev-parse", "HEAD^1")
+    (tmp_path / ".git/shallow").write_text(prefix + "\n")
+    assert json.loads(invoke_route(tmp_path, env).stdout)["mode"] == "full"
+    (tmp_path / ".git/shallow").unlink()
+    git(tmp_path, "rm", "tests/test_v2_data_contracts.py")
+    git(tmp_path, "commit", "-qm", "remove mandatory probe")
+    sha = git(tmp_path, "rev-parse", "HEAD")
+    choice = json.loads(invoke_route(tmp_path, dict(env, CI_HEAD=sha, GITHUB_SHA=sha)).stdout)
+    assert choice["mode"] == "full" and choice["reason"] == "missing test mapping"
+
+
+def test_short_branch_pure_skill_still_checks_skill_install_and_four_modules(tmp_path, candidate):
+    env = candidate(".github/skills/prajna-data/SKILL.md")
+    env.update(GITHUB_BASE_REF="refactor/minimal", CI_DRAFT="false")
+    route = invoke_route(tmp_path, env)
+    choice = json.loads(route.stdout)
+    assert choice["mode"] == "quick" and QUICK_CORE <= set(choice["selected"])
+    assert "tests/test_v2_standard_coordination.py" in choice["selected"]
+    assert (tmp_path.parent / (tmp_path.name + ".route")).read_text().splitlines() == ["mode=quick", "skills=true"]
+
+
+@pytest.mark.parametrize("event", ["push", "pull_request"])
+def test_quick_requires_unchanged_affected_expression_consumers(tmp_path, candidate, event):
+    consumer = "tests/test_v2_etf_framework.py"
+    expected = {"tests/test_v2_factor_expression.py", consumer, "tests/test_v2_factor_fixed.py",
+                "tests/test_v2_etf_multi_study.py", "tests/test_v2_etf_multi_board.py"}
+    def prepare():
+        (tmp_path / "tests/conftest.py").write_text("")
+        for path in (tmp_path / "tests").glob("test_*.py"):
+            path.write_text("def test_fixture(): pass\n")
+        (tmp_path / consumer).write_text("def test_regression(): assert False\n")
+    env = candidate("src/prajna_core/factor/expression.py", prepare=prepare)
+    env.update(GITHUB_EVENT_NAME=event, GITHUB_BASE_REF="refactor/minimal", CI_DRAFT="false",
+               GITHUB_REF="refs/heads/refactor/minimal" if event == "push" else "refs/pull/77/merge")
+    if event == "push":
+        env["CI_HEAD"] = env["GITHUB_SHA"]
+    route = json.loads(invoke_route(tmp_path, env).stdout)
+    assert route["mode"] == "quick" and expected <= set(route["selected"])
+    assert expected.isdisjoint(route["changes"])
+    actual = invoke_route(tmp_path, env, "quick")
+    assert actual.returncode and "pytest reported a case failure" in actual.stderr
+
+
+@pytest.mark.parametrize("path", [
+    "src/prajna_core/unmapped/returns.py", "src/prajna_core/data/new_module.py",
+    "tests/conftest.py", "uv.lock", "src/prajna_core/registry/packages.py",
+    "src/prajna_core/factor/operators.py",
+])
+def test_short_branch_does_not_guess_unknown_impact(tmp_path, candidate, path):
+    env = candidate(path)
+    env.update(GITHUB_BASE_REF="refactor/minimal", CI_DRAFT="false")
+    assert json.loads(invoke_route(tmp_path, env).stdout)["mode"] == "full"
+
+
+def test_ready_pr_retarget_to_main_never_keeps_the_short_branch_plan(tmp_path, candidate):
+    env = candidate("src/prajna_core/factor/expression.py")
+    env.update(GITHUB_BASE_REF="refactor/minimal", CI_DRAFT="false")
+    for target, mode in (("refactor/minimal", "quick"), ("main", "full"), ("refactor/minimal", "quick")):
+        decision = json.loads(invoke_route(tmp_path, dict(env, GITHUB_BASE_REF=target)).stdout)
+        assert decision["mode"] == mode and decision["tested"] == env["GITHUB_SHA"]
+
+
+@pytest.mark.parametrize("mutation", ["delete", "rename", "repeat"])
+def test_quick_unions_known_impact_across_source_changes(tmp_path, candidate, mutation):
+    env = candidate("src/prajna_core/factor/trend.py")
+    # The push starts after the earlier modification; all affected paths
+    # now arrive only through removal, rename or remove/re-add statuses.
+    env["CI_BASE"] = env["GITHUB_SHA"]
+    source = "src/prajna_core/factor/trend.py"
+    if mutation == "rename":
+        git(tmp_path, "rm", "src/prajna_core/factor/expression.py")
+        git(tmp_path, "mv", source, "src/prajna_core/factor/expression.py")
+    else:
+        git(tmp_path, "rm", source)
+    git(tmp_path, "commit", "-qm", "remove or rename mapped source")
+    if mutation == "repeat":
+        (tmp_path / source).write_text("replacement")
+        git(tmp_path, "add", source)
+        git(tmp_path, "commit", "-qm", "restore after removal")
+    sha = git(tmp_path, "rev-parse", "HEAD")
+    env.update(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/refactor/minimal", CI_HEAD=sha, GITHUB_SHA=sha)
+    route = json.loads(invoke_route(tmp_path, env).stdout)
+    assert route["mode"] == "quick"
+    assert {"tests/test_v2_factor_trend.py", "tests/test_v2_factor_registry.py"} <= set(route["selected"])
+    assert "tests/test_v2_factor_trend.py" not in route["changes"]
