@@ -115,13 +115,20 @@ def reviewed_notice(raw: bytes, item: dict, symbol: str) -> dict:
     amount_text = cell(unit, r"(?:0|[1-9][0-9]{0,6})(?:\.[0-9]{1,10})?")
     if Decimal(amount_text) <= 0:
         raise ValueError("A distribution is not a zero-coverage attestation")
+    def trading_date(label):
+        value = cell(label, r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+        try:
+            return date.fromisoformat(value).isoformat()
+        except ValueError as exc:
+            raise ValueError(f"Invalid calendar date in issuer field: {label}") from exc
+
     fields = {}
     for key, label in (("record_date", "权益登记日"), ("ex_date", "除息日"), ("pay_date", "红利发放日")):
-        fields[key] = date.fromisoformat(cell(label + "（场内）", r"[0-9]{4}-[0-9]{2}-[0-9]{2}")).isoformat()
+        fields[key] = trading_date(label + "（场内）")
     for ignored in ("权益登记日（场外）", "除息日（场外）", "红利发放日（场外）", "资金划拨日", "登记机构清算日"):
         if ignored in table:
             # Only an unambiguous non-holder date; do not discard qualifications or corrections.
-            date.fromisoformat(cell(ignored, r"[0-9]{4}-[0-9]{2}-[0-9]{2}"))
+            trading_date(ignored)
     if table:
         raise ValueError("Unsupported or ambiguous extra issuer fields")
     public, receipt = (datetime.fromisoformat(item[k]) for k in ("available_at", "collected_at"))

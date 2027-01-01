@@ -522,6 +522,7 @@ def source_notice(request):
     ({"blank": True}, "Missing selectable PDF text layer"),
     ({"pages": 2}, "exactly one PDF page"),
     ({"omit": ("红利发放日（场内）",)}, "红利发放日（场内）"),
+    ({"红利发放日（场内）": "2025-02-31"}, "Invalid calendar date in issuer field: 红利发放日（场内）"),
     ({"symbol": "161505"}, "share class"),
     ({"unit": "人民币元/100份"}, "unit"),
     ({"extra": (("权益登记日（场内）", D[2]),)}, "权益登记日（场内）"),
