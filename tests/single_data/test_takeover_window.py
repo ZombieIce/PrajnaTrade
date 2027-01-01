@@ -60,8 +60,9 @@ def test_named_market_daily_suffix(tmp_path, monkeypatch):
     assert [datetime.fromisoformat(t) for t in table["available_at"].to_pylist()] == [args[-1]]*2 + [AT]
     assert all(p.stem in bound["objects"] for p in paths)
     assert len(stock_window.read_window(tmp_path, bound, days=[str(day)], before_read=paths.append)) == 1
-    from prajna import app
     from rebuild_fixture import STOCK_ACCOUNT
+
+    from prajna import app
 
     owner = tmp_path.parent / (tmp_path.name + "-owner")
     owner.mkdir(mode=0o700)
@@ -101,7 +102,9 @@ def test_named_market_daily_suffix(tmp_path, monkeypatch):
 def test_tencent_requires_independent_visible_status(tmp_path, monkeypatch):
     from dataclasses import replace
     from decimal import Decimal
+    from unittest.mock import patch
 
+    import duckdb
     from test_rebuild_etf_window import shard_for
 
     from prajna import etf_window
@@ -143,7 +146,11 @@ def test_tencent_requires_independent_visible_status(tmp_path, monkeypatch):
         issue("qq", permit=lambda *_: False, reuse=True)
     bound.check()
     assert bound["study"] == {"period": 1}
-    result = etf_window.read_window(tmp_path, bound, days=days[1:], before_read=lambda _: True)
+    reads.clear()
+    with patch.object(duckdb, "connect", wraps=duckdb.connect) as opened:
+        result = etf_window.read_window(tmp_path, bound, days=days[1:], before_read=lambda _: True)
+    assert opened.call_count == 1
+    assert reads == [("suspended", "suspended_source", "suspended_visible"), ("open_e4", "close_e4")]
     fields = {r["field"]: r for r in result["observations"]}
     assert fields["etf_close"]["value"] == Decimal("1.02")
     assert datetime.fromisoformat(fields["etf_close"]["available_at"]) == stamp

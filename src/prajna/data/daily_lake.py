@@ -9,7 +9,7 @@ import shutil
 import sqlite3
 import tempfile
 from collections.abc import Callable
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from itertools import groupby
@@ -692,7 +692,7 @@ class DailyLake:
             ["symbol", "origin"]
         )
 
-    def _selection(self, plan, fields, as_of, version):
+    def _selection(self, plan, fields, as_of, version, *, connection=None):
         """All requested keys must be eligible at the same snapshot before reading any price."""
         if (
             not fields
@@ -712,7 +712,7 @@ class DailyLake:
         ):
             raise ValueError("Expected an ordered nonempty daily selection")
         keys = [(symbol, d) for symbol, days in plan.items() for d in days]
-        with self.connect() as c:
+        with (self.connect() if connection is None else nullcontext(connection)) as c:
             version = self.resolve_snapshot(c, version)
             symbols, dates = zip(*keys, strict=True)
             rows = c.execute(
