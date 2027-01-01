@@ -243,7 +243,14 @@ def maintain(root, name, *, action, etf=False, mode="discovery"):
         (_etf if etf else _stock)(lake, control, dates, symbols, approved, permit)
         if not etf and action == "prepare":
             _project(lake, dates, symbols, approved, permit)
-    if action in ("update", "prepare") and (terms := control.get("terms")):
+    terms = control.get("terms") if action in ("update", "prepare") else None
+    if terms and "reviews" in terms:
+        if (not etf or mode != "discovery" or
+                spec.get("study", {}).get("time_basis", "historical_replay") != "historical_replay"):
+            raise PermissionError("Offline ETF disclosure reviews require historical Discovery")
+        with lake.writer():
+            spec.update(stock_terms=stock_terms.publish_etf_reviews(lake, control, terms, symbols, dates, approved, permit))
+    elif terms:
         bands = terms.get("limits")
         limits = {(s, d): pair for s, pairs in bands.items()
                   for d, pair in zip(dates, pairs, strict=True)} if bands else None

@@ -55,6 +55,20 @@ def load_window(root, name, *, mode="discovery"):
     return window
 
 
+def reviewed_symbols(root, window):
+    """Read only the immutable historical terms index. No disclosure or price bodies."""
+    from .data import stock_terms
+
+    if not window.get("stock_terms"):
+        return set()
+    lake = _Archive(root / "PrajnaData", lambda *_: False)
+    with offline(lake, root, window) as check:
+        check()
+        covered = stock_terms.reviewed_symbols(lake, window)
+        check()
+        return covered
+
+
 def read_window(root, window, *, before_read, symbols=None, days=None, opening=False):
     """The caller registers exposure first. Days include the required warmup."""
     calendar, symbols, days = selection(root, window, "price-windows", symbols, days)

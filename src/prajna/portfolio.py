@@ -39,6 +39,12 @@ def frozen_package(workspace, symbols, strategy, parameters=None, environment_lo
     return package, params, count
 
 
+def require_study_range(package, days, period):
+    bounds = package.manifest.data_requirements[0].history_range
+    if len(days)-period < 2 or (bounds != "auto" and (days[0] < bounds.start or days[-1] > bounds.end)):
+        raise ValueError("Outside frozen ETF history")
+
+
 class Portfolio:
     """Extracted FixedPanel and PortfolioPanel views. Keep missing bars distinct from marks."""
 

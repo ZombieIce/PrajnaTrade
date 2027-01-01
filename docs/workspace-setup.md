@@ -63,6 +63,7 @@ prajna-discovery --root "$ETF_ACCOUNT" audit history-a --etf-workspace "$ETF"
   strategy history and at least two study sessions after warm-up within
   the package's date range.
   Reuse admitted versions without downloading or packaging them again.
+- **Preview a named ETF study.** `prajna-discovery --root "$ETF_ACCOUNT" preview history-a --etf-workspace "$ETF"` reports the selected window, strategy parameters, pricing and reviewed/unknown income coverage. Apply the same subset, date and parameter flags as `run`. Preview requires an existing frozen named Data window. If absent, it refuses instead of preparing or importing it. It does not open a research account, write Data or execute trades. The receipt includes scope and data kind; reviewed coverage alone is not a strict execution approval.
 - **Read ETF income results.** Raw-price studies do not include dividends.
   For a named ETF Discovery study explicitly declared with
   `pricing: income_trial` and `time_basis: historical_replay`, use the
@@ -74,6 +75,8 @@ prajna-discovery --root "$ETF_ACCOUNT" audit history-a --etf-workspace "$ETF"
   This is not evidence of executable trades. Strict (`standard`) studies
   still require limit evidence; a trial cannot substitute for one or run in
   Validation or Shadow. There is no automatic fallback from strict to trial.
+  An approved offline intake plan may refer to already reviewed local issuer notice rows through `terms.reviews` and their SHA-256 evidence. Extend a named prior terms version with `terms.base`; preserve explicit coverage (including known-zero), retain old versions, and stop on unknown, incompatible or withdrawn terms. Only an explicit empty list declares zero notices. The record date must be within the reviewed window; future record dates are not yet supported. Historical intake does not supersede strict forward terms. This does not fetch or parse arbitrary issuer PDFs.
+- **Read multiple Shadow pairs.** With the existing board entry, `board track0 --paired-with ref0 --also track1 ref1 --mode shadow` selects distinct track/reference pairs in that order. Compare at the common settled day; no common day is pending, not zero. Ordinary refresh reads committed account data only. For a named ETF workspace, add `--etf-workspace "$ETF" --estimate` to the same board command to request one explicit, read-only intraday valuation round rather than start the board. Use existing account controls for pause/resume; an unavailable valuation is not a settled account balance.
 - **Compare factors.** Use `compare` on a Development workspace. By default
   it uses saved definitions or starts with momentum and reversal. It reads
   the scoped inputs. Use `show` for a saved account result.
