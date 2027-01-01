@@ -558,7 +558,9 @@ def run_suite(lane, paths, flags):
         "tests.single_modes.test_rebuild_named::test_installed_board_refresh_checks_current_rights",
         "tests.test_rebuild_worker::test_canaries_denied",
         "tests.test_rebuild_worker::test_installed_fixed_strategy",
-        "tests.single_strategy.test_single_registry::test_external_package_in_restricted_runtime",
+        "tests.single_strategy.test_single_registry::test_external_package_in_restricted_runtime[ascii]",
+        "tests.single_strategy.test_single_registry::test_external_package_in_restricted_runtime[unicode]",
+        "tests.single_strategy.test_single_registry::test_external_package_in_restricted_runtime[unicode-escaped]",
         "tests.single_strategy.test_single_registry::test_external_strategy_uses_only_staged_features",
         "tests.single_strategy.test_single_registry::test_verified_dependencies_in_sandbox",
     } <= passed:

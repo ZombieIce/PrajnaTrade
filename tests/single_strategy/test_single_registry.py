@@ -56,7 +56,8 @@ def test_no_isolation_no_strategy(strategy, monkeypatch):
 
 @pytest.mark.isolation
 @pytest.mark.skipif(sys.platform != "darwin", reason="native sandbox")
-@pytest.mark.parametrize("folder", ["ascii", "中文临时目录", '中文"\\路径'])
+@pytest.mark.parametrize("folder", ["ascii", "中文临时目录", '中文"\\路径'],
+                         ids=["ascii", "unicode", "unicode-escaped"])
 def test_external_package_in_restricted_runtime(strategy, tmp_path, monkeypatch, folder):
     scratch = tmp_path / folder
     scratch.mkdir()

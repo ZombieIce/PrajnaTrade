@@ -134,6 +134,52 @@ def test_exact_checkout_receipt_cannot_trade_cases(tmp_path, rows, ok):
             check(expected, report)
 
 
+def test_mac_gate_requires_all_native_and_installed_cli_cases(monkeypatch):
+    import runpy
+    import xml.etree.ElementTree as ET
+
+    required = {
+        "tests/test_rebuild_installed.py::test_installed_discovery",
+        "tests/single_modes/test_rebuild_named.py::test_installed_board_refresh_checks_current_rights",
+        "tests/test_rebuild_worker.py::test_canaries_denied",
+        "tests/test_rebuild_worker.py::test_installed_fixed_strategy",
+        "tests/single_strategy/test_single_registry.py::test_external_package_in_restricted_runtime[ascii]",
+        "tests/single_strategy/test_single_registry.py::test_external_package_in_restricted_runtime[unicode]",
+        "tests/single_strategy/test_single_registry.py::test_external_package_in_restricted_runtime[unicode-escaped]",
+        "tests/single_strategy/test_single_registry.py::test_external_strategy_uses_only_staged_features",
+        "tests/single_strategy/test_single_registry.py::test_verified_dependencies_in_sandbox",
+    }
+    suite = runpy.run_path(str(CI))["run_suite"]
+    selected = required.copy()
+    failed = None
+
+    def probe(*args, report, **kwargs):
+        root = ET.Element("testsuite")
+        for item in sorted(selected):
+            module, name = item.split("::")
+            case = ET.SubElement(root, "testcase", classname=module[:-3].replace("/", "."), name=name)
+            if item == failed:
+                ET.SubElement(case, "failure")
+        ET.ElementTree(root).write(report)
+        return 0, ""
+
+    monkeypatch.setenv("GITHUB_SHA", "a"*40)
+    monkeypatch.setitem(suite.__globals__, "collect_ids", lambda *args: sorted(selected))
+    monkeypatch.setitem(suite.__globals__, "pytest_probe", probe)
+    assert suite("mac", [], [])["passed"] == len(required)
+    # Even agreeing collection and JUnit inventories may omit a mandatory
+    # native case. A completed but failed case must not count either.
+    for item in sorted(required):
+        selected = required - {item}
+        with pytest.raises(SystemExit, match="missing native or installed CLI evidence"):
+            suite("mac", [], [])
+        selected = required.copy()
+        failed = item
+        with pytest.raises(SystemExit, match="incomplete or ambiguous pytest evidence"):
+            suite("mac", [], [])
+        failed = None
+
+
 def test_all_full_gate_jobs_and_semantic_events_are_preserved():
     import yaml
 
