@@ -472,7 +472,8 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
             advance=None, expected_head=None, audit=False, workspace=None, etf_workspace=None, parameters=None, environment_lock=None):
     if compare and (parameters is not None or environment_lock is not None
                     or (workspace is None and etf_workspace is None) or mode != "discovery"
-                    or factor_id or research or strategy or show or audit or advance or stop_after_open):
+                    or (factor_id and not show) or (definitions is not None and show) or research
+                    or strategy or audit or advance or stop_after_open):
         raise ValueError("Factor comparison requires a Development window")
     if preview and (not etf_workspace or mode != "discovery" or any((show, audit, compare, advance, research,
                                                                       start_shadow, pair, factor_id, stop_after_open))):
@@ -562,30 +563,32 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
             if mode == "shadow" and not (show or start_shadow or advance):
                 raise PermissionError("Explicit Shadow phase required")
             parameters, environment_lock = study.get("parameters"), study.get("environment_lock")
-        factor_id = factor_id or study.get("factor_id")
+        if not compare:
+            factor_id = factor_id or study.get("factor_id")
         if stock and factor_id and strategy is not None:
             raise ValueError("Choose either a stock strategy or a fixed factor")
-        if "factor" in study and not factor_id:
+        if not compare and "factor" in study and not factor_id:
             raise ValueError("A fixed definition requires its digest")
         if etf:
             strategy = study.get("strategy") if strategy is None else strategy
             if (not strategy and not compare) or stop_after_open is not None:
                 raise ValueError("Expected an ETF strategy and complete sessions")
         elif period is None:
-            period = study["period"]
-        standard = study["pricing"] == "standard"
-        trial = study["pricing"] == "income_trial"
-        if trial and (not etf or mode != "discovery" or compare
-                      or study.get("time_basis") != "historical_replay" or "opening_capacity" in study):
-            raise PermissionError("Income trial requires a historical ETF Discovery")
-        if standard or trial:
-            if not preview and (not window.get("stock_terms") or (standard and not window.get("evidence"))):
-                raise PermissionError("Regular stock accounting requires reviewed bands and dividends"
-                                      if standard else "Income trial requires reviewed dividends")
-            if not {"lot", "min_commission", "sell_tax_rate", "fee_rate", "cash"} <= study["account"].keys():
-                raise ValueError("Regular account costs are incomplete")
-        elif study["pricing"] != "raw" or "opening_capacity" in study:
-            raise ValueError("Unknown or incomplete accounting basis")
+            period = study.get("period", len(window["warmup"])) if compare else study["period"]
+        standard = study.get("pricing") == "standard"
+        trial = study.get("pricing") == "income_trial"
+        if not compare:
+            if trial and (not etf or mode != "discovery"
+                          or study.get("time_basis") != "historical_replay" or "opening_capacity" in study):
+                raise PermissionError("Income trial requires a historical ETF Discovery")
+            if standard or trial:
+                if not preview and (not window.get("stock_terms") or (standard and not window.get("evidence"))):
+                    raise PermissionError("Regular stock accounting requires reviewed bands and dividends"
+                                          if standard else "Income trial requires reviewed dividends")
+                if not {"lot", "min_commission", "sell_tax_rate", "fee_rate", "cash"} <= study["account"].keys():
+                    raise ValueError("Regular account costs are incomplete")
+            elif study.get("pricing") != "raw" or "opening_capacity" in study:
+                raise ValueError("Unknown or incomplete accounting basis")
         if preview:
             from .etf_window import reviewed_symbols
             from .selection import narrow
@@ -615,30 +618,33 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
             _initialize(root)
     identity = _identity(root)
     with closing(_open(root)) as db, ExitStack() as stack:
-        if show and mode == "shadow":
+        if show and (mode == "shadow" or compare):
             db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN" if show else "BEGIN IMMEDIATE")
         versions = _versions(db)
         if stock or etf:
             from .engine import initial
 
-            opening = initial(**study["account"])
             grant = dict(source=window["source"], version=window["snapshot"], origin=digest(dict(window, expires=None)),
                          calendar=window["warmup"] + (calendar if rolling else window["development"]), period=len(window["warmup"]),
                          symbols=window["symbols"], kind=window.get("data_kind", "real"), modes=[mode],
-                         fields=list(window["fields"] if etf else ("open_e4", "close_e4")),
-                         account=dict(cash=opening["cash"], **opening["rules"]))
+                         fields=list(window["fields"] if etf else ("open_e4", "close_e4")))
+            if not compare:
+                opening = initial(**study["account"])
+                grant["account"] = dict(cash=opening["cash"], **opening["rules"])
             if "study" not in window:
                 grant["study"] = digest(study)
-            if stock or standard or trial:
-                grant["time_basis"] = study.get("time_basis", "point_in_time" if standard else "historical_replay")
+            if stock or standard or trial or compare:
+                grant["time_basis"] = study.get("time_basis", "point_in_time" if standard and not compare else "historical_replay")
                 if grant["time_basis"] not in ("historical_replay", "point_in_time"):
                     raise ValueError("Unknown Development time basis")
+            if compare and window["source"] == "archive-etf-price":
+                grant["time_basis"] = "historical_replay"
             if stock and "strategy" in study:
                 grant["strategy"] = study["strategy"]
-            if trial:
+            if trial and not compare:
                 grant["fields"].append("dividends")
-            if standard:
+            if standard and not compare:
                 grant["fields"] += ["price_limits", "dividends"]
                 if "opening_capacity" in study:
                     grant["fields"].append("opening_capacity")
@@ -728,7 +734,7 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
         if strategy is not None and mode != "discovery" and strategy != frozen:
             raise PermissionError("Frozen strategy required")
         strategy = frozen if strategy is None else strategy
-        if not show or check_phase:
+        if (not show or check_phase) and not compare:
             from .engine import initial
             from .factor import STRATEGIES
 
@@ -778,6 +784,8 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
                 limit = 2 * (days.index(requested, period) - period) + ("open", "close").index(phase) + 1
             except ValueError:
                 raise ValueError("Outside approved sessions") from None
+        if show and compare and not db.execute("SELECT 1 FROM main.runs WHERE name=? AND mode=?", key).fetchone():
+            raise ValueError("No saved comparison for this window")
         if not show and not db.execute("SELECT 1 FROM main.runs WHERE name=? AND mode=?", key).fetchone():
             if advance and limit != 1:
                 raise ValueError("Requested cutoff conflicts with committed state")
@@ -839,11 +847,41 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
         if compare:
             from .features import compare as evaluate
             from .features import definition
+            from .features import reports as stored
 
             if not current() or not all(_registered(db, mode, *cell) for cell in _scope(grant)):
                 raise PermissionError("Missing comparison usage")
+            build = stored.code_build()
+            scope = digest([binding, build, list(horizons)])
+            summary = dict(name=name, scope=window["scope"], data_kind=grant["kind"], version=grant["version"],
+                           build=build, pricing="price_only", time_basis=grant["time_basis"],
+                           symbols=grant["symbols"], warmup=days[:period], development=days[period:])
+            envelope = dict(summary, requested_horizons=list(horizons))
+            if show:
+                db.execute("BEGIN")
+                reports = stored.reopen(db, scope, envelope, factor_id)
+                window.check()
+                if not current():
+                    raise PermissionError("Changed comparison scope")
+                return dict(summary, reports=reports)
             saved, = db.execute("SELECT definitions FROM runs WHERE name=? AND mode=?", key).fetchone()
-            previous = json.loads(saved) if saved else []
+            # Old favorites were keyed by normalized trading rules as well as the exact window.
+            # Recover only their definitions, never their results, usage or authority.
+            prior_saved = saved
+            if not saved and "account" in study and db.execute(
+                    "SELECT 1 FROM runs WHERE definitions IS NOT NULL LIMIT 1").fetchone():
+                with suppress(ValueError, TypeError, ArithmeticError):
+                    old = initial(**study["account"])
+                    legacy = dict(grant, account=dict(cash=old["cash"], **old["rules"]))
+                    if stock or standard:
+                        legacy["time_basis"] = study.get("time_basis", "point_in_time" if standard else "historical_replay")
+                    else:
+                        del legacy["time_basis"]
+                    record = db.execute("SELECT definitions FROM runs WHERE name=? AND mode=? AND binding=?",
+                                        (digest(["comparison", name, legacy]), mode,
+                                         digest([strategy, "rank-v1", "next-open-v2", name, mode, legacy]))).fetchone()
+                    prior_saved = record[0] if record else None
+            previous = json.loads(prior_saved) if prior_saved else []
             if definitions is None:
                 definitions = previous or [definition(s, period, etf=etf) for s in ("momentum", "reversal")]
             definitions = list({digest(d): d for d in previous + definitions}.values())
@@ -879,7 +917,8 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
                         "UPDATE runs SET definitions=? WHERE name=? AND mode=? AND definitions IS ?",
                         (canonical_json([r["definition"] for r in reports]), *key, saved)).rowcount != 1:
                     raise PermissionError("Changed comparison scope or definitions")
-            return dict(name=name, data_kind=grant["kind"], version=grant["version"], time_basis="point_in_time", reports=reports)
+                stored.save(db, scope, envelope, reports)
+            return dict(summary, reports=reports)
         if research:
             from .research import ML4TResearchAdapter
 
@@ -976,7 +1015,10 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
                 callback = stack.enter_context(RestrictedRunner().replay(
                     package, params, expected_identity=package.identity(params), observed_sparse_bars=True))
 
+        history_terms = None
+
         def economics(index, phase):
+            nonlocal history_terms
             if (stock or etf) and (standard or trial):
                 opening_phase = phase == "open"
                 if trial and opening_phase:
@@ -995,6 +1037,13 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
                     required.append("opening_capacity")
                 if not all(_registered(db, mode, s, day, required) for s in pool):
                     raise PermissionError("Missing usage for stock economics")
+                if (stock and mode == "discovery" and grant["time_basis"] == "historical_replay"
+                        and (window.get("study") or {}).get("time_basis") == "historical_replay"):
+                    from .stock_window import historical_terms
+
+                    if history_terms is None:
+                        history_terms = stack.enter_context(historical_terms(workspace, window))
+                    read_terms = history_terms
                 bands, facts = read_terms(workspace, window, pool, [day], as_of=instant, check=current,
                                           forward=grant["time_basis"] == "point_in_time",
                                           limits=opening_phase, notices=not opening_phase)
@@ -1205,6 +1254,7 @@ def main():
     parser.add_argument("--definitions", type=json.loads)
     parser.add_argument("--horizons", type=int, nargs="+", default=[])
     parser.add_argument("--factor-id")
+    parser.add_argument("--comparison", action="store_true", help="Show a saved comparison in this window, without recomputing")
     parser.add_argument("--as-of", type=datetime.fromisoformat)
     parser.add_argument("--estimate", action="store_true", help="Read one local Shadow board valuation and exit")
     parser.add_argument("--day")
@@ -1220,8 +1270,10 @@ def main():
             parser.error("Expected Shadow mode")
         args.mode = "shadow"
     args.mode = args.mode or "discovery"
-    if (args.definitions is not None or args.horizons) and args.operation != "compare":
-        parser.error("Use --definitions only with compare")
+    if args.comparison and args.operation != "show":
+        parser.error("Use --comparison only with show")
+    if (args.definitions is not None or (args.horizons and not args.comparison)) and args.operation != "compare":
+        parser.error("Use --definitions with compare, --horizons with compare or show --comparison")
     if (args.operation == "advance" and not (args.day and args.phase)
             or args.operation == "after-close" and (not args.day or args.phase)
             or args.operation not in ("advance", "after-close") and (args.day or args.phase)):
@@ -1293,7 +1345,7 @@ def main():
             return
         result = execute(args.root.absolute(), args.name, mode=args.mode, show=args.operation == "show",
                          preview=args.operation == "preview",
-                         compare=args.operation == "compare", definitions=args.definitions,
+                         compare=args.operation == "compare" or args.comparison, definitions=args.definitions,
                          stop_after_open=args.stop_after_open, start=args.start, end=args.end,
                          symbols=args.symbols, period=args.period, strategy=args.strategy, parameters=args.parameters,
                          environment_lock=args.environment_lock,

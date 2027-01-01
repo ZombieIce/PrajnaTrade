@@ -5,6 +5,7 @@ import math
 import os
 import stat
 from datetime import UTC, date, datetime
+from functools import cache, partial
 from hashlib import sha256
 from zoneinfo import ZoneInfo
 
@@ -167,7 +168,20 @@ def _publish_review(lake, symbols, days, coverage, facts, permit, *, limits=None
                 raise ValueError("Conflicting implementation")
             events[identity] = terms
         elif events.get(identity) != terms:
-            raise ValueError("Unlinked or changed entitlement dates")
+            prior = events.get(identity)
+            fields = ("record_date", "ex_date", "pay_date", "implementation_reference")
+            detail = (
+                "missing=prior implementation"
+                if prior is None
+                else "mismatched=" + ", ".join(
+                    name for name, before, after in zip(fields, prior, terms, strict=True)
+                    if before != after
+                )
+            )
+            raise ValueError(
+                f"Unlinked or changed entitlement dates: symbol={s!r}, "
+                f"event_id={row['event_id']!r}, {detail}"
+            )
         raw = canonical_json(row).encode()
         stored, _ = store_term(lake, raw, ".json", lambda _: None)
         if h != stored:
@@ -314,7 +328,7 @@ def publish_etf_reviews(lake, control, terms, symbols, dates, approved, permit):
         proofs[s].append(digest([span, term_digest(review["evidence"]), review["notices"]]))
         for item in review["notices"]:
             key = s, term_digest(item["sha256"])
-            value = item["path"], span[0], span[-1]
+            value = item, span[0], span[-1]
             if key in requests and requests[key] != value:
                 raise ValueError("Conflicting notice declaration")
             requests[key] = value
@@ -324,12 +338,24 @@ def publish_etf_reviews(lake, control, terms, symbols, dates, approved, permit):
     if requests:
         fd = open_existing_directory(control.path.parent)
         try:
-            for (s, sha), (path, start, end) in requests.items():
+            for (s, sha), (item, start, end) in requests.items():
+                converted = "format" in item
+                if converted:
+                    if item["format"] != "listed_etf_dividend_v1":
+                        raise ValueError("Unknown issuer notice format")
+                    live("issuer_announcement", s, term_digest(item["availability_evidence"]))
+                elif {"source", "available_at", "collected_at", "availability_evidence"} & item.keys():
+                    raise ValueError("Missing issuer notice format")
                 live()
-                raw = read_local_packet_at(fd, path, "issuer notice")
+                raw = read_local_packet_at(fd, item["path"], "issuer notice")
                 if sha256(raw).hexdigest() != sha:
                     raise ValueError("Changed issuer notice source")
-                row = json.loads(raw)
+                if converted:
+                    from prajna.data.etf_disclosure import reviewed_notice
+
+                    row = reviewed_notice(raw, item, s)
+                else:
+                    row = json.loads(raw)
                 public, collected = (datetime.fromisoformat(row[k]) for k in ("available_at", "collected_at"))
                 if (row["symbol"] != s or not start <= row["date"] <= end or not public <= collected <= approved):
                     raise PermissionError("Outside reviewed issuer receipt")
@@ -402,8 +428,26 @@ def reviewed_symbols(lake, window):
     return set(info["coverage"])
 
 
-def read(
-    root, window, symbols, days, *, as_of, forward, check, limits=True, notices=True, since=None
+def historical_reader(lake, window):
+    """Lazily load only the fixed version's checked index, not its future disclosure bodies."""
+    @cache
+    def fixed():
+        return _index(lake, window, False, None, (), False)
+
+    def frozen_index(_lake, _window, forward, *_):
+        if forward:
+            raise PermissionError("Fixed historical index is not forward evidence")
+        return fixed()
+
+    return partial(_read, lake, window, load_index=frozen_index)
+
+
+def read(root, window, symbols, days, *, forward, **options):
+    return _read(root, window, symbols, days, forward=forward, load_index=_index, **options)
+
+
+def _read(
+    root, window, symbols, days, *, load_index, as_of, forward=False, check, limits=True, notices=True, since=None
 ):
     """Only the requested terms in a live, admitted window. No inference from missing facts."""
 
@@ -441,7 +485,7 @@ def read(
     if since is not None and (since.utcoffset() is None or since >= as_of or not notices):
         raise ValueError("Expected a prior decision cutoff")
     lake = root if isinstance(root, DailyLake) else DailyLake(root, lambda *_: False)
-    info, admitted = _index(lake, window, forward, as_of, symbols, notices)
+    info, admitted = load_index(lake, window, forward, as_of, symbols, notices)
     if forward and datetime.fromisoformat(window["approved"]) > as_of:
         auth = info.get("authority")
         study = window.get("study", {})

@@ -606,13 +606,9 @@ def select_stock(lake, year, expected, *, permit, bounded=False):
     ):
         raise ValueError("Expected listed A shares")
 
-    interval = next(iter(expected.values()))
-    if bounded and (
-        any(days != interval for days in expected.values())
-        or any((s, d) in blocked for s in expected for d in interval)
-    ):
-        raise ValueError("Expected an approved common interval")
-    delivery = f"{year}@{interval[0]}" if bounded else str(year)
+    if bounded and any((s, day) in blocked for s, days in expected.items() for day in days):
+        raise ValueError("Expected approved, non-quarantined sessions")
+    delivery = str(year)
 
     def allowed(source, part, origin):
         if source == SOURCE and (
@@ -644,8 +640,14 @@ def select_stock(lake, year, expected, *, permit, bounded=False):
         raw = pq.ParquetFile(pa.BufferReader(data)).read(use_threads=False)
         selected = raw.filter(pc.is_in(raw["symbol"], value_set=pa.array(list(plan))))
         if bounded:
-            dates = selected["ts"].cast(pa.timestamp("ms")).cast(pa.date32())
-            selected = selected.filter(pc.is_in(dates, value_set=pa.array(interval)))
+            keys = pa.table({
+                "symbol": [s for s, days in plan.items() for _ in days],
+                "session": pa.array([day for days in plan.values() for day in days], type=pa.date32()),
+            })
+            sessions = selected["ts"].cast(pa.timestamp("ms")).cast(pa.date32())
+            selected = selected.append_column("session", sessions).join(
+                keys, keys=["symbol", "session"], join_type="left semi", use_threads=False
+            ).drop_columns("session")
         selected = without_quarantine(selected, blocked)
         return normalized_bars(selected, plan, False, stock=True)
 
@@ -662,6 +664,7 @@ def select_stock(lake, year, expected, *, permit, bounded=False):
         approved,
         None,
         normalize,
+        dated_parts=bounded,
     )
 
 

@@ -44,9 +44,9 @@ def review(s, days, *notices):
     return dict(symbol=s, days=days, evidence=("c" if s == S else "d")*64, notices=list(notices))
 
 
-def plan(folder, name, prices, days, reviews, base=None):
-    declaration = dict(name=name, etf=True, active=True, deliveries=[p for p in prices if set(p["days"]) <= set(days)],
-                       admission=dict(symbols=[S, Z], warmup=days[:1], development=days[1:],
+def plan(folder, name, prices, days, reviews, base=None, *, symbols=(S, Z)):
+    declaration = dict(name=name, etf=True, active=True, deliveries=[p for p in prices if p["symbol"] in symbols and set(p["days"]) <= set(days)],
+                       admission=dict(symbols=list(symbols), warmup=days[:1], development=days[1:],
                                       approved=AT, data_kind="synthetic"),
                        terms=dict(reviews=reviews, **({"base": base} if base else {})))
     path = folder / (name+".json")
@@ -300,3 +300,166 @@ def test_future_non_session_and_incomplete_review_fail_on_extension(tmp_path):
         prepare(tmp_path, "extended", etf=True)
     assert read(tmp_path, first, D[1]) == []
     assert not (tmp_path / ".prajna/price-windows/extended.json").exists()
+
+
+def listed_table(folder, ref="IN001", *, correction=False, **replace):
+    # A fictional issuer's complete, single-class UTF-8 table, not a real downloaded announcement or PDF.
+    title = "合成示范交易型开放式指数证券投资基金收益分配" + ("更正" if correction else "") + "公告"
+    cells = {"基金主代码": S, "公告编号": ref,
+             **({"原实施公告编号": "IN001"} if correction else {}),
+             "本次分红方案（单位：人民币元/10份）": "3.00" if correction else "2.00",
+             "权益登记日（场内）": D[2], "除息日（场内）": D[3],
+             "红利发放日（场内）": D[5], "红利发放日（场外）": D[4], "资金划拨日": D[3]}
+    raw = "\n".join([title, *(f"{key}：{value}" for key, value in (cells | replace).items())]).encode()
+    path = folder / (ref + ".txt")
+    path.write_bytes(raw)
+    return dict(path=path.name, sha256=sha256(raw).hexdigest(), format="listed_etf_dividend_v1",
+                source="synthetic-issuer", available_at=(D[6] if correction else D[1])+"T12:00:00+08:00",
+                collected_at=AT, availability_evidence=("b" if correction else "a")*64)
+
+
+def test_reviewed_native_table_increment_and_immutable_readback(tmp_path, monkeypatch):
+    from prajna.data import stock_terms
+    from prajna.data.daily_lake import DailyLake
+
+    inbox, prices = setup(tmp_path)
+    original = listed_table(inbox)
+    seen = []
+    read_packet = stock_terms.read_local_packet_at
+
+    def observed(*args):
+        seen.append(args[1])
+        return read_packet(*args)
+    monkeypatch.setattr(stock_terms, "read_local_packet_at", observed)
+    plan(inbox, "initial", prices, D, [review(S, D, original, original), review(Z, D)])
+    first = prepare(tmp_path, "initial", etf=True)
+    assert seen.count(original["path"]) == 1
+    facts = read(tmp_path, first, D[2])
+    assert len(facts) == 1
+    row, = facts
+    assert (row["security_class"], row["amount"], row["amount_unit"]) == ("listed_etf", 2, "per_10_shares")
+    assert [row[k] for k in ("record_date", "ex_date", "pay_date", "collected_at", "source_sha256")] == [
+        D[2], D[3], D[5], AT, original["sha256"]]
+    assert read(tmp_path, first, D[2], Z) == []  # Explicit complete, empty review only.
+    objects = stock_terms.folder_path(DailyLake(tmp_path/"PrajnaData", lambda *_: True))
+    initial = set(objects.iterdir())
+    assert len(initial) == 1
+    (inbox/original["path"]).unlink()
+    seen.clear()
+    assert maintain(tmp_path, "initial", etf=True, action="update") == first["snapshot"]
+    assert not seen and set(objects.iterdir()) == initial
+
+    amended = listed_table(inbox, "CO002", correction=True)
+    plan(inbox, "amended", prices, D, [review(S, [D[6]], amended)], "initial")
+    second = prepare(tmp_path, "amended", etf=True)
+    assert seen.count(amended["path"]) == 1 and original["path"] not in seen
+    assert len(set(objects.iterdir()) - initial) == 1
+    assert [f["amount"] for f in read(tmp_path, second, D[6])] == [2, 3]
+    assert [f["amount"] for f in read(tmp_path, first, D[2])] == [2]
+
+    moved = listed_table(inbox, "CO003", correction=True, **{"除息日（场内）": D[4]})
+    plan(inbox, "unlinked", prices, D, [review(S, [D[6]], moved)], "initial")
+    with pytest.raises(ValueError, match="Unlinked or changed entitlement dates"):
+        prepare(tmp_path, "unlinked", etf=True)
+    assert not (inbox.parent/"price-windows/unlinked.json").exists()
+    assert read(tmp_path, second, D[6], Z) == []
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    ("红利发放日（场内）", "红利发放日（场外）"),    # Clearing or OTC payment is not listed-holder payment.
+    ("权益登记日（场内）", "权益登记日（A类）"),
+    ("基金主代码：510300", "基金主代码：161505"),
+    ("人民币元/10份", "人民币元/100份"),
+    ("人民币元/10份", "美元/10份"),
+    ("：2.00", "：0"),
+    ("2025-01-09", "2025-01-09 或 2025-01-10"),
+    ("公告编号：IN001", "公告编号：IN001\n公告编号：IN002"),
+    ("红利发放日（场外）：2025-01-08", "红利发放日（场外）：2025-01-08；场内日期待确认"),
+    ("证券投资基金收益分配公告", "证券投资基金收益分配预案"),
+])
+def test_native_table_rejects_ambiguous_or_non_listed_evidence(tmp_path, before, after):
+    from prajna.data.etf_disclosure import reviewed_notice
+    item = listed_table(tmp_path)
+    text = (tmp_path / item["path"]).read_text()
+    assert before in text
+    with pytest.raises(ValueError):
+        reviewed_notice(text.replace(before, after).encode(), item, S)
+
+
+def test_native_table_requires_real_receipt_and_scope(tmp_path):
+    from prajna.data.etf_disclosure import reviewed_notice
+
+    inbox, prices = setup(tmp_path)
+    item = listed_table(inbox)
+    raw = (inbox / item["path"]).read_bytes().replace("人民币元/10份".encode(), "人民币元/份".encode())
+    per_share = reviewed_notice(raw, dict(item, sha256=sha256(raw).hexdigest()), S)
+    assert (per_share["amount_unit"], per_share["amount"]) == ("per_share", 2)
+    with pytest.raises(ValueError, match="receipt"):
+        reviewed_notice(raw, {k:v for k, v in item.items() if k != "collected_at"}, S)
+    plan(inbox, "unknown", prices, D, [review(S, D, item)])
+    with pytest.raises(ValueError, match="Missing reviewed"):
+        prepare(tmp_path, "unknown", etf=True)
+    plan(inbox, "late", prices, D, [review(S, D, dict(item, collected_at="2025-01-16T15:00:00+08:00")), review(Z, D)])
+    with pytest.raises(PermissionError, match="Outside reviewed"):
+        prepare(tmp_path, "late", etf=True)
+    assert not any((inbox.parent/"price-windows"/(n + ".json")).exists() for n in ("unknown", "late"))
+
+
+def test_uncertain_revision_holds_dependent_pool_not_independent_review_or_raw(tmp_path, monkeypatch):
+    from prajna.data import stock_terms
+    from prajna.data.daily_lake import DailyLake
+
+    inbox, prices = setup(tmp_path)
+    first = listed_table(inbox)
+    other = dict(listed_table(inbox, "Z001", **{"基金主代码": Z}), availability_evidence="e"*64)
+    plan(inbox, "combined-original", prices, D, [review(S, D, first), review(Z, D, other)])
+    old = prepare(tmp_path, "combined-original", etf=True)
+    # Independent Z authorization and its own full reviewed baseline, not a fallback invented from a failed plan.
+    plan(inbox, "z-original", prices, D, [review(Z, D, other)], symbols=(Z,))
+    z_old = prepare(tmp_path, "z-original", etf=True)
+    bad = listed_table(inbox, "S003", correction=True, **{"除息日（场内）": D[4]})
+    good = dict(listed_table(inbox, "Z002", correction=True, **{"基金主代码": Z, "原实施公告编号": "Z001"}),
+                availability_evidence="f"*64)
+    plan(inbox, "combined-corrected", prices, D, [review(S, [D[6]], bad), review(Z, [D[6]], good)],
+         "combined-original")
+    with pytest.raises(ValueError, match="Unlinked or changed entitlement dates") as blocked:
+        prepare(tmp_path, "combined-corrected", etf=True)
+    assert str(blocked.value) == (f"Unlinked or changed entitlement dates: symbol={S!r}, "
+                                  f"event_id={S + ':IN001'!r}, mismatched=ex_date")
+    assert not (inbox.parent/"price-windows/combined-corrected.json").exists()
+    # Authorization cannot silently shrink the original combined entitlement base.
+    plan(inbox, "wrong-base", prices, D, [review(Z, [D[6]], good)], "combined-original", symbols=(Z,))
+    with pytest.raises(PermissionError, match="Incompatible named ETF disclosure base"):
+        prepare(tmp_path, "wrong-base", etf=True)
+    plan(inbox, "z-corrected", prices, D, [review(Z, [D[6]], good)], "z-original", symbols=(Z,))
+    z_new = prepare(tmp_path, "z-corrected", etf=True)
+    assert etf_window.reviewed_symbols(tmp_path, z_new) == {Z}
+    assert [f["amount"] for f in read(tmp_path, z_new, D[6], Z)] == [2, 3]
+    assert [f["amount"] for f in read(tmp_path, z_old, D[2], Z)] == [2]
+    objects = stock_terms.folder_path(DailyLake(tmp_path/"PrajnaData", lambda *_: True))
+    previous_objects = set(objects.iterdir())
+    (inbox/good["path"]).unlink()
+    read_packet = stock_terms.read_local_packet_at
+    reads = []
+
+    def observed(*args):
+        reads.append(args[1])
+        return read_packet(*args)
+
+    monkeypatch.setattr(stock_terms, "read_local_packet_at", observed)
+    assert maintain(tmp_path, "z-corrected", etf=True, action="update") == z_new["snapshot"]
+    assert not reads and set(objects.iterdir()) == previous_objects
+    assert [f["amount"] for f in read(tmp_path, old, D[2], S)] == [2]
+    assert [f["amount"] for f in read(tmp_path, old, D[2], Z)] == [2]
+    # The owner explicitly authorizes a separate raw-price plan. No dividend assumptions are fabricated.
+    plan(inbox, "raw-original", prices, D, [], symbols=(S, Z))
+    path = inbox / "raw-original.json"
+    owner = json.loads(path.read_text())
+    del owner["terms"]
+    path.write_text(json.dumps(owner))
+    raw = prepare(tmp_path, "raw-original", etf=True)
+    assert not raw.get("stock_terms")
+    price_view = etf_window.read_window(tmp_path, raw, before_read=lambda _: True, days=D[5:])
+    assert len(price_view["observations"]) == len((S, Z))*3*len(D[5:])
+    assert {o["field"] for o in price_view["observations"]} == {"etf_open", "etf_close", "suspended"}
+    assert not price_view["gaps"]

@@ -52,9 +52,13 @@ def _summaries(rows, index, prices, horizons):
     """Statistical close-to-close outcomes on exact sessions only, without bridging gaps."""
     for n in horizons:
         returns, products = [], []
+        immature = 0
         for row in rows:
             i = index[row["session"]]
-            if i+n >= len(index) or row["value"] is None:
+            if i+n >= len(index):
+                immature += 1
+                continue
+            if row["value"] is None:
                 continue
             quotes = prices[row["symbol"]]
             start, end = quotes[i], quotes[i+n]
@@ -63,7 +67,8 @@ def _summaries(rows, index, prices, horizons):
             change = end / start - 1
             returns.append(change)
             products.append(change * row["value"])
-        yield dict(sessions=n, count=len(returns), mean_return=fmean(returns) if returns else None,
+        yield dict(sessions=n, count=len(returns), immature=immature, unavailable=len(rows)-immature-len(returns),
+                   mean_return=fmean(returns) if returns else None,
                    mean_product=fmean(products) if products else None)
 
 

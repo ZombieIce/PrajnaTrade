@@ -170,11 +170,12 @@ def ingest_bars(
     )
 
 
-def _parts(part, blocks):
+def _parts(part, blocks, dated_parts=False):
     """Calendar days from a mixed minute file can be admitted independently."""
     for code, days, block in blocks:
         if type(days[0]) is date:
-            yield f"{part}/{code}", code, days, block
+            prefix = f"{part}@{days[0]}" if dated_parts else part
+            yield f"{prefix}/{code}", code, days, block
             continue
         offset = 0
         for day, items in groupby(days, key=lambda t: t.date()):
@@ -215,6 +216,7 @@ def ingest_delivery(
     normalize,
     *,
     origin=None,
+    dated_parts=False,
 ):
     if permit(source, part, sha256) is not True:
         raise PermissionError("No original-file permission")
@@ -234,9 +236,9 @@ def ingest_delivery(
                 [source, sha256, replaces],
             ).fetchall()
         }
-    requested = list(_parts(part, ((k, v, None) for k, v in expected.items())))
+    requested = list(_parts(part, ((k, v, None) for k, v in expected.items()), dated_parts))
     replay = all(key in prior and prior[key][2] == sha256 for key, *_ in requested)
-    blocks = requested if replay else _parts(part, normalize(data))
+    blocks = requested if replay else _parts(part, normalize(data), dated_parts)
     with TemporaryDirectory(dir=lake.root) as temp:
         items = []
         for key, code, days, block in blocks:
