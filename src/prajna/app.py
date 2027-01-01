@@ -299,6 +299,21 @@ def execute(root, name, **options):
         return _execute(root, name, **(options | dict(expected_head=event.args[0], replay=True)))
 
 
+def check_shadow_phase(root, name, *, pair, advance, workspace=None, etf_workspace=None,
+                       expected_head=None, settle_day=False):
+    """Read-only phase admission; only a ceiling-based settlement may be overtaken."""
+    options = dict(mode="shadow", pair=pair, show=True, workspace=workspace, etf_workspace=etf_workspace,
+                   expected_head=expected_head)
+    try:
+        return _execute(root, name, True, advance=advance, **options)
+    except _PhaseAlreadyPassed:
+        if not settle_day or expected_head is not None or advance[1] != "open":
+            raise
+        # An overlapping after-close can commit the opening and its close before
+        # this call checks its original tip. Recheck that same day's exact close.
+        return _execute(root, name, True, advance=(advance[0], "close"), **options)
+
+
 def opening_capacity(study, day, symbols):
     if "opening_capacity" not in study:
         return None
@@ -443,13 +458,15 @@ def after_close(root, names, day, *, paired=False, **options):
         common = min(tips) if all(tips) else None
         if common and (not source or datetime.now(UTC) >= cutoff(common, "open")):
             try:
-                check_pair(root, *names, requested=(common, "close"), **options)
+                waiting = check_pair(root, *names, requested=(common, "close"), settle_day=True, **options)
+                if waiting:
+                    return waiting
             except PendingDay as exc:
                 return {n: dict(status="waiting", day=common, source=exc.source, reason=exc.reason, retry_at=exc.retry_at.isoformat()) for n in names}
     return run_each(names, settle, paired)
 
 
-def _execute(root, name, *, start_shadow=False, pair=None, horizons=(), factor_id=None, replay=False,
+def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None, horizons=(), factor_id=None, replay=False,
             research=False, compare=False, definitions=None, mode="discovery", stop_after_open=None, show=False,
             start=None, end=None, symbols=None, period=None, strategy=None,
             advance=None, expected_head=None, audit=False, workspace=None, etf_workspace=None, parameters=None, environment_lock=None):
@@ -465,8 +482,10 @@ def _execute(root, name, *, start_shadow=False, pair=None, horizons=(), factor_i
         raise ValueError("Research requires a completed Development stock window")
     if audit and stop_after_open is not None:
         raise ValueError("Recovery audit requires the whole account")
+    if check_phase and not (show and advance and pair and (workspace or etf_workspace) and mode == "shadow"):
+        raise ValueError("Expected a read-only named pair preflight")
     if advance is not None and (not isinstance(advance, tuple) or len(advance) != 2
-                                or mode != "shadow" or show or audit or stop_after_open is not None):
+                                or mode != "shadow" or (show and not check_phase) or audit or stop_after_open is not None):
         raise ValueError("Advance requires one Shadow phase")
     if expected_head is not None and not advance:
         raise ValueError("A prior head requires an explicit phase")
@@ -552,9 +571,14 @@ def _execute(root, name, *, start_shadow=False, pair=None, horizons=(), factor_i
         elif period is None:
             period = study["period"]
         standard = study["pricing"] == "standard"
-        if standard:
-            if not window.get("stock_terms") or not window.get("evidence"):
-                raise PermissionError("Regular stock accounting requires reviewed bands and dividends")
+        trial = study["pricing"] == "income_trial"
+        if trial and (not etf or mode != "discovery" or compare
+                      or study.get("time_basis") != "historical_replay" or "opening_capacity" in study):
+            raise PermissionError("Income trial requires a historical ETF Discovery")
+        if standard or trial:
+            if not window.get("stock_terms") or (standard and not window.get("evidence")):
+                raise PermissionError("Regular stock accounting requires reviewed bands and dividends"
+                                      if standard else "Income trial requires reviewed dividends")
             if not {"lot", "min_commission", "sell_tax_rate", "fee_rate", "cash"} <= study["account"].keys():
                 raise ValueError("Regular account costs are incomplete")
         elif study["pricing"] != "raw" or "opening_capacity" in study:
@@ -579,12 +603,14 @@ def _execute(root, name, *, start_shadow=False, pair=None, horizons=(), factor_i
                          account=dict(cash=opening["cash"], **opening["rules"]))
             if "study" not in window:
                 grant["study"] = digest(study)
-            if stock or standard:
+            if stock or standard or trial:
                 grant["time_basis"] = study.get("time_basis", "point_in_time" if standard else "historical_replay")
                 if grant["time_basis"] not in ("historical_replay", "point_in_time"):
                     raise ValueError("Unknown Development time basis")
             if stock and "strategy" in study:
                 grant["strategy"] = study["strategy"]
+            if trial:
+                grant["fields"].append("dividends")
             if standard:
                 grant["fields"] += ["price_limits", "dividends"]
                 if "opening_capacity" in study:
@@ -595,7 +621,7 @@ def _execute(root, name, *, start_shadow=False, pair=None, horizons=(), factor_i
                     raise PermissionError("Outside ETF pool")
                 package_key = "package/" + digest([grant["origin"], pool, strategy, parameters or {}, environment_lock])
                 package_record = db.execute("SELECT body FROM owner.grants WHERE name=? AND active=1", (package_key,)).fetchone()
-                if not show:
+                if not show or check_phase:
                     package, params, lookback = frozen_package(workspace, pool, strategy, parameters, environment_lock)
                     package.verified_library()
                     directory = Path(os.getenv("PRAJNA_STRATEGIES_DIR", workspace / "PrajnaStrategies")) / package.manifest.strategy_id
@@ -603,10 +629,10 @@ def _execute(root, name, *, start_shadow=False, pair=None, horizons=(), factor_i
                     for source in package.sources:
                         pin(directory / source)
                     sealed = canonical_json([package.identity(params).to_json(), lookback])
-                    if package_record is None:
+                    if package_record is None and not check_phase:
                         db.execute("INSERT INTO owner.grants VALUES (?,?,1)", (package_key, sealed))
                         package_record = (sealed,)
-                    elif package_record[0] != sealed:
+                    elif not package_record or package_record[0] != sealed:
                         raise PermissionError("Frozen ETF package changed")
                 if not package_record:
                     raise ValueError("Missing package binding")
@@ -640,7 +666,7 @@ def _execute(root, name, *, start_shadow=False, pair=None, horizons=(), factor_i
                             expires = min(expires, datetime.fromisoformat(partner["expires"]))
                         pin_window(partner)
                         live = _tip(db, pair[0])
-                        if live is None or (advance and (live[1].get("day") != advance[0]
+                        if live is None or (advance and not check_phase and (live[1].get("day") != advance[0]
                                                        or advance[1] == "close" and live[1]["phase"] != "close")):
                             raise PermissionError("Missing matched tracking phase")
                     reviewed = study["validation_name"]
@@ -675,7 +701,7 @@ def _execute(root, name, *, start_shadow=False, pair=None, horizons=(), factor_i
         if strategy is not None and mode != "discovery" and strategy != frozen:
             raise PermissionError("Frozen strategy required")
         strategy = frozen if strategy is None else strategy
-        if not show:
+        if not show or check_phase:
             from .engine import initial
             from .factor import STRATEGIES
 
@@ -716,7 +742,7 @@ def _execute(root, name, *, start_shadow=False, pair=None, horizons=(), factor_i
         period = grant["period"]
         days = grant["calendar"]
         total = 2 * (len(days) - period)
-        if etf and not show and not compare:
+        if etf and (not show or check_phase) and not compare:
             bounds = package.manifest.data_requirements[0].history_range
             if total < 4 or (bounds != "auto" and (
                     days[0] < bounds.start or days[-1] > bounds.end)):
@@ -843,11 +869,15 @@ def _execute(root, name, *, start_shadow=False, pair=None, horizons=(), factor_i
             return ML4TResearchAdapter(bars, days, warmup=period, time_basis=grant["time_basis"])
         from .clock import cutoff, due
 
-        if advance and not show and mode == "shadow" and (stock or etf) and count < limit:
+        if check_phase and not current():
+            raise PermissionError("Changed Shadow window")
+        if advance and (not show or check_phase) and mode == "shadow" and (stock or etf) and count < limit:
             if due(grant, datetime.now(UTC), *advance) == "wait":
                 return dict(name=name, mode=mode, status="waiting", head=head, rows=[], phases=count, complete=False,
                             data_kind=grant["kind"])
 
+        if check_phase:
+            return None  # Existing grant, checkpoint and clock only; no daily preparation or account write.
         base = window if stock or etf else None
 
         def daily(index):
@@ -923,7 +953,10 @@ def _execute(root, name, *, start_shadow=False, pair=None, horizons=(), factor_i
                     package, params, expected_identity=package.identity(params), observed_sparse_bars=True))
 
         def economics(index, phase):
-            if (stock or etf) and standard:
+            if (stock or etf) and (standard or trial):
+                opening_phase = phase == "open"
+                if trial and opening_phase:
+                    return {}
                 terms = {}
                 day = days[index]
                 if etf:
@@ -931,7 +964,6 @@ def _execute(root, name, *, start_shadow=False, pair=None, horizons=(), factor_i
                 else:
                     from .stock_window import read_terms
 
-                opening_phase = phase == "open"
                 instant = session_cutoff(day, opening=True) if opening_phase else cutoff(day, phase)
                 pool = grant["symbols"]
                 required = ["price_limits"] if opening_phase else ["dividends"]
@@ -946,6 +978,11 @@ def _execute(root, name, *, start_shadow=False, pair=None, horizons=(), factor_i
                     terms["price_limits"] = {s: bands[s, day] for s in pool}
                     terms["fill_limits"] = opening_capacity(study, day, pool)
                 else:
+                    # A fresh, cash-only Discovery window has no rights from before its first scored day.
+                    if etf and mode == "discovery" and not any(
+                        opening.get(k) for k in ("positions", "locked", "receivables", "settled_claims")
+                    ):
+                        facts = [f for f in facts if f["stage"] != "correction" or f["record_date"] >= days[period]]
                     terms.update(entitlements(facts, instant, cutoff(days[index-1], "close") if index > period else None))
                 return terms
             return {}
@@ -963,7 +1000,7 @@ def _execute(root, name, *, start_shadow=False, pair=None, horizons=(), factor_i
                 if digest(dict(window, expires=None)) != json.loads(body)["receipt"]:
                     raise PermissionError("Changed daily receipt during recovery")
                 economics(index, ("open", "close")[seq % 2])
-        elif audit and (stock or etf) and standard:
+        elif audit and (stock or etf) and (standard or trial):
             for seq in range(count):
                 economics(period + seq // 2, ("open", "close")[seq % 2])
 
@@ -1116,6 +1153,10 @@ def _execute(root, name, *, start_shadow=False, pair=None, horizons=(), factor_i
                         "partial" if count == total and not complete else "committed"),
                     complete=complete, strategy=factor["name"] if stock and factor else strategy,
                     phases=count, account=grant["account"],
+                    **({"price_limits_simulated": False,
+                        "execution_note": "研究含息试算：全部计分日开盘均未模拟涨跌停限制；"
+                                          "策略、月度等权、买入持有三账的模拟成交、份额、权益、现金及净值"
+                                          "均受该假设影响，不能据此证明实际可成交。"} if (stock or etf) and trial else {}),
                     **({"factor_id": factor_id} if factor else {}))
 
 
@@ -1208,13 +1249,13 @@ def main():
             print(canonical_json(reports))
             return
         if args.paired_with or args.also:
-            if (args.mode != "shadow" or args.operation != "advance" or any(value is not None for value in (
+            if (args.mode != "shadow" or args.operation != "advance" or len(inputs) > 1 or any(value is not None for value in (
                     args.expected_head, args.start, args.end, args.period, args.parameters, args.strategy, args.symbols,
-                    args.environment_lock, args.stop_after_open, args.factor_id, args.stock_workspace, args.etf_workspace))):
-                parser.error("Use paired advance only with two frozen Shadow accounts")
+                    args.environment_lock, args.stop_after_open, args.factor_id))):
+                parser.error("Advance only frozen Shadow accounts from one workspace")
             from .shadow.update import advance
 
-            result = advance(args.root.absolute(), names, args.day, args.phase, paired=bool(args.paired_with))
+            result = advance(args.root.absolute(), names, args.day, args.phase, paired=bool(args.paired_with), **inputs)
             print(canonical_json(result))
             return
         result = execute(args.root.absolute(), args.name, mode=args.mode, show=args.operation == "show",

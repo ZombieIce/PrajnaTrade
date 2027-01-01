@@ -1,6 +1,7 @@
 """Only an invented external strategy and synthetic order context."""
 import json
 import sys
+import tempfile
 
 import pytest
 
@@ -55,12 +56,48 @@ def test_no_isolation_no_strategy(strategy, monkeypatch):
 
 @pytest.mark.isolation
 @pytest.mark.skipif(sys.platform != "darwin", reason="native sandbox")
-def test_external_package_in_restricted_runtime(strategy):
+@pytest.mark.parametrize("folder", ["ascii", "中文临时目录", '中文"\\路径'],
+                         ids=["ascii", "unicode", "unicode-escaped"])
+def test_external_package_in_restricted_runtime(strategy, tmp_path, monkeypatch, folder):
+    scratch = tmp_path / folder
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    marker = tmp_path / "outside-stage"
+    marker.write_text("unchanged")
+    decision = tmp_path / "strategies/example/decision.py"
+    checks = """
+import errno
+import socket
+import subprocess
+def denied(operation):
+    try:
+        operation()
+    except OSError as exc:
+        assert exc.errno in (errno.EPERM, errno.EACCES)
+    else:
+        raise AssertionError("unexpected permission")
+def read():
+    with open({marker!r}, "rb") as stream:
+        stream.read()
+def write():
+    with open({marker!r}, "wb") as stream:
+        stream.write(b"unexpected")
+def network():
+    with socket.socket() as sock:
+        sock.connect(("127.0.0.1", 9))
+def spawn():
+    subprocess.run(["/usr/bin/true"], check=True)
+for check in (read, write, network, spawn):
+    denied(check)
+"""
+    decision.write_text(checks.format(marker=str(marker)) + decision.read_text())
+    strategy = load_package(decision.parent)
     runner = RestrictedRunner()
     with runner.replay(strategy, {}, expected_identity=strategy.identity()) as decide:
         intent, state = decide(context(), None, history={"bars": [{"session": "2025-01-02"}]})
         assert state == "2025-01-02" and intent.weights["510300"] == 0.4
         assert runner.preflight_passed
+    assert marker.read_text() == "unchanged"
 
 
 @pytest.fixture

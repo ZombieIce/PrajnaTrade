@@ -89,20 +89,84 @@ def decide(context, state, params):
 
     missing = inbox / (SYMBOLS[0]+"-"+last+"-ths")
     held = missing.rename(tmp_path / "held")
-    app.start_shadow_pair(root, names, **options)
     def phase(name, which):
         return app.execute(root, name, mode="shadow", pair=names, advance=(first, which), **options)
 
+    from prajna.shadow.update import advance as named_advance
+
+    def durable():
+        files = tuple(sorted((str(p), file_digest(p)) for folder in (
+            tmp_path / "PrajnaData", tmp_path / ".prajna" / "price-windows")
+            for p in folder.rglob("*") if p.is_file()))
+        with closing(sqlite3.connect(root / "state.sqlite")) as book, closing(sqlite3.connect(owner / "owner.sqlite")) as usage:
+            return files, tuple(book.iterdump()), tuple(usage.iterdump())
+
+    before = durable()
+    with pytest.raises(FileNotFoundError):
+        named_advance(root, names, first, "open", paired=True, **options)
+    assert durable() == before
+    app.start_shadow_pair(root, names, **options)
+    before = durable()
+    with monkeypatch.context() as no_prices:
+        no_prices.setattr(etf_window, "read_window", lambda *_a, **_kw: pytest.fail("Early price read"))
+        for present in (False, True):  # A skipped day cannot publish either window or consume a retry.
+            if present:
+                held.rename(missing)
+            with pytest.raises(ValueError, match="cutoff conflicts"):
+                named_advance(root, names, last, "open", paired=True, **options)
+            assert durable() == before
+    missing.rename(held)
     with pytest.raises(PermissionError, match="Missing matched tracking phase"):
         phase("reference", "open")
     phase("track", "open")
-    phase("reference", "open")
+    half = durable()
+    with pytest.raises(ValueError, match="Resume the incomplete pair"):
+        named_advance(root, names, first, "close", paired=True, **options)
+    assert durable() == half
+    command = [sys.executable, "-c", "from prajna.app import main; main()", "--root", str(root)]
+    advance = [*command, "advance", "track", "--mode", "shadow", "--paired-with", "reference",
+               "--etf-workspace", str(tmp_path), "--phase", "open", "--day", first]
+    opened = json.loads(subprocess.check_output(advance, text=True, timeout=90))
+    assert [opened[n]["phases"] for n in names] == [1, 1]
+    for extra in (["--stock-workspace", str(tmp_path)], ["--strategy", "other"]):
+        assert subprocess.run(advance + extra, capture_output=True, timeout=30).returncode == 2
+    future = subprocess.run(advance[:-1] + ["2025-01-09"], text=True, capture_output=True, timeout=30)
+    assert future.returncode == 2 and "Outside approved sessions" in future.stderr
     with pytest.raises(PermissionError, match="Missing matched tracking phase"):
         phase("reference", "close")
     done = settle()
     assert [done[n]["phases"] for n in names] == [2, 2]
     assert done["track"]["rows"][-1]["state"]["no_decision"]
     assert done["reference"]["rows"][-1]["target"] == {SYMBOLS[0]: "1.0"}
+    before = durable()
+    with pytest.raises(ValueError, match="Conflicting prior head"):
+        named_advance(root, names, last, "open", paired=True,
+                      expected_heads={"track": done["track"]["head"], "reference": "stale"}, **options)
+    assert durable() == before
+    class Early(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(last + "T14:50:00+08:00").astimezone(tz)
+    with monkeypatch.context() as temporary:
+        temporary.setattr(app, "datetime", Early)
+        assert all(r["status"] == "waiting" for r in named_advance(root, names, last, "open", paired=True, **options).values())
+    assert durable() == before
+    validation = inbox / "sealed.json"
+    original = validation.read_bytes()
+    validation.write_text(json.dumps(dict(json.loads(original), active=False)))
+    with pytest.raises(PermissionError, match="Inactive owner control"):
+        named_advance(root, names, last, "open", paired=True, **options)
+    assert durable() == before
+    validation.write_bytes(original)
+    daily_plan = inbox / ("reference-" + last.replace("-", "") + ".json")
+    original = daily_plan.read_bytes()
+    daily_plan.write_text(json.dumps(dict(json.loads(original), active=False)))
+    held.rename(missing)
+    with pytest.raises(PermissionError, match="Inactive owner control"):
+        named_advance(root, names, last, "open", paired=True, **options)
+    assert durable() == before
+    daily_plan.write_bytes(original)
+    missing.rename(held)
     for _ in range(2):
         waiting = settle()
         assert all(waiting[n]["status"] == "waiting" and waiting[n]["source"] == "ths" for n in names)
@@ -111,11 +175,42 @@ def decide(context, state, params):
     with closing(sqlite3.connect(root / "state.sqlite")) as db, db:
         assert db.execute("UPDATE runs SET checkpoint=NULL WHERE mode='shadow'").rowcount == 2
     held.rename(missing)
-    cmd = [sys.executable, "-c", "from prajna.app import main; main()", "--root", str(root),
-           "after-close", names[0], "--paired-with", names[1], "--day", last,
+    cmd = [*command, "after-close", names[0], "--paired-with", names[1], "--day", last,
            "--etf-workspace", str(tmp_path)]
+    # Both callers choose the same missing day, but the second caller settles
+    # it before the first reaches its read-only opening preflight.
+    from prajna.shadow import update
+
+    preflight = update.check_shadow_phase
+    winner = {}
+
+    def overlapping(*args, **kwargs):
+        assert kwargs["advance"] == (last, "open") or winner
+        if not winner:
+            with monkeypatch.context() as nested:
+                nested.setattr(update, "check_shadow_phase", preflight)
+                winner.update(settle())
+        return preflight(*args, **kwargs)
+
+    with monkeypatch.context() as race:
+        race.setattr(update, "check_shadow_phase", overlapping)
+        overtaken = settle()
+    assert winner == overtaken
+    assert [winner[n]["phases"] for n in names] == [4, 4]
+    before = durable()
+    for request, phase, heads in ((last, "open", None), (first, "open", None),
+                                  (last, "close", {n: done[n]["head"] for n in names})):
+        with pytest.raises(ValueError, match="cutoff conflicts|Conflicting prior head"):
+            named_advance(root, names, request, phase, paired=True, expected_heads=heads, **options)
+        assert durable() == before
+    with pytest.raises(ValueError, match="cutoff conflicts"):
+        app.check_shadow_phase(root, "track", pair=names, advance=(first, "open"), settle_day=True, **options)
+    with pytest.raises(ValueError, match="cutoff conflicts"):
+        app.check_shadow_phase(root, "track", pair=names, advance=(last, "open"),
+                               expected_head=done["track"]["head"], settle_day=True, **options)
+    assert durable() == before
     final = json.loads(subprocess.check_output(cmd, text=True, timeout=90))
-    assert [final[n]["phases"] for n in names] == [4, 4]
+    assert final == winner
     windows = [etf_window.load_window(tmp_path, n+"-"+last.replace("-", ""), mode="shadow") for n in names]
     live, replay = windows
     assert (live["snapshot"], live["receipts"]) == (replay["snapshot"], replay["receipts"])
