@@ -1,8 +1,6 @@
 """Black-box acceptance. PRAJNA_BIN points to a disposable wheel installation."""
 
 import json
-import os
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -10,24 +8,9 @@ import pytest
 
 
 @pytest.mark.isolation
-def test_installed_discovery(tmp_path):
-    if not (configured := os.environ.get("PRAJNA_BIN")):
-        pytest.skip("Requires PRAJNA_BIN from the isolated wheel installation")
-    command = Path(configured).resolve(strict=True)
-    assert command.name == "prajna-discovery"
-    assert not command.is_relative_to(Path(__file__).resolve().parents[1])
+def test_installed_discovery(tmp_path, installed_cli_environment):
+    command, env = installed_cli_environment
     python = command.with_name("python")
-    # Provision only the two declared DuckDB binaries in the otherwise empty HOME.
-    extensions = Path(".duckdb/extensions/v2.0.1")
-    for plugin in ("ducklake", "sqlite_scanner"):
-        source, = (Path.home() / extensions).glob(f"*/{plugin}.duckdb_extension")
-        target = tmp_path / extensions / source.parent.name
-        target.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, target / source.name)
-    vault = tmp_path / "data"
-    vault.mkdir(mode=0o700)
-    env = dict(PRAJNA_DATA_DIR=str(vault), HOME=str(tmp_path), PATH=str(command.parent), PYTHONNOUSERSITE="1",
-               PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(tmp_path))
 
     def invoke(*args):
         result = subprocess.run(args, cwd=tmp_path, env=env, timeout=60,

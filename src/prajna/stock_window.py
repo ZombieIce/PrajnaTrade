@@ -137,7 +137,7 @@ def load_window(root, name, *, mode="discovery"):
 def read_terms(root, window, symbols, days, *, as_of, check, forward=False, limits=True, notices=True, since=None):
     from prajna.data.stock_terms import read
 
-    folder = "price-windows" if window.get("source") == "tencent-etf-1d" else "stock-windows"
+    folder = "price-windows" if window.get("source") in ("tencent-etf-1d", "archive-etf-price") else "stock-windows"
     selection(root, window, folder, symbols, days)
     lake = _ReadOnlyLake(root / "PrajnaData", lambda *_: False)
     with offline(lake, root, window) as current:

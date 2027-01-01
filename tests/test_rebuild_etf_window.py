@@ -125,6 +125,7 @@ def decide(context, state, params):
     half = run()
     full = run(parameters={"share": 1})
     assert half["data_kind"] == "synthetic"
+    assert {"execution_note", "price_limits_simulated"}.isdisjoint(half)
     assert half["rows"][1]["target"] == {"510300": "0.5"}
     assert full["rows"][1]["target"] == {"510300": "1.0"}
     assert half["rows"][-1]["state"]["positions"]["510300"] < full["rows"][-1]["state"]["positions"]["510300"]

@@ -63,6 +63,17 @@ prajna-discovery --root "$ETF_ACCOUNT" audit history-a --etf-workspace "$ETF"
   strategy history and at least two study sessions after warm-up within
   the package's date range.
   Reuse admitted versions without downloading or packaging them again.
+- **Read ETF income results.** Raw-price studies do not include dividends.
+  For a named ETF Discovery study explicitly declared with
+  `pricing: income_trial` and `time_basis: historical_replay`, use the
+  same `run`, `show` and `audit` commands and account binding. It requires
+  reviewed distribution coverage and retains costs, lot sizes and suspensions,
+  but simulates no opening price limits on any scored day. All three accounts'
+  simulated fills and resulting balances are affected. Check
+  `price_limits_simulated: false` and `execution_note` on the saved report.
+  This is not evidence of executable trades. Strict (`standard`) studies
+  still require limit evidence; a trial cannot substitute for one or run in
+  Validation or Shadow. There is no automatic fallback from strict to trial.
 - **Compare factors.** Use `compare` on a Development workspace. By default
   it uses saved definitions or starts with momentum and reversal. It reads
   the scoped inputs. Use `show` for a saved account result.

@@ -142,7 +142,7 @@ def _profile(stage: Path, compute: Path | None) -> str:
     if compute is not None:
         read_roots.add(compute)
     reads = "\n".join(
-        f"(allow file-read-data (require-all (subpath {json.dumps(str(path))}) "
+        f"(allow file-read-data (require-all (subpath {json.dumps(str(path), ensure_ascii=False)}) "
         '(require-not (regex #"/(site-packages|dist-packages)(/|$)"))))'
         for path in sorted(read_roots)
     )

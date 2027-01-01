@@ -5,7 +5,7 @@ import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from prajna import stock_window
+from prajna import etf_window, stock_window
 from prajna.contracts.schema import digest
 from prajna.data.daily_lake import DailyLake
 from prajna.data.maintenance import prepare
@@ -31,12 +31,12 @@ def _lake(workspace):
     return DailyLake(path, lambda *_: False)
 
 
-def prepare_day(workspace, label, *, etf=False):
+def prepare_day(workspace, label, *, etf=False, check_only=False):
     """Use an admitted window first. Only missing pinned packets are retryable."""
     stock_window._name(label)
     folder = "price-windows" if etf else "stock-windows"
     if os.path.lexists(workspace / ".prajna" / folder / (label + ".json")):
-        return prepare(workspace, label, mode="shadow", etf=etf)
+        return (etf_window if etf else stock_window).load_window(workspace, label, mode="shadow")
     inbox = workspace / ".prajna" / "intake"
     fd = open_existing_directory(inbox)
     try:
@@ -46,6 +46,12 @@ def prepare_day(workspace, label, *, etf=False):
         if (plan["etf"] is not etf or stock_window._mode(spec) != "shadow"
                 or spec.get("expires") and datetime.fromisoformat(spec["expires"]) <= _now()):
             raise PermissionError("Unapproved daily intake")
+        if check_only:
+            stock_window.declaration_dates(label, spec["symbols"], spec["warmup"], spec["development"], 1,
+                                           datetime.fromisoformat(spec["approved"]),
+                                           datetime.fromisoformat(spec["expires"]) if spec.get("expires") else None,
+                                           spec["data_kind"], spec.get("study"))
+            return
         items = {digest(item): item for item in plan["deliveries"] if "path" in item}
         if any(Path(item["path"]).is_absolute() or ".." in Path(item["path"]).parts
                for item in items.values()):
