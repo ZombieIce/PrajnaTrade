@@ -101,9 +101,7 @@ def _project(lake, dates, symbols, ceiling, permit):
             for symbol in needed:
                 annual.setdefault(day.year, {}).setdefault(symbol, []).append(day)
     for year, expected in annual.items():
-        for interval in {tuple(v) for v in expected.values()}:
-            group = {s: interval for s, ds in expected.items() if tuple(ds) == interval}
-            select_stock(lake, year, group, permit=permit, bounded=True)
+        select_stock(lake, year, {s: tuple(ds) for s, ds in expected.items()}, permit=permit, bounded=True)
 
 
 def _etf(lake, control, dates, symbols, ceiling, permit):

@@ -1028,3 +1028,48 @@ def test_unchanged_projection_skips_encoding(tmp_path, monkeypatch):
     d = revise_delivery(c, release="r4", close=10.23, cutoff=str(last))
     stock_month.refresh_year(*d, through=last, replaces=c[3], permit=allow)
     assert sorted(encoded) == ["exact", "month"]
+
+
+def test_one_bounded_year_read_for_different_symbol_intervals(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    args = annual_sample(tmp_path, more=True, gaps=True)
+    lake, _, year, _, _, stamp = args
+    first, last = date(year, 1, 2), date(year, 1, 3)
+    plan = {"000001.XSHE": (first, last), "000002.XSHE": (last,)}
+    archive_year(*args, permit=lake.scope)
+    original = stock_year.annual_paths(lake)[0]
+    reads = []
+    read_bytes = Path.read_bytes
+
+    def observe(path):
+        if path.parent == original:
+            reads.append(path)
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", observe)
+    lake.scope = lambda source, symbol, day, fields: day in plan[symbol] and symbol != "000002.XSHE"
+    with pytest.raises(PermissionError):
+        select_stock(lake, year, plan, permit=lambda *_: True, bounded=True)
+    assert not reads
+    lake.scope = lambda source, symbol, day, fields: day in plan[symbol]
+    stage = lake.stage_batch
+
+    def interrupt(*args, **kwargs):
+        stage(*args, **kwargs)
+        raise RuntimeError("interrupted before commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lake, "stage_batch", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            select_stock(lake, year, plan, permit=lambda *_: True, bounded=True)
+    with lake.connect() as c:
+        assert c.execute("select count(*) from coverage").fetchone() == (0,)
+    assert len(reads) == 1
+    reads.clear()
+    snap = select_stock(lake, year, plan, permit=lambda *_: True, bounded=True)
+    assert len(reads) == 1
+    with lake.connect() as c:
+        rows = c.execute("select part,symbol,session from coverage order by symbol,session").fetchall()
+    assert rows == [(f"{year}@{ds[0]}/{s}", s, d) for s, ds in plan.items() for d in ds]
+    assert not any(lake.inspect(plan, ("open_e4",), version=snap, as_of=stamp).missing.values())

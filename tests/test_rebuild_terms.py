@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import datetime
 
 import pytest
@@ -25,7 +26,7 @@ def test_regular_stock_requires_evidence_and_excludes_daily_volume(tmp_path, sam
         assert kw["check"]()
         return {(S, d): dict(lower=9, upper=10 if d == DATE else 11, evidence="proof") for d in days}, []
 
-    monkeypatch.setattr(stock_window, "read_terms", terms)
+    monkeypatch.setattr(stock_window, "historical_terms", lambda *_: nullcontext(terms))
     report = app.execute(root, "three", workspace=tmp_path)
     assert report["pricing"] == "standard"
     assert report["rows"][1]["target"] == {S: "1"}
@@ -78,7 +79,7 @@ def test_regular_study_never_borrows_later_approval(tmp_path, sample):
 
 
 @pytest.mark.parametrize("sample", ["income"], indirect=True)
-def test_payment_then_correction_reprices_original_quantity(tmp_path, sample):
+def test_payment_then_correction_reprices_original_quantity(tmp_path, sample, monkeypatch):
     from datetime import date
 
     from single_data.test_single_stock_cash import FACT
@@ -100,10 +101,36 @@ def test_payment_then_correction_reprices_original_quantity(tmp_path, sample):
     control(tmp_path, data_kind="synthetic", stock_terms=terms["id"], evidence="e"*64,
             snapshot=terms["snapshot"], study=dict(period=1, pricing="standard", time_basis="historical_replay",
             account=dict(lot=100, cash="10000", min_commission="0", fee_rate="0", sell_tax_rate="0")))
+    from unittest.mock import Mock
+
+    from prajna.data import stock_terms
+
+    checked = Mock(wraps=stock_terms.checked_index)
+    monkeypatch.setattr(stock_terms, "checked_index", checked)
     root = tmp_path.parent / (tmp_path.name + "-cash")
     result = app.execute(root, "three", workspace=tmp_path)
+    assert checked.call_count == 1
     rows = result["rows"]
     assert rows[3]["state"]["positions"] == {S: 1000}
     assert [float(row["state"]["paid"]) for row in rows[6:10]] == [0, 200, 0, 100]
     assert app.execute(root, "three", workspace=tmp_path) == result
+    assert checked.call_count == 1
     assert app.execute(root, "three", workspace=tmp_path, audit=True)["verified_sessions"] == 6
+    assert checked.call_count == 2
+
+    frozen = stock_window.load_window(tmp_path, "three")
+    kwargs = dict(as_of=datetime.fromisoformat(days[4] + "T15:31:00+08:00"), notices=False)
+    with stock_window.historical_terms(tmp_path, frozen) as read:
+        args = (tmp_path, frozen, [S], [days[4]])
+        assert read(*args, check=lambda: True, **kwargs)[0][S, days[4]]["lower"] == 9
+        with pytest.raises(PermissionError):
+            read(*args, check=lambda: False, **kwargs)
+        with pytest.raises(PermissionError):
+            read(*args, check=lambda: True, forward=True, **kwargs)
+        assert checked.call_count == 3
+        band, = (lake.data / "main/stock_terms_objects").glob("*.parquet")
+        band.rename(band.with_suffix(".unavailable"))
+        with pytest.raises(FileNotFoundError):
+            read(*args, check=lambda: True, **kwargs)
+    with pytest.raises(PermissionError):
+        read(*args, check=lambda: True, **kwargs)

@@ -134,19 +134,51 @@ def load_window(root, name, *, mode="discovery"):
     return w
 
 
-def read_terms(root, window, symbols, days, *, as_of, check, forward=False, limits=True, notices=True, since=None):
-    from prajna.data.stock_terms import read
-
+def _select_terms(root, window, symbols, days):
     folder = "price-windows" if window.get("source") in ("tencent-etf-1d", "archive-etf-price") else "stock-windows"
     selection(root, window, folder, symbols, days)
+
+
+def read_terms(root, window, symbols, days, *, check, forward=False, **options):
+    from prajna.data.stock_terms import read
+
+    _select_terms(root, window, symbols, days)
     lake = _ReadOnlyLake(root / "PrajnaData", lambda *_: False)
     with offline(lake, root, window) as current:
-        def live():
+        return read(lake, window, symbols, days, check=lambda: current() or check(), forward=forward, **options)
+
+
+@contextmanager
+def historical_terms(root, window):
+    """One fixed historical Discovery command. Cache metadata, never facts or permissions."""
+    from prajna.data.stock_terms import historical_reader
+
+    if (window.mode != "discovery" or window.get("study", {}).get("time_basis") != "historical_replay"
+            or window.path.parent != root / ".prajna/stock-windows"):
+        raise PermissionError("Expected a fixed historical stock Discovery window")
+    window.check()
+    lake = _ReadOnlyLake(root / "PrajnaData", lambda *_: False)
+    with offline(lake, root, window) as current:
+        read = historical_reader(lake, window)
+        active = True
+        snapshot = _identity(lake.catalog)
+
+        def still_current(check):
             current()
+            if _identity(lake.catalog) != snapshot:
+                raise PermissionError("Historical catalog copy changed")
             return check()
 
-        return read(lake, window, symbols, days, as_of=as_of, forward=forward, check=live,
-                    limits=limits, notices=notices, since=since)
+        def selected(workspace, opened, symbols, days, *, check, **options):
+            if not active or workspace != root or opened is not window or options.get("forward", False) is not False:
+                raise PermissionError("Outside the fixed historical command")
+            _select_terms(root, window, symbols, days)
+            return read(symbols, days, check=lambda: still_current(check), **options)
+
+        try:
+            yield selected
+        finally:
+            active = False
 
 
 def _publish(root, folder, declaration, *, load, reuse=False, intake=None):

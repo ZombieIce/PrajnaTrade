@@ -5,6 +5,7 @@ import math
 import os
 import stat
 from datetime import UTC, date, datetime
+from functools import cache, partial
 from hashlib import sha256
 from zoneinfo import ZoneInfo
 
@@ -414,8 +415,26 @@ def reviewed_symbols(lake, window):
     return set(info["coverage"])
 
 
-def read(
-    root, window, symbols, days, *, as_of, forward, check, limits=True, notices=True, since=None
+def historical_reader(lake, window):
+    """Lazily load only the fixed version's checked index, not its future disclosure bodies."""
+    @cache
+    def fixed():
+        return _index(lake, window, False, None, (), False)
+
+    def frozen_index(_lake, _window, forward, *_):
+        if forward:
+            raise PermissionError("Fixed historical index is not forward evidence")
+        return fixed()
+
+    return partial(_read, lake, window, load_index=frozen_index)
+
+
+def read(root, window, symbols, days, *, forward, **options):
+    return _read(root, window, symbols, days, forward=forward, load_index=_index, **options)
+
+
+def _read(
+    root, window, symbols, days, *, load_index, as_of, forward=False, check, limits=True, notices=True, since=None
 ):
     """Only the requested terms in a live, admitted window. No inference from missing facts."""
 
@@ -453,7 +472,7 @@ def read(
     if since is not None and (since.utcoffset() is None or since >= as_of or not notices):
         raise ValueError("Expected a prior decision cutoff")
     lake = root if isinstance(root, DailyLake) else DailyLake(root, lambda *_: False)
-    info, admitted = _index(lake, window, forward, as_of, symbols, notices)
+    info, admitted = load_index(lake, window, forward, as_of, symbols, notices)
     if forward and datetime.fromisoformat(window["approved"]) > as_of:
         auth = info.get("authority")
         study = window.get("study", {})
