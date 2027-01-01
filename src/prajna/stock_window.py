@@ -201,7 +201,7 @@ def publish(root, name, *, symbols, warmup, development, snapshot, approved, per
     lake = _ReadOnlyLake(root / "PrajnaData", permit)
     with offline(lake, root, None):
         _, _, _, rows, narrow, receipts = select_market(lake, plan, _FIELDS, as_of=approved, version=snapshot)
-        state, precise = lake._selection(plan, _FIELDS, approved, snapshot)
+        state, precise = lake.select_coverage(plan, _FIELDS, approved, snapshot)
         if any(day in narrow for absent in state.missing.values() for day in absent):
             raise ValueError("Missing precise stock projection")
         for row in precise:

@@ -98,7 +98,7 @@ def read_window(root, window, *, before_read, symbols=None, days=None, opening=F
     records, gaps, pins = [], [], {}
     layout = None
     with offline(lake, root, window) as check:
-        state, rows = lake._selection(plan, PRICE_FIELDS, ceiling, window["snapshot"])
+        state, rows = lake.select_coverage(plan, PRICE_FIELDS, ceiling, window["snapshot"])
         # #472 allows a dated publication. The original archive projection
         # stamps all three catalog clocks together; this is not a market release.
         if state.missing or any(
@@ -165,7 +165,7 @@ def _paired(root, plan, snapshot, approved, *, permit=None, window=None, before_
     halted = set()
     folder = root / "PrajnaData"
     metadata = _ReadOnlyLake(folder, lambda *_: False)
-    with offline(metadata, root, window) as check:
+    with offline(metadata, root, window) as check, metadata.connect() as catalog:
         for cls, source, fields in ((_Archive, STATUS, ("suspended",)), (_ReadOnlyLake, _TENCENT, _PRICES)):
             def allowed(src, code, day, requested, source=source, fields=fields):
                 if source == _TENCENT and day in dual_days and src != DUAL:
@@ -177,7 +177,7 @@ def _paired(root, plan, snapshot, approved, *, permit=None, window=None, before_
 
             lake = cls(folder, allowed)
             lake.catalog = metadata.catalog
-            state, rows = lake._selection(plan, fields, approved, snapshot)
+            state, rows = lake.select_coverage(plan, fields, approved, snapshot, connection=catalog)
             absent = {(s, d) for s, days in state.missing.items() for d in days}
             if source == STATUS and absent:
                 raise ValueError("Missing ETF status")

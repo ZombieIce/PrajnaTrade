@@ -13,13 +13,13 @@ D = ["2025-01-" + d for d in ("02", "03", "06", "07", "08", "09", "10")]
 AT = "2025-01-15T17:00:00+08:00"
 
 
-def setup(root):
+def setup(root, groups=(D[:3], D[3:])):
     inbox = root / ".prajna" / "intake"
     inbox.mkdir(mode=0o700, parents=True)
     inbox.parent.chmod(0o700)
     prices = []
     for s in (S, Z):
-        for group in (D[:3], D[3:]):
+        for group in groups:
             p = inbox / f"{s}-{group[0]}.json"
             p.write_text(json.dumps({"code": 0, "data": {"sh"+s: {"day": [
                 [d, "10", "10", "10", "10", "12"] for d in group]}}}))
@@ -95,7 +95,8 @@ def test_unreviewed_conflicting_changed_or_interrupted_inputs_never_publish(tmp_
 
     inbox, prices = setup(tmp_path)
     original = notice(inbox, "original")
-    state = lambda name: (tmp_path / ".prajna/price-windows" / (name+".json")).exists()
+    def state(name):
+        return (tmp_path / ".prajna/price-windows" / (name+".json")).exists()
     plan(inbox, "unknown", prices, D, [review(S, D, original)])
     with pytest.raises(ValueError, match="Missing reviewed"):
         prepare(tmp_path, "unknown", etf=True)
@@ -179,6 +180,7 @@ def test_malformed_empty_notices_never_prove_zero(tmp_path):
 
 def test_historical_intake_never_overrides_strict_terms(tmp_path):
     from datetime import UTC, date
+
     from prajna.data import stock_terms
     from prajna.data.daily_lake import DailyLake
 
@@ -211,10 +213,90 @@ def test_historical_intake_never_overrides_strict_terms(tmp_path):
         forward(strict)
 
 
-def test_future_record_date_not_reviewed_zero(tmp_path):
+def test_future_record_date_only_locks_on_extended_session(tmp_path, monkeypatch):
+    from datetime import UTC
+    from decimal import Decimal
+
+    from prajna.clock import cutoff
+    from prajna.data import stock_terms
+    from prajna.data.daily_lake import DailyLake
+    from prajna.engine import entitlements, initial, step
+
     inbox, prices = setup(tmp_path)
     original = notice(inbox, "future-notice", record_date=D[3], ex_date=D[4], pay_date=D[5])
-    plan(inbox, "future", prices, D[:3], [review(S, D[:3], original), review(Z, D[:3])])
-    with pytest.raises(ValueError, match="Future issuer record date"):
-        prepare(tmp_path, "future", etf=True)
-    assert not (tmp_path / ".prajna/price-windows" / "future.json").exists()
+    plan(inbox, "future", prices, D[:3], [review(S, D[:3], original, original), review(Z, D[:3])])
+    first = prepare(tmp_path, "future", etf=True)
+    lake = DailyLake(tmp_path / "PrajnaData", lambda *_: True)
+    folder = stock_terms.folder_path(lake)
+    before = set(folder.iterdir())
+    assert len(before) == 1
+    (inbox / original["path"]).unlink()
+    assert maintain(tmp_path, "future", etf=True, action="update") == first["snapshot"]
+    assert set(folder.iterdir()) == before
+
+    opened = []
+    actual = stock_terms.read_local_packet_at
+
+    def count(fd, name, kind):
+        opened.append(name)
+        return actual(fd, name, kind)
+
+    monkeypatch.setattr(stock_terms, "read_local_packet_at", count)
+    plan(inbox, "extended", prices, D, [review(s, D[3:]) for s in (S, Z)], "future")
+    extended = prepare(tmp_path, "extended", etf=True)
+    assert opened == [] and set(folder.iterdir()) == before
+    assert extended["stock_terms"] != first["stock_terms"]
+
+    revision = notice(inbox, "correction", stage="correction", amount=3, date=D[6],
+                      available_at=D[6]+"T12:00:00+08:00", availability_evidence="b"*64,
+                      record_date=D[3], ex_date=D[4], pay_date=D[5])
+    plan(inbox, "amended", prices, D, [review(S, [D[6]], revision)], "extended")
+    amended = prepare(tmp_path, "amended", etf=True)
+    assert len(set(folder.iterdir()) - before) == 1
+    assert read(tmp_path, extended, D[6]) == []
+
+    state = initial("2200", lot=100, fee_rate=0, min_commission="2")
+    held = None
+    for i, day in enumerate(D[1:], 1):
+        window = first if i < 3 else amended
+        state = step(state, day, "open", {S: 10})
+        facts = read(tmp_path, window, day)
+        terms = entitlements(facts, cutoff(day, "close"), cutoff(D[i-1], "close"))
+        target = {S: "1"} if i == 1 else {} if i == 3 else None
+        state = step(state, day, "close", {S: 10}, target, **terms)
+        if i < 3:
+            assert facts == [] and not state["locked"] and not state["receivables"]
+        elif i == 3:
+            held = Decimal(state["positions"][S])
+            assert held > 0
+            assert len(state["locked"]) == 1
+            assert Decimal(state["locked"][0]["quantity"]) == held
+        elif i == 4:
+            assert not state["positions"] and not state["locked"]
+            assert Decimal(state["receivables"][0]["amount"]) == held * Decimal(".2")
+        elif i >= 5:
+            assert not state["positions"] and not state["receivables"]
+            assert Decimal(state["paid"]) == held * Decimal(".2" if i == 5 else ".1")
+    assert len(state["settled_claims"]) == 1
+    assert Decimal(state["settled_claims"][0]["amount"]) == held * Decimal(".3")
+    assert read(tmp_path, first, D[2]) == []
+
+    with pytest.raises(PermissionError, match="Historical"):
+        stock_terms.read(lake, amended, [S], D, as_of=datetime.now(UTC),
+                         forward=True, check=lambda: True, limits=False)
+
+
+def test_future_non_session_and_incomplete_review_fail_on_extension(tmp_path):
+    inbox, prices = setup(tmp_path, (D[:2], D[2:]))
+    original = notice(inbox, "future-notice", record_date="2025-01-05", ex_date=D[2], pay_date=D[3])
+    plan(inbox, "future", prices, D[:2], [review(S, D[:2], original), review(Z, D[:2])])
+    first = prepare(tmp_path, "future", etf=True)
+
+    plan(inbox, "unknown", prices, D, [review(S, D[2:])], "future")
+    with pytest.raises(ValueError, match="Missing reviewed"):
+        prepare(tmp_path, "unknown", etf=True)
+    plan(inbox, "extended", prices, D, [review(s, D[2:]) for s in (S, Z)], "future")
+    with pytest.raises(ValueError, match="Announced record date"):
+        prepare(tmp_path, "extended", etf=True)
+    assert read(tmp_path, first, D[1]) == []
+    assert not (tmp_path / ".prajna/price-windows/extended.json").exists()
