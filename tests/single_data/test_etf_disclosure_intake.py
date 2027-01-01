@@ -374,6 +374,7 @@ def test_reviewed_native_table_increment_and_immutable_readback(tmp_path, monkey
     ("：2.00", "：0"),
     ("2025-01-09", "2025-01-09 或 2025-01-10"),
     ("公告编号：IN001", "公告编号：IN001\n公告编号：IN002"),
+    ("红利发放日（场外）：2025-01-08", "红利发放日（场外）：2025-01-08；场内日期待确认"),
     ("证券投资基金收益分配公告", "证券投资基金收益分配预案"),
 ])
 def test_native_table_rejects_ambiguous_or_non_listed_evidence(tmp_path, before, after):

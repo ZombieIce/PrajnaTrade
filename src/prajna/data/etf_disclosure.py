@@ -52,7 +52,9 @@ def reviewed_notice(raw: bytes, item: dict, symbol: str) -> dict:
     for key, label in (("record_date", "权益登记日"), ("ex_date", "除息日"), ("pay_date", "红利发放日")):
         fields[key] = date.fromisoformat(cell(label + "（场内）", r"[0-9]{4}-[0-9]{2}-[0-9]{2}")).isoformat()
     for ignored in ("权益登记日（场外）", "除息日（场外）", "红利发放日（场外）", "资金划拨日", "登记机构清算日"):
-        table.pop(ignored, None)  # Not a listed-holder date or evidence of cash received.
+        if ignored in table:
+            # Only an unambiguous non-holder date; do not discard qualifications or corrections.
+            date.fromisoformat(cell(ignored, r"[0-9]{4}-[0-9]{2}-[0-9]{2}"))
     if table:
         raise ValueError("Unsupported or ambiguous extra issuer fields")
     public, receipt = (datetime.fromisoformat(item[k]) for k in ("available_at", "collected_at"))
