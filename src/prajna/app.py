@@ -466,10 +466,14 @@ def after_close(root, names, day, *, paired=False, **options):
     return run_each(names, settle, paired)
 
 
-def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None, horizons=(), factor_id=None, replay=False,
+def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None, horizons=(), factor_id=None, favorite=None, rating=None, clear=False, replay=False,
             research=False, compare=False, definitions=None, mode="discovery", stop_after_open=None, show=False, preview=False,
             start=None, end=None, symbols=None, period=None, strategy=None,
             advance=None, expected_head=None, audit=False, workspace=None, etf_workspace=None, parameters=None, environment_lock=None):
+    if ((favorite is not None or rating is not None or clear) and
+            (not (show and compare and favorite) or (clear and (factor_id or rating is not None)))):
+        raise ValueError("Use favorite actions with show --comparison and a name")
+    annotate = favorite is not None and (factor_id is not None or rating is not None or clear)
     if compare and (parameters is not None or environment_lock is not None
                     or (workspace is None and etf_workspace is None) or mode != "discovery"
                     or (factor_id and not show) or (definitions is not None and show) or research
@@ -618,7 +622,7 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
             _initialize(root)
     identity = _identity(root)
     with closing(_open(root)) as db, ExitStack() as stack:
-        if show and (mode == "shadow" or compare):
+        if show and (mode == "shadow" or compare) and not annotate:
             db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN" if show else "BEGIN IMMEDIATE")
         versions = _versions(db)
@@ -858,12 +862,15 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
                            symbols=grant["symbols"], warmup=days[:period], development=days[period:])
             envelope = dict(summary, requested_horizons=list(horizons))
             if show:
-                db.execute("BEGIN")
-                reports = stored.reopen(db, scope, envelope, factor_id)
-                window.check()
-                if not current():
-                    raise PermissionError("Changed comparison scope")
-                return dict(summary, reports=reports)
+                with db:
+                    db.execute("BEGIN IMMEDIATE" if annotate else "BEGIN")
+                    note = (stored.favorite(db, scope, favorite, factor=factor_id, rating=rating, clear=clear)
+                            if favorite is not None else None)
+                    reports = stored.reopen(db, scope, envelope, note["factor_id"] if note else factor_id)
+                    window.check()
+                    if not current():
+                        raise PermissionError("Changed comparison scope")
+                return dict(summary, reports=reports, **({"favorite": note} if note else {}))
             saved, = db.execute("SELECT definitions FROM runs WHERE name=? AND mode=?", key).fetchone()
             # Old favorites were keyed by normalized trading rules as well as the exact window.
             # Recover only their definitions, never their results, usage or authority.
@@ -1255,6 +1262,10 @@ def main():
     parser.add_argument("--horizons", type=int, nargs="+", default=[])
     parser.add_argument("--factor-id")
     parser.add_argument("--comparison", action="store_true", help="Show a saved comparison in this window, without recomputing")
+    parser.add_argument("--html", action="store_true", help="Print an offline comparison page instead of JSON")
+    parser.add_argument("--favorite", metavar="NAME", help="Reopen a named report; add --factor-id to bookmark it")
+    parser.add_argument("--rating", type=int, choices=range(1, 6), help="Personal favorite rating, not a signal")
+    parser.add_argument("--clear-favorite", action="store_true", help="Remove only the named bookmark and rating")
     parser.add_argument("--as-of", type=datetime.fromisoformat)
     parser.add_argument("--estimate", action="store_true", help="Read one local Shadow board valuation and exit")
     parser.add_argument("--day")
@@ -1270,6 +1281,11 @@ def main():
             parser.error("Expected Shadow mode")
         args.mode = "shadow"
     args.mode = args.mode or "discovery"
+    if args.html and not (args.operation == "compare" or (args.operation == "show" and args.comparison)):
+        parser.error("Use --html only for comparisons")
+    if (args.favorite is not None or args.rating is not None or args.clear_favorite) and not (
+            args.operation == "show" and args.comparison and args.favorite):
+        parser.error("Use favorite actions with show --comparison --favorite NAME")
     if args.comparison and args.operation != "show":
         parser.error("Use --comparison only with show")
     if (args.definitions is not None or (args.horizons and not args.comparison)) and args.operation != "compare":
@@ -1352,7 +1368,12 @@ def main():
                          advance=(args.day, args.phase) if args.operation == "advance" else None,
                          expected_head=args.expected_head, audit=args.operation == "audit",
                          start_shadow=args.operation == "start-shadow", horizons=args.horizons,
-                         factor_id=args.factor_id, **inputs)
+                         factor_id=args.factor_id, favorite=args.favorite, rating=args.rating, clear=args.clear_favorite, **inputs)
+        if args.html:
+            from .features.view import render
+
+            print(render(result))
+            return
     except (OSError, RuntimeError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
         from .shadow.daily import PendingDay
 

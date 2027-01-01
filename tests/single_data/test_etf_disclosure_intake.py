@@ -1,5 +1,6 @@
 """Ordinary Data reads approved offline issuer notices once, not each named study."""
 import json
+import re
 from datetime import datetime
 from hashlib import sha256
 
@@ -318,12 +319,12 @@ def listed_table(folder, ref="IN001", *, correction=False, **replace):
                 collected_at=AT, availability_evidence=("b" if correction else "a")*64)
 
 
-def test_reviewed_native_table_increment_and_immutable_readback(tmp_path, monkeypatch):
+def test_reviewed_native_table_increment_and_immutable_readback(tmp_path, monkeypatch, source_notice):
     from prajna.data import stock_terms
     from prajna.data.daily_lake import DailyLake
 
     inbox, prices = setup(tmp_path)
-    original = listed_table(inbox)
+    original = source_notice(inbox)
     seen = []
     read_packet = stock_terms.read_local_packet_at
 
@@ -349,7 +350,7 @@ def test_reviewed_native_table_increment_and_immutable_readback(tmp_path, monkey
     assert maintain(tmp_path, "initial", etf=True, action="update") == first["snapshot"]
     assert not seen and set(objects.iterdir()) == initial
 
-    amended = listed_table(inbox, "CO002", correction=True)
+    amended = source_notice(inbox, "CO002", correction=True)
     plan(inbox, "amended", prices, D, [review(S, [D[6]], amended)], "initial")
     second = prepare(tmp_path, "amended", etf=True)
     assert seen.count(amended["path"]) == 1 and original["path"] not in seen
@@ -357,7 +358,7 @@ def test_reviewed_native_table_increment_and_immutable_readback(tmp_path, monkey
     assert [f["amount"] for f in read(tmp_path, second, D[6])] == [2, 3]
     assert [f["amount"] for f in read(tmp_path, first, D[2])] == [2]
 
-    moved = listed_table(inbox, "CO003", correction=True, **{"除息日（场内）": D[4]})
+    moved = source_notice(inbox, "CO003", correction=True, **{"除息日（场内）": D[4]})
     plan(inbox, "unlinked", prices, D, [review(S, [D[6]], moved)], "initial")
     with pytest.raises(ValueError, match="Unlinked or changed entitlement dates"):
         prepare(tmp_path, "unlinked", etf=True)
@@ -405,20 +406,20 @@ def test_native_table_requires_real_receipt_and_scope(tmp_path):
     assert not any((inbox.parent/"price-windows"/(n + ".json")).exists() for n in ("unknown", "late"))
 
 
-def test_uncertain_revision_holds_dependent_pool_not_independent_review_or_raw(tmp_path, monkeypatch):
+def test_uncertain_revision_holds_dependent_pool_not_independent_review_or_raw(tmp_path, monkeypatch, source_notice):
     from prajna.data import stock_terms
     from prajna.data.daily_lake import DailyLake
 
     inbox, prices = setup(tmp_path)
-    first = listed_table(inbox)
-    other = dict(listed_table(inbox, "Z001", **{"基金主代码": Z}), availability_evidence="e"*64)
+    first = source_notice(inbox)
+    other = dict(source_notice(inbox, "Z001", **{"基金主代码": Z}), availability_evidence="e"*64)
     plan(inbox, "combined-original", prices, D, [review(S, D, first), review(Z, D, other)])
     old = prepare(tmp_path, "combined-original", etf=True)
     # Independent Z authorization and its own full reviewed baseline, not a fallback invented from a failed plan.
     plan(inbox, "z-original", prices, D, [review(Z, D, other)], symbols=(Z,))
     z_old = prepare(tmp_path, "z-original", etf=True)
-    bad = listed_table(inbox, "S003", correction=True, **{"除息日（场内）": D[4]})
-    good = dict(listed_table(inbox, "Z002", correction=True, **{"基金主代码": Z, "原实施公告编号": "Z001"}),
+    bad = source_notice(inbox, "S003", correction=True, **{"除息日（场内）": D[4]})
+    good = dict(source_notice(inbox, "Z002", correction=True, **{"基金主代码": Z, "原实施公告编号": "Z001"}),
                 availability_evidence="f"*64)
     plan(inbox, "combined-corrected", prices, D, [review(S, [D[6]], bad), review(Z, [D[6]], good)],
          "combined-original")
@@ -463,3 +464,83 @@ def test_uncertain_revision_holds_dependent_pool_not_independent_review_or_raw(t
     assert len(price_view["observations"]) == len((S, Z))*3*len(D[5:])
     assert {o["field"] for o in price_view["observations"]} == {"etf_open", "etf_close", "suspended"}
     assert not price_view["gaps"]
+
+
+def pdf_notice(folder, ref="IN001", *, correction=False, unit="人民币元/10份", extra=(), omit=(), symbol=S,
+               pages=1, blank=False, **replace):
+    """A fictional one-page typeset, selectable two-column issuer table. No data/font download or OCR."""
+    title = "合成示范交易型开放式指数证券投资基金收益分配" + ("更正" if correction else "") + "公告"
+    rows = [("基金主代码", symbol), ("公告编号", ref), *([("原实施公告编号", "IN001")] if correction else []),
+            (f"本次分红方案（单位：{unit}）", "3.00" if correction else "2.00"),
+            ("权益登记日（场内）", D[2]), ("除息日（场内）", D[3]), ("红利发放日（场内）", D[5]),
+            ("红利发放日（场外）", D[4]), *extra]
+    rows = [(k, replace.get(k, v)) for k, v in rows]
+    blocks = [(36, 752, title)]
+    for i, (label, value) in enumerate(rows):
+        if label not in omit:
+            blocks.extend([(36, 722-22*i, label), (400, 722-22*i, value)])
+    stream = b"\n".join(f"BT /F 10 Tf 1 0 0 1 {x} {y} Tm <{s.encode('utf-16-be').hex()}> Tj ET".encode()
+                        for x, y, s in blocks) if not blank else b""
+    # Standard CJK character collection and explicit Unicode map, no embedded external font bytes.
+    cmap = (b"begincmap /CMapName /Synthetic def /CMapType 2 def 1 begincodespacerange "
+            b"<0000> <FFFF> endcodespacerange 1 beginbfrange <0000> <FFFE> <0000> endbfrange endcmap")
+    def pdf_stream(data):
+        return f"<< /Length {len(data)} >>\nstream\n".encode() + data + b"\nendstream"
+    page = (b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F 4 0 R >> >> "
+            b"/Contents 6 0 R >>")
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>",
+               f"<< /Type /Pages /Kids [{'3 0 R' if pages == 1 else '3 0 R 8 0 R'}] /Count {pages} >>".encode(),
+               page, b"<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H "
+               b"/DescendantFonts [5 0 R] /ToUnicode 7 0 R >>",
+               b"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /DW 1000 "
+               b"/CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> >>",
+               pdf_stream(stream), pdf_stream(cmap), *([page] if pages == 2 else [])]
+    data = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for n, obj in enumerate(objects, 1):
+        offsets.append(len(data))
+        data += f"{n} 0 obj\n".encode()+obj+b"\nendobj\n"
+    start = len(data)
+    data += f"xref\n0 {len(objects)+1}\n0000000000 65535 f \n".encode()
+    for offset in offsets:
+        data += f"{offset:010} 00000 n \n".encode()
+    data += f"trailer\n<< /Size {len(objects)+1} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n".encode()
+    path = folder / (ref+".pdf")
+    path.write_bytes(data)
+    return dict(path=path.name, sha256=sha256(data).hexdigest(), format="listed_etf_dividend_pdf_v1",
+                source="synthetic-issuer", available_at=(D[6] if correction else D[1])+"T12:00:00+08:00",
+                collected_at=AT, availability_evidence=("b" if correction else "a")*64)
+
+
+
+@pytest.fixture(params=["utf8", "pdf"])
+def source_notice(request):
+    return pdf_notice if request.param == "pdf" else listed_table
+
+
+@pytest.mark.parametrize(("options", "diagnostic"), [
+    ({"blank": True}, "Missing selectable PDF text layer"),
+    ({"pages": 2}, "exactly one PDF page"),
+    ({"omit": ("红利发放日（场内）",)}, "红利发放日（场内）"),
+    ({"红利发放日（场内）": "2025-02-31"}, "Invalid calendar date in issuer field: 红利发放日（场内）"),
+    ({"symbol": "161505"}, "share class"),
+    ({"unit": "人民币元/100份"}, "unit"),
+    ({"extra": (("权益登记日（场内）", D[2]),)}, "权益登记日（场内）"),
+])
+def test_unsupported_pdf_is_not_evidence(tmp_path, options, diagnostic):
+    from prajna.data.etf_disclosure import reviewed_notice
+    item = pdf_notice(tmp_path, **options)
+    with pytest.raises(ValueError, match=re.escape(diagnostic)):
+        reviewed_notice((tmp_path/item["path"]).read_bytes(), item, S)
+
+
+def test_pdf_per_share_extracts_original_and_missing_tool_holds(tmp_path, monkeypatch):
+    from prajna.data import etf_disclosure
+    item = pdf_notice(tmp_path, unit="人民币元/份")
+    raw = (tmp_path/item["path"]).read_bytes()
+    fact = etf_disclosure.reviewed_notice(raw, item, S)
+    assert (fact["amount_unit"], fact["amount"]) == ("per_share", 2)
+    assert fact["source_sha256"] == sha256(raw).hexdigest()
+    monkeypatch.setattr(etf_disclosure.shutil, "which", lambda *a, **kw: None)
+    with pytest.raises(ValueError, match="Poppler"):
+        etf_disclosure.reviewed_notice(raw, item, S)

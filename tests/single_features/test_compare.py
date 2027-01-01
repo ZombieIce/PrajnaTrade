@@ -89,7 +89,7 @@ def test_compare_projects_each_close_once_and_refuses_research_parameters(monkey
     inputs = {"A": panel([100, 103, 105])}
     compare([definition("momentum", 1), definition("reversal", 1)], DAYS, inputs, start=DAYS[1], horizons=[1])
     assert calls == ["close"]
-    for key in ("forward_return", "score", "eligibility", "lag"):
+    for key in ("forward_return", "score", "eligibility", "rating", "favorite", "outcomes", "lag"):
         spec = dict(name="bad", formula=f"close + {key}", parameters={key: 1})
         with pytest.raises(ValueError):
             compare([spec], DAYS, inputs, start=DAYS[1])

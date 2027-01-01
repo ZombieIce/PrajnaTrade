@@ -437,3 +437,15 @@ def test_independent_inventory_requires_complete_footer(monkeypatch, footer, ok)
     else:
         with pytest.raises(SystemExit, match="incomplete"):
             collect([], [], [], {})
+
+
+@pytest.mark.parametrize(("path", "expected"), [
+    ("tests/single_data/test_etf_disclosure_intake.py", True),
+    ("src/prajna/features/expression.py", False),
+])
+def test_pdf_preflight_only_on_selected_lane(candidate, tmp_path, path, expected):
+    env = dict(candidate(path), GITHUB_BASE_REF="refactor/minimal", GITHUB_RUN_ATTEMPT="1", CI_DRAFT="false")
+    output = tmp_path.parent / f"{tmp_path.name}-route-output"
+    subprocess.check_call([sys.executable, str(tmp_path / "scripts/ci.py"), "route"], cwd=tmp_path,
+                          env={**os.environ, **env, "GITHUB_OUTPUT": str(output)})
+    assert ("pdf=true" in output.read_text().splitlines()) is expected

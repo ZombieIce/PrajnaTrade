@@ -20,6 +20,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       mode: ${{ steps.route.outputs.mode }}
+      pdf: ${{ steps.route.outputs.pdf }}
     steps:
       - &checkout
         uses: actions/checkout@v4
@@ -64,6 +65,14 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Install package and test dependencies
         run: python -m pip install -e ".[test]"
+      - name: Probe optional offline PDF text extraction
+        if: needs.plan.outputs.pdf == 'true'
+        run: |
+          if ! python -B -m pytest -q tests/single_data/test_etf_disclosure_intake.py::test_pdf_per_share_extracts_original_and_missing_tool_holds; then
+            sudo apt-get update
+            sudo apt-get install -y poppler-utils poppler-data
+            python -B -m pytest -q tests/single_data/test_etf_disclosure_intake.py::test_pdf_per_share_extracts_original_and_missing_tool_holds
+          fi
       - name: Run fast test suite
         env:
           CI_BASE: ${{ github.event_name == 'push' && github.event.before || github.event.pull_request.base.sha }}
@@ -104,6 +113,10 @@ jobs:
         with: {python-version: "3.12"}
       - run: |
           python -m pip install --no-cache-dir -e ".[test]"
+          if ! python -B -m pytest -q tests/single_data/test_etf_disclosure_intake.py::test_pdf_per_share_extracts_original_and_missing_tool_holds; then
+            brew install poppler
+            python -B -m pytest -q tests/single_data/test_etf_disclosure_intake.py::test_pdf_per_share_extracts_original_and_missing_tool_holds
+          fi
           python -I scripts/ci_daily.py
           python -m venv "$RUNNER_TEMP/clean"
           "$RUNNER_TEMP/clean/bin/python" -m pip install --no-cache-dir .
