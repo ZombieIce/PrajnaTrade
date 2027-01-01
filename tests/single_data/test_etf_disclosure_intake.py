@@ -300,3 +300,105 @@ def test_future_non_session_and_incomplete_review_fail_on_extension(tmp_path):
         prepare(tmp_path, "extended", etf=True)
     assert read(tmp_path, first, D[1]) == []
     assert not (tmp_path / ".prajna/price-windows/extended.json").exists()
+
+
+def listed_table(folder, ref="IN001", *, correction=False, **replace):
+    # A fictional issuer's complete, single-class UTF-8 table, not a real downloaded announcement or PDF.
+    title = "合成示范交易型开放式指数证券投资基金收益分配" + ("更正" if correction else "") + "公告"
+    cells = {"基金主代码": S, "公告编号": ref,
+             **({"原实施公告编号": "IN001"} if correction else {}),
+             "本次分红方案（单位：人民币元/10份）": "3.00" if correction else "2.00",
+             "权益登记日（场内）": D[2], "除息日（场内）": D[3],
+             "红利发放日（场内）": D[5], "红利发放日（场外）": D[4], "资金划拨日": D[3]}
+    raw = "\n".join([title, *(f"{key}：{value}" for key, value in (cells | replace).items())]).encode()
+    path = folder / (ref + ".txt")
+    path.write_bytes(raw)
+    return dict(path=path.name, sha256=sha256(raw).hexdigest(), format="listed_etf_dividend_v1",
+                source="synthetic-issuer", available_at=(D[6] if correction else D[1])+"T12:00:00+08:00",
+                collected_at=AT, availability_evidence=("b" if correction else "a")*64)
+
+
+def test_reviewed_native_table_increment_and_immutable_readback(tmp_path, monkeypatch):
+    from prajna.data import stock_terms
+    from prajna.data.daily_lake import DailyLake
+
+    inbox, prices = setup(tmp_path)
+    original = listed_table(inbox)
+    seen = []
+    read_packet = stock_terms.read_local_packet_at
+
+    def observed(*args):
+        seen.append(args[1])
+        return read_packet(*args)
+    monkeypatch.setattr(stock_terms, "read_local_packet_at", observed)
+    plan(inbox, "initial", prices, D, [review(S, D, original, original), review(Z, D)])
+    first = prepare(tmp_path, "initial", etf=True)
+    assert seen.count(original["path"]) == 1
+    facts = read(tmp_path, first, D[2])
+    assert len(facts) == 1
+    row, = facts
+    assert (row["security_class"], row["amount"], row["amount_unit"]) == ("listed_etf", 2, "per_10_shares")
+    assert [row[k] for k in ("record_date", "ex_date", "pay_date", "collected_at", "source_sha256")] == [
+        D[2], D[3], D[5], AT, original["sha256"]]
+    assert read(tmp_path, first, D[2], Z) == []  # Explicit complete, empty review only.
+    objects = stock_terms.folder_path(DailyLake(tmp_path/"PrajnaData", lambda *_: True))
+    initial = set(objects.iterdir())
+    assert len(initial) == 1
+    (inbox/original["path"]).unlink()
+    seen.clear()
+    assert maintain(tmp_path, "initial", etf=True, action="update") == first["snapshot"]
+    assert not seen and set(objects.iterdir()) == initial
+
+    amended = listed_table(inbox, "CO002", correction=True)
+    plan(inbox, "amended", prices, D, [review(S, [D[6]], amended)], "initial")
+    second = prepare(tmp_path, "amended", etf=True)
+    assert seen.count(amended["path"]) == 1 and original["path"] not in seen
+    assert len(set(objects.iterdir()) - initial) == 1
+    assert [f["amount"] for f in read(tmp_path, second, D[6])] == [2, 3]
+    assert [f["amount"] for f in read(tmp_path, first, D[2])] == [2]
+
+    moved = listed_table(inbox, "CO003", correction=True, **{"除息日（场内）": D[4]})
+    plan(inbox, "unlinked", prices, D, [review(S, [D[6]], moved)], "initial")
+    with pytest.raises(ValueError, match="Unlinked or changed entitlement dates"):
+        prepare(tmp_path, "unlinked", etf=True)
+    assert not (inbox.parent/"price-windows/unlinked.json").exists()
+    assert read(tmp_path, second, D[6], Z) == []
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    ("红利发放日（场内）", "红利发放日（场外）"),    # Clearing or OTC payment is not listed-holder payment.
+    ("权益登记日（场内）", "权益登记日（A类）"),
+    ("基金主代码：510300", "基金主代码：161505"),
+    ("人民币元/10份", "人民币元/100份"),
+    ("人民币元/10份", "美元/10份"),
+    ("：2.00", "：0"),
+    ("2025-01-09", "2025-01-09 或 2025-01-10"),
+    ("公告编号：IN001", "公告编号：IN001\n公告编号：IN002"),
+    ("证券投资基金收益分配公告", "证券投资基金收益分配预案"),
+])
+def test_native_table_rejects_ambiguous_or_non_listed_evidence(tmp_path, before, after):
+    from prajna.data.etf_disclosure import reviewed_notice
+    item = listed_table(tmp_path)
+    text = (tmp_path / item["path"]).read_text()
+    assert before in text
+    with pytest.raises(ValueError):
+        reviewed_notice(text.replace(before, after).encode(), item, S)
+
+
+def test_native_table_requires_real_receipt_and_scope(tmp_path):
+    from prajna.data.etf_disclosure import reviewed_notice
+
+    inbox, prices = setup(tmp_path)
+    item = listed_table(inbox)
+    raw = (inbox / item["path"]).read_bytes().replace("人民币元/10份".encode(), "人民币元/份".encode())
+    per_share = reviewed_notice(raw, dict(item, sha256=sha256(raw).hexdigest()), S)
+    assert (per_share["amount_unit"], per_share["amount"]) == ("per_share", 2)
+    with pytest.raises(ValueError, match="receipt"):
+        reviewed_notice(raw, {k:v for k, v in item.items() if k != "collected_at"}, S)
+    plan(inbox, "unknown", prices, D, [review(S, D, item)])
+    with pytest.raises(ValueError, match="Missing reviewed"):
+        prepare(tmp_path, "unknown", etf=True)
+    plan(inbox, "late", prices, D, [review(S, D, dict(item, collected_at="2025-01-16T15:00:00+08:00")), review(Z, D)])
+    with pytest.raises(PermissionError, match="Outside reviewed"):
+        prepare(tmp_path, "late", etf=True)
+    assert not any((inbox.parent/"price-windows"/(n + ".json")).exists() for n in ("unknown", "late"))
