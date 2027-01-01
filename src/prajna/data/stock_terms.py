@@ -314,7 +314,7 @@ def publish_etf_reviews(lake, control, terms, symbols, dates, approved, permit):
         proofs[s].append(digest([span, term_digest(review["evidence"]), review["notices"]]))
         for item in review["notices"]:
             key = s, term_digest(item["sha256"])
-            value = item["path"], span[0], span[-1]
+            value = item, span[0], span[-1]
             if key in requests and requests[key] != value:
                 raise ValueError("Conflicting notice declaration")
             requests[key] = value
@@ -324,12 +324,24 @@ def publish_etf_reviews(lake, control, terms, symbols, dates, approved, permit):
     if requests:
         fd = open_existing_directory(control.path.parent)
         try:
-            for (s, sha), (path, start, end) in requests.items():
+            for (s, sha), (item, start, end) in requests.items():
+                converted = "format" in item
+                if converted:
+                    if item["format"] != "listed_etf_dividend_v1":
+                        raise ValueError("Unknown issuer notice format")
+                    live("issuer_announcement", s, term_digest(item["availability_evidence"]))
+                elif {"source", "available_at", "collected_at", "availability_evidence"} & item.keys():
+                    raise ValueError("Missing issuer notice format")
                 live()
-                raw = read_local_packet_at(fd, path, "issuer notice")
+                raw = read_local_packet_at(fd, item["path"], "issuer notice")
                 if sha256(raw).hexdigest() != sha:
                     raise ValueError("Changed issuer notice source")
-                row = json.loads(raw)
+                if converted:
+                    from prajna.data.etf_disclosure import reviewed_notice
+
+                    row = reviewed_notice(raw, item, s)
+                else:
+                    row = json.loads(raw)
                 public, collected = (datetime.fromisoformat(row[k]) for k in ("available_at", "collected_at"))
                 if (row["symbol"] != s or not start <= row["date"] <= end or not public <= collected <= approved):
                     raise PermissionError("Outside reviewed issuer receipt")
