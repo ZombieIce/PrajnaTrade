@@ -99,7 +99,7 @@ def test_unreviewed_conflicting_changed_or_interrupted_inputs_never_publish(tmp_
     def state(name):
         return (tmp_path / ".prajna/price-windows" / (name+".json")).exists()
     plan(inbox, "unknown", prices, D, [review(S, D, original)])
-    with pytest.raises(ValueError, match="Missing reviewed"):
+    with pytest.raises(ValueError, match=rf"Missing reviewed.*{Z}: 7/7 sessions.*{D[0]}.*{D[-1]}"):
         prepare(tmp_path, "unknown", etf=True)
     assert not state("unknown")
     path = inbox / original["path"]
@@ -294,7 +294,7 @@ def test_future_non_session_and_incomplete_review_fail_on_extension(tmp_path):
     first = prepare(tmp_path, "future", etf=True)
 
     plan(inbox, "unknown", prices, D, [review(S, D[2:])], "future")
-    with pytest.raises(ValueError, match="Missing reviewed"):
+    with pytest.raises(ValueError, match=rf"Missing reviewed.*{Z}: 5/7 sessions.*{D[2]}.*{D[-1]}"):
         prepare(tmp_path, "unknown", etf=True)
     plan(inbox, "extended", prices, D, [review(s, D[2:]) for s in (S, Z)], "future")
     with pytest.raises(ValueError, match="Announced record date"):
@@ -398,7 +398,7 @@ def test_native_table_requires_real_receipt_and_scope(tmp_path):
     with pytest.raises(ValueError, match="receipt"):
         reviewed_notice(raw, {k:v for k, v in item.items() if k != "collected_at"}, S)
     plan(inbox, "unknown", prices, D, [review(S, D, item)])
-    with pytest.raises(ValueError, match="Missing reviewed"):
+    with pytest.raises(ValueError, match=rf"Missing reviewed.*{Z}: 7/7 sessions.*{D[0]}.*{D[-1]}"):
         prepare(tmp_path, "unknown", etf=True)
     plan(inbox, "late", prices, D, [review(S, D, dict(item, collected_at="2025-01-16T15:00:00+08:00")), review(Z, D)])
     with pytest.raises(PermissionError, match="Outside reviewed"):
@@ -466,6 +466,41 @@ def test_uncertain_revision_holds_dependent_pool_not_independent_review_or_raw(t
     assert not price_view["gaps"]
 
 
+def _selectable_pdf(pages):
+    """Typeset fictional pages locally, using only a standard CJK character collection."""
+    # Standard CJK character collection and explicit Unicode map, no embedded external font bytes.
+    cmap = (b"begincmap /CMapName /Synthetic def /CMapType 2 def 1 begincodespacerange "
+            b"<0000> <FFFF> endcodespacerange 1 beginbfrange <0000> <FFFE> <0000> endbfrange endcmap")
+    def pdf_stream(data):
+        return f"<< /Length {len(data)} >>\nstream\n".encode() + data + b"\nendstream"
+    ids = [6 + 2*i for i in range(len(pages))]
+    kids = " ".join(f"{n} 0 R" for n in ids)
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>",
+               f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>".encode(),
+               b"<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H "
+               b"/DescendantFonts [4 0 R] /ToUnicode 5 0 R >>",
+               b"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /DW 1000 "
+               b"/CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> >>",
+               pdf_stream(cmap)]
+    for n, blocks in zip(ids, pages, strict=True):
+        stream = b"\n".join(f"BT /F 10 Tf 1 0 0 1 {x} {y} Tm <{line.encode('utf-16-be').hex()}> Tj ET".encode()
+                            for x, y, line in blocks) if not isinstance(blocks, bytes) else blocks
+        objects.extend([f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 800 800] "
+                        f"/Resources << /Font << /F 3 0 R >> >> /Contents {n+1} 0 R >>".encode(),
+                        pdf_stream(stream)])
+    data = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for n, obj in enumerate(objects, 1):
+        offsets.append(len(data))
+        data += f"{n} 0 obj\n".encode()+obj+b"\nendobj\n"
+    start = len(data)
+    data += f"xref\n0 {len(objects)+1}\n0000000000 65535 f \n".encode()
+    for offset in offsets:
+        data += f"{offset:010} 00000 n \n".encode()
+    data += f"trailer\n<< /Size {len(objects)+1} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n".encode()
+    return bytes(data)
+
+
 def pdf_notice(folder, ref="IN001", *, correction=False, unit="人民币元/10份", extra=(), omit=(), symbol=S,
                pages=1, blank=False, **replace):
     """A fictional one-page typeset, selectable two-column issuer table. No data/font download or OCR."""
@@ -479,32 +514,7 @@ def pdf_notice(folder, ref="IN001", *, correction=False, unit="人民币元/10�
     for i, (label, value) in enumerate(rows):
         if label not in omit:
             blocks.extend([(36, 722-22*i, label), (400, 722-22*i, value)])
-    stream = b"\n".join(f"BT /F 10 Tf 1 0 0 1 {x} {y} Tm <{s.encode('utf-16-be').hex()}> Tj ET".encode()
-                        for x, y, s in blocks) if not blank else b""
-    # Standard CJK character collection and explicit Unicode map, no embedded external font bytes.
-    cmap = (b"begincmap /CMapName /Synthetic def /CMapType 2 def 1 begincodespacerange "
-            b"<0000> <FFFF> endcodespacerange 1 beginbfrange <0000> <FFFE> <0000> endbfrange endcmap")
-    def pdf_stream(data):
-        return f"<< /Length {len(data)} >>\nstream\n".encode() + data + b"\nendstream"
-    page = (b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F 4 0 R >> >> "
-            b"/Contents 6 0 R >>")
-    objects = [b"<< /Type /Catalog /Pages 2 0 R >>",
-               f"<< /Type /Pages /Kids [{'3 0 R' if pages == 1 else '3 0 R 8 0 R'}] /Count {pages} >>".encode(),
-               page, b"<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H "
-               b"/DescendantFonts [5 0 R] /ToUnicode 7 0 R >>",
-               b"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /DW 1000 "
-               b"/CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> >>",
-               pdf_stream(stream), pdf_stream(cmap), *([page] if pages == 2 else [])]
-    data = bytearray(b"%PDF-1.4\n")
-    offsets = []
-    for n, obj in enumerate(objects, 1):
-        offsets.append(len(data))
-        data += f"{n} 0 obj\n".encode()+obj+b"\nendobj\n"
-    start = len(data)
-    data += f"xref\n0 {len(objects)+1}\n0000000000 65535 f \n".encode()
-    for offset in offsets:
-        data += f"{offset:010} 00000 n \n".encode()
-    data += f"trailer\n<< /Size {len(objects)+1} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n".encode()
+    data = _selectable_pdf([[] if blank else blocks] * pages)
     path = folder / (ref+".pdf")
     path.write_bytes(data)
     return dict(path=path.name, sha256=sha256(data).hexdigest(), format="listed_etf_dividend_pdf_v1",
@@ -544,3 +554,79 @@ def test_pdf_per_share_extracts_original_and_missing_tool_holds(tmp_path, monkey
     monkeypatch.setattr(etf_disclosure.shutil, "which", lambda *a, **kw: None)
     with pytest.raises(ValueError, match="Poppler"):
         etf_disclosure.reviewed_notice(raw, item, S)
+
+def test_joint_market_issuer_sections_are_disambiguated():
+    """Fictional facts; the transfer date and off-market column must never substitute for holder payment."""
+    from prajna.data import etf_disclosure as parser
+    original = """合成示范交易型开放式指数证券投资基金分红公告
+公告送出日期：2025年1月3日
+1 公告基本信息
+基金名称 合成示范交易型开放式指数证券投资基金
+基金主代码 510300
+基金管理人名称 某某基金管理有限公司
+本次分红方案（单位：元/10份基金份额） 2.40
+有关年度分红次数的说明 本次分红为2025年度第一次分红。
+注：本基金场内及场外份额的收益分配方式均为现金分红。
+2 与分红相关的其他信息
+权益登记日 2025年1月6日（场内） 2025年1月7日（场外）
+除息日 2025年1月7日
+现金红利发放日 2025年1月9日（场内） 2025年1月8日（场外）
+分红对象 对于场内份额，分红对象为场内份额权益登记日下午上海证券交易
+所交易结束后，登记在册的本基金全体场内基金份额持有人。
+3 其他需要提示的事项
+投资者可在2025年1月9日领取现金红利。
+本次收益分配本基金场内基金份额的权益登记日为2025年1月6日，场外基金份额的权益登记日为2025年1月7日。
+某某基金管理有限公司
+"""
+    item = dict(path="demo.pdf", format="listed_etf_sse_cash_table_pdf_v1", sha256="d"*64, source="synthetic",
+                available_at=D[1]+"T23:59:59.999999+08:00", collected_at=AT, availability_evidence="a"*64)
+    def parse(body, *, symbol=S, extra_pages=(), **changes):
+        pages = [[(20, 760 - 20*i, line) for i, line in enumerate(part.splitlines())]
+                 for part in (body[:body.index("2 与分红")], body[body.index("2 与分红"):body.index("3 其他")],
+                              body[body.index("3 其他"):])]
+        raw = _selectable_pdf(pages + list(extra_pages))
+        return parser.reviewed_notice(raw, dict(item, **changes), symbol)
+    with pytest.raises(ValueError, match="XSHG"):
+        parse(original.replace(S, "159999"), symbol="159999")
+    # A valid text-layer notice plus a blank/scan-only continuation must not be truncated to a good prefix.
+    scan = b"q 700 0 0 700 10 10 cm BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx ID 00> EI Q"
+    for extra in ([], scan):
+        with pytest.raises(ValueError, match="every"):
+            parse(original, extra_pages=[extra])
+    # A distinct single-market design: a prior-year distribution ordinal is not the settlement year.
+    single = (original.replace("本基金场内及场外份额的收益分配方式均为现金分红", "本基金收益分配采取现金方式")
+              .replace("本次分红为2025年度第一次分红。", "2024年第一次分红")
+              .replace("（场内） 2025年1月7日（场外）", "").replace("（场内） 2025年1月8日（场外）", "")
+              .replace("对于场内份额，分红对象为场内份额权益登记日", "权益登记日")
+              .replace("，登记在册的本基金全体场内基金份额持有人", "，在中国证券登记结算有限责任公司上海分公司登记在册的本基金全体基金份额持有人")
+              .replace("本次收益分配本基金场内基金份额的权益登记日为2025年1月6日，场外基金份额的权益登记日为2025年1月7日。", ""))
+    parsed = parse(single)
+    assert parsed["event_id"] == S+":distribution-2024-1" and parsed["pay_date"] == D[5]
+    with pytest.raises(ValueError, match="Inconsistent"):
+        parse(single.replace("2025年1月9日领取", "2024年1月9日领取"))
+    row = parse(original)
+    assert (row["amount_unit"], row["amount"], row["record_date"], row["ex_date"], row["pay_date"]) == (
+        "per_10_shares", 2.4, D[2], D[3], D[5])
+    assert row["event_id"].startswith(S+":") and row["collected_at"] == AT
+    for wrong in (original.replace("（场外）", "（场内）"), original.replace("日领取", "日划拨"),
+                  original.replace("1月9日领取", "1月8日领取"), original.replace("元/10份", "元/100份"),
+                  original.replace("指数证券投资基金分红公告", "指数证券投资基金分红更正公告"),
+                  original.replace("本基金场内基金份额的权益登记日为2025年1月6日", "本基金场内基金份额的权益登记日为2025年1月8日"),
+                  original.replace("基金主代码 510300", "基金主代码 510300\n基金主代码 510500"),
+                  original.replace("除息日 2025年1月7日", "除息日 2025年1月7日\n除息日 不适用")):
+        with pytest.raises(ValueError):
+            parse(wrong)
+    with pytest.raises(ValueError):
+        parse(original, available_at=D[2]+"T23:59:00+08:00")
+    with pytest.raises(ValueError, match="end-of-day"):
+        parse(original, available_at=D[1]+"T09:00:00+08:00")
+
+
+def test_sse_cash_pdf_requires_complete_bounded_text():
+    from prajna.data.etf_disclosure import reviewed_notice
+    item = dict(path="test.pdf", format="listed_etf_sse_cash_table_pdf_v1", sha256="a"*64, source="synthetic",
+                available_at=D[1]+"T23:59:59.999999+08:00", collected_at=AT, availability_evidence="a"*64)
+    with pytest.raises(ValueError, match="page count"):
+        reviewed_notice(_selectable_pdf([[(10, 100, "不可截断")]]*7), item, S)
+    with pytest.raises(ValueError, match="Unsupported"):
+        reviewed_notice(b"%PDF-" + b"x" * (4 << 20), item, S)

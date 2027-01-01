@@ -332,8 +332,14 @@ def publish_etf_reviews(lake, control, terms, symbols, dates, approved, permit):
             if key in requests and requests[key] != value:
                 raise ValueError("Conflicting notice declaration")
             requests[key] = value
-    if any(covered != set(days) for covered in dates_by_symbol.values()):
-        raise ValueError("Missing reviewed ETF disclosure coverage")
+    gaps = []
+    for symbol, covered in dates_by_symbol.items():
+        missing = [day for day in days if day not in covered]
+        if missing:
+            gaps.append(f"{symbol}: {len(missing)}/{len(days)} sessions missing "
+                        f"(first={missing[0]}, last={missing[-1]})")
+    if gaps:
+        raise ValueError("Missing reviewed ETF disclosure coverage: " + "; ".join(gaps))
     facts = {}
     if requests:
         fd = open_existing_directory(control.path.parent)

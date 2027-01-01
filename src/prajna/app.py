@@ -230,6 +230,41 @@ def _phase_book(state, account):
     return record
 
 
+_TRIAL_NOTE = ("研究含息试算：全部计分日开盘均未模拟涨跌停限制；"
+               "策略、月度等权、买入持有三账的模拟成交、份额、权益、现金及净值"
+               "均受该假设影响，不能据此证明实际可成交。")
+
+
+def _dividend_journal(rows):
+    """Project event transitions from the verified ledger; never reprice holdings."""
+    events, previous, nav, recorded = [], {}, {}, {}
+    for row in rows:
+        for role in ("state", "benchmark", "buy_hold"):
+            book = row[role]
+            for stage in ("locked", "receivables", "settled_claims"):
+                for claim in book.get(stage, ()):
+                    key = (role, claim["symbol"], claim["event_id"])
+                    current = (stage, Decimal(claim["amount"]))
+                    last = previous.get(key)
+                    if last == current:
+                        continue
+                    if stage == "locked":
+                        recorded.setdefault(key, row["day"])
+                    settled = stage == "settled_claims"
+                    old_paid = last[1] if last and last[0] == "settled_claims" else Decimal(0)
+                    events.append(dict(account=role, symbol=claim["symbol"], event_id=claim["event_id"],
+                                       day=row["day"], phase=row["phase"], stage=stage,
+                                       correction=last is not None and last[1] != current[1],
+                                       record_date=recorded.get(key), quantity=claim["quantity"],
+                                       amount=claim["amount"], previous_amount=str(last[1]) if last else None,
+                                       ex=claim["ex"], pay=claim["pay"],
+                                       simulated_payment=str((current[1] if settled else Decimal(0)) - old_paid),
+                                       cash=book["cash"], previous_nav=nav.get(role), nav=book["nav"]))
+                    previous[key] = current
+            nav[role] = book["nav"]
+    return events
+
+
 def _restore(db, key, binding, grant, *, tail, single=False):
     saved = db.execute("SELECT binding,kind,head,checkpoint FROM main.runs WHERE name=? AND mode=?", key).fetchone()
     if not saved or saved[0] != binding:
@@ -616,7 +651,8 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
                         pricing=study["pricing"], version=window["snapshot"], strategy=strategy,
                         parameters=params, symbols=pool, warmup=days[:warm], development=days[warm:],
                         coverage={s: ("reviewed" if s in covered else "unknown") for s in pool}
-                        if standard or trial else None, price_limits_simulated=standard)
+                        if standard or trial else None, price_limits_simulated=standard,
+                        **({"execution_note": _TRIAL_NOTE} if trial else {}))
         if not show and not root.exists():
             root.mkdir(mode=0o700)
             _initialize(root)
@@ -1044,7 +1080,7 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
                     required.append("opening_capacity")
                 if not all(_registered(db, mode, s, day, required) for s in pool):
                     raise PermissionError("Missing usage for stock economics")
-                if (stock and mode == "discovery" and grant["time_basis"] == "historical_replay"
+                if ((stock or trial) and mode == "discovery" and grant["time_basis"] == "historical_replay"
                         and (window.get("study") or {}).get("time_basis") == "historical_replay"):
                     from .stock_window import historical_terms
 
@@ -1234,9 +1270,7 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
                     complete=complete, strategy=factor["name"] if stock and factor else strategy,
                     phases=count, account=grant["account"],
                     **({"price_limits_simulated": False,
-                        "execution_note": "研究含息试算：全部计分日开盘均未模拟涨跌停限制；"
-                                          "策略、月度等权、买入持有三账的模拟成交、份额、权益、现金及净值"
-                                          "均受该假设影响，不能据此证明实际可成交。"} if (stock or etf) and trial else {}),
+                        "execution_note": _TRIAL_NOTE, "dividend_journal": _dividend_journal(rows)} if (stock or etf) and trial else {}),
                     **({"factor_id": factor_id} if factor else {}))
 
 

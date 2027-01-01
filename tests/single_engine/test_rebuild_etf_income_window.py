@@ -177,6 +177,21 @@ def test_named_etf_income_trial_is_explicit_and_not_strict(tmp_path, archive):
         assert Decimal(rows[9][role]["paid"]) == qty * Decimal("0.2")
         assert Decimal(rows[11][role]["paid"]) == qty * Decimal("0.1")
     assert not rows[7]["state"]["positions"]
+    for role in ("state", "benchmark", "buy_hold"):
+        events = [e for e in report["dividend_journal"] if e["account"] == role]
+        assert [e["stage"] for e in events] == ["locked", "receivables", "settled_claims", "settled_claims"]
+        assert [e["correction"] for e in events] == [False, False, False, True]
+        qty = Decimal(events[0]["quantity"])
+        assert [Decimal(e["simulated_payment"]) for e in events] == [0, 0, qty * Decimal(".2"), qty * Decimal(".1")]
+        for event, index in zip(events, (5, 6, 9, 11), strict=True):
+            assert event["day"] == rows[index]["day"] and event["phase"] == rows[index]["phase"]
+            assert event["symbol"] == ETF and Decimal(event["quantity"]) == qty
+            assert event["event_id"] == "synthetic-a" and event["cash"] == rows[index][role]["cash"]
+            assert event["record_date"] == rows[5]["day"]
+            assert (event["nav"], event["previous_nav"]) == (rows[index][role]["nav"], rows[index-1][role]["nav"])
+    preview = run(tmp_path, "preview")
+    assert preview.returncode == 0, preview.stderr
+    assert json.loads(preview.stdout)["execution_note"] == report["execution_note"]
     path = tmp_path / ".prajna/price-windows/cash.json"
     declaration = json.loads(path.read_text())
     strict = path.with_name("strict.json")
@@ -264,3 +279,40 @@ def test_income_trial_unicode_stage_failure_resumes_same_account(tmp_path, monke
     same = run(tmp_path, "show")
     assert same.returncode == 0 and same.stdout == resumed.stdout
     assert inspect() == (after, count, uses, grants)
+
+
+def test_trial_reuses_only_catalog_not_claim_bodies_or_authority(tmp_path, monkeypatch):
+    from datetime import datetime
+    from unittest.mock import Mock
+
+    from prajna import etf_window, stock_window
+    from prajna.data import stock_terms
+
+    intake(tmp_path, archive=True, pricing="income_trial", bands=False)
+    window = etf_window.load_window(tmp_path, "cash")
+    checked = Mock(wraps=stock_terms.checked_index)
+    monkeypatch.setattr(stock_terms, "checked_index", checked)
+    checks = []
+
+    def terms(read, day):
+        return read(tmp_path, window, POOL, [day], as_of=datetime.fromisoformat(day + "T15:31:00+08:00"),
+                    check=lambda: checks.append(day) or True, forward=False, limits=False)
+
+    expected = [terms(etf_window.read_terms, day) for day in DAYS]
+    assert checked.call_count == len(DAYS)
+    with stock_window.historical_terms(tmp_path, window) as read:
+        assert [terms(read, day) for day in DAYS] == expected
+        assert checked.call_count == len(DAYS) + 1 and set(checks) == set(DAYS)
+        with pytest.raises(PermissionError):
+            read(tmp_path, window, POOL, [DAYS[3]], as_of=datetime.fromisoformat(DAYS[3]+"T15:31:00+08:00"),
+                 check=lambda: False, forward=False, limits=False)
+        packet = next((tmp_path / "PrajnaData").rglob(digest(expected[3][1][0]) + ".json"))
+        packet.rename(packet.with_suffix(".unavailable"))
+        with pytest.raises(FileNotFoundError):
+            terms(read, DAYS[3])
+    with pytest.raises(PermissionError):
+        terms(read, DAYS[0])
+    with pytest.raises(FileNotFoundError), stock_window.historical_terms(tmp_path, window) as read:
+        terms(read, DAYS[0])
+        window.path.rename(window.path.with_suffix(".revoked"))
+        terms(read, DAYS[0])
