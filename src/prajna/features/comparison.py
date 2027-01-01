@@ -23,7 +23,7 @@ def _fixed(item):
         raise ValueError("Expected a complete factor definition")
     text(item["name"], "name")
     if item["parameters"].keys() & {"label", "forward_return", "score", "eligibility", "horizons",
-                                    "mean_return", "mean_product", "lag", *CALL_ARITY, *ROLLING}:
+                                    "mean_return", "mean_product", "rating", "favorite", "outcomes", "lag", *CALL_ARITY, *ROLLING}:
         raise ValueError("Expected factor parameters only")
     return _Plan(item["formula"], item["parameters"])
 
@@ -48,12 +48,14 @@ def check_inputs(definitions, horizons, *, etf, history=None):
     return plans
 
 
-def _summaries(rows, index, prices, horizons):
+def _summaries(rows, index, prices, horizons, outcomes):
     """Statistical close-to-close outcomes on exact sessions only, without bridging gaps."""
     for n in horizons:
         returns, products = [], []
+        labels = outcomes[str(n)] = []
         immature = 0
         for row in rows:
+            labels.append(None)
             i = index[row["session"]]
             if i+n >= len(index):
                 immature += 1
@@ -65,6 +67,7 @@ def _summaries(rows, index, prices, horizons):
             if start is None or end is None or min(start, end) <= 0:
                 continue
             change = end / start - 1
+            labels[-1] = change
             returns.append(change)
             products.append(change * row["value"])
         yield dict(sessions=n, count=len(returns), immature=immature, unavailable=len(rows)-immature-len(returns),
@@ -110,5 +113,6 @@ def compare(definitions, sessions, panels, *, start, horizons=()):
     if horizons:
         index = {day: i for i, day in enumerate(sessions)}
         for report in reports:
-            report["horizons"] = list(_summaries(report["rows"], index, prices, horizons))
+            report["outcomes"] = {}  # Descriptive targets, never signal inputs. Same order as rows.
+            report["horizons"] = list(_summaries(report["rows"], index, prices, horizons, report["outcomes"]))
     return reports
