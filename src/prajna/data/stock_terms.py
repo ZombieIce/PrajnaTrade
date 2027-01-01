@@ -341,7 +341,9 @@ def publish_etf_reviews(lake, control, terms, symbols, dates, approved, permit):
             for (s, sha), (item, start, end) in requests.items():
                 converted = "format" in item
                 if converted:
-                    if item["format"] != "listed_etf_dividend_v1":
+                    from prajna.data.etf_disclosure import NOTICE_FORMATS, reviewed_notice
+
+                    if item["format"] not in NOTICE_FORMATS:
                         raise ValueError("Unknown issuer notice format")
                     live("issuer_announcement", s, term_digest(item["availability_evidence"]))
                 elif {"source", "available_at", "collected_at", "availability_evidence"} & item.keys():
@@ -351,9 +353,10 @@ def publish_etf_reviews(lake, control, terms, symbols, dates, approved, permit):
                 if sha256(raw).hexdigest() != sha:
                     raise ValueError("Changed issuer notice source")
                 if converted:
-                    from prajna.data.etf_disclosure import reviewed_notice
-
-                    row = reviewed_notice(raw, item, s)
+                    try:
+                        row = reviewed_notice(raw, item, s)
+                    except ValueError as exc:
+                        raise ValueError(f"{exc}: symbol={s!r}, source_sha256={sha}") from exc
                 else:
                     row = json.loads(raw)
                 public, collected = (datetime.fromisoformat(row[k]) for k in ("available_at", "collected_at"))
