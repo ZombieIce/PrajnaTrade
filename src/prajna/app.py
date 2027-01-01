@@ -575,19 +575,20 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
                 raise ValueError("Expected an ETF strategy and complete sessions")
         elif period is None:
             period = study.get("period", len(window["warmup"])) if compare else study["period"]
-        standard = study["pricing"] == "standard"
-        trial = study["pricing"] == "income_trial"
-        if trial and (not etf or mode != "discovery" or compare
-                      or study.get("time_basis") != "historical_replay" or "opening_capacity" in study):
-            raise PermissionError("Income trial requires a historical ETF Discovery")
-        if (standard or trial) and not compare:
-            if not preview and (not window.get("stock_terms") or (standard and not window.get("evidence"))):
-                raise PermissionError("Regular stock accounting requires reviewed bands and dividends"
-                                      if standard else "Income trial requires reviewed dividends")
-            if not {"lot", "min_commission", "sell_tax_rate", "fee_rate", "cash"} <= study["account"].keys():
-                raise ValueError("Regular account costs are incomplete")
-        elif not standard and (study["pricing"] != "raw" or "opening_capacity" in study):
-            raise ValueError("Unknown or incomplete accounting basis")
+        standard = study.get("pricing") == "standard"
+        trial = study.get("pricing") == "income_trial"
+        if not compare:
+            if trial and (not etf or mode != "discovery"
+                          or study.get("time_basis") != "historical_replay" or "opening_capacity" in study):
+                raise PermissionError("Income trial requires a historical ETF Discovery")
+            if standard or trial:
+                if not preview and (not window.get("stock_terms") or (standard and not window.get("evidence"))):
+                    raise PermissionError("Regular stock accounting requires reviewed bands and dividends"
+                                          if standard else "Income trial requires reviewed dividends")
+                if not {"lot", "min_commission", "sell_tax_rate", "fee_rate", "cash"} <= study["account"].keys():
+                    raise ValueError("Regular account costs are incomplete")
+            elif study.get("pricing") != "raw" or "opening_capacity" in study:
+                raise ValueError("Unknown or incomplete accounting basis")
         if preview:
             from .etf_window import reviewed_symbols
             from .selection import narrow
@@ -641,9 +642,9 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
                 grant["time_basis"] = "historical_replay"
             if stock and "strategy" in study:
                 grant["strategy"] = study["strategy"]
-            if trial:
+            if trial and not compare:
                 grant["fields"].append("dividends")
-            if standard:
+            if standard and not compare:
                 grant["fields"] += ["price_limits", "dividends"]
                 if "opening_capacity" in study:
                     grant["fields"].append("opening_capacity")
@@ -852,12 +853,13 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
                 raise PermissionError("Missing comparison usage")
             build = stored.code_build()
             scope = digest([binding, build, list(horizons)])
-            summary = dict(name=name, data_kind=grant["kind"], version=grant["version"], build=build,
-                           time_basis=grant["time_basis"], symbols=grant["symbols"], warmup=days[:period],
-                           development=days[period:])
+            summary = dict(name=name, scope=window["scope"], data_kind=grant["kind"], version=grant["version"],
+                           build=build, pricing="price_only", time_basis=grant["time_basis"],
+                           symbols=grant["symbols"], warmup=days[:period], development=days[period:])
+            envelope = dict(summary, requested_horizons=list(horizons))
             if show:
                 db.execute("BEGIN")
-                reports = stored.reopen(db, scope, factor_id)
+                reports = stored.reopen(db, scope, envelope, factor_id)
                 window.check()
                 if not current():
                     raise PermissionError("Changed comparison scope")
@@ -915,7 +917,7 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
                         "UPDATE runs SET definitions=? WHERE name=? AND mode=? AND definitions IS ?",
                         (canonical_json([r["definition"] for r in reports]), *key, saved)).rowcount != 1:
                     raise PermissionError("Changed comparison scope or definitions")
-                stored.save(db, scope, reports)
+                stored.save(db, scope, envelope, reports)
             return dict(summary, reports=reports)
         if research:
             from .research import ML4TResearchAdapter
@@ -1035,7 +1037,8 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
                     required.append("opening_capacity")
                 if not all(_registered(db, mode, s, day, required) for s in pool):
                     raise PermissionError("Missing usage for stock economics")
-                if stock and mode == "discovery" and grant["time_basis"] == "historical_replay":
+                if (stock and mode == "discovery" and grant["time_basis"] == "historical_replay"
+                        and (window.get("study") or {}).get("time_basis") == "historical_replay"):
                     from .stock_window import historical_terms
 
                     if history_terms is None:

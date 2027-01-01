@@ -15,12 +15,12 @@ def code_build():
     return digest([files, distribution("prajnatrade").read_text("METADATA"), version("duckdb"), version("pyarrow")])
 
 
-def save(db, scope, reports):
+def save(db, scope, envelope, reports):
     db.execute("CREATE TABLE IF NOT EXISTS main.factor_reports(scope TEXT, factor TEXT, body TEXT, seal TEXT, "
                "PRIMARY KEY(scope,factor))")
     for report in reports:
         factor = report["id"]
-        body = canonical_json(report)
+        body = canonical_json(dict(envelope, report=report))
         seal = digest([scope, factor, body])
         db.execute("INSERT OR IGNORE INTO main.factor_reports VALUES (?,?,?,?)", (scope, factor, body, seal))
         if db.execute("SELECT body,seal FROM main.factor_reports WHERE scope=? AND factor=?",
@@ -28,14 +28,16 @@ def save(db, scope, reports):
             raise ValueError("Changed fixed comparison report")
 
 
-def reopen(db, scope, factor=None):
+def reopen(db, scope, envelope, factor=None):
     if not db.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='factor_reports'").fetchone():
         raise ValueError("No saved comparison at this build, window and horizon")
     result = []
     for fid, body, seal in db.execute("SELECT factor,body,seal FROM main.factor_reports WHERE scope=? "
                                       "AND (? IS NULL OR factor=?) ORDER BY rowid", (scope, factor, factor)):
-        report = json.loads(body)
-        if seal != digest([scope, fid, body]) or report["id"] != fid or digest(report["definition"]) != fid:
+        saved = json.loads(body)
+        report = saved.pop("report", {})
+        if (seal != digest([scope, fid, body]) or saved != envelope
+                or report.get("id") != fid or digest(report.get("definition")) != fid):
             raise ValueError("Changed saved comparison")
         result.append(report)
     if not result:

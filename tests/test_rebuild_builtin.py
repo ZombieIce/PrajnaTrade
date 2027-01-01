@@ -112,19 +112,54 @@ def test_favorites_append_by_definition_not_display_name(tmp_path, sample):
 
 
 @pytest.mark.parametrize("sample", ["decision"], indirect=True)
-def test_compare_requires_prices_not_a_trading_account(tmp_path, sample, monkeypatch):
+@pytest.mark.parametrize("accounting", [{}, {"pricing": "standard"}])
+def test_compare_requires_prices_not_a_trading_account(tmp_path, sample, monkeypatch, accounting):
     from prajna import engine
 
-    control(tmp_path, data_kind="synthetic", study=dict(period=1, pricing="standard",
-                                                       time_basis="historical_replay"))
+    control(tmp_path, data_kind="synthetic", study=dict(period=1, time_basis="historical_replay", **accounting))
     root = tmp_path.parent / (tmp_path.name + "-reports")
     with monkeypatch.context() as scope:
         scope.setattr(engine, "initial", lambda **kw: pytest.fail("Trading-only setup"))
         result = app.execute(root, "three", workspace=tmp_path, compare=True, horizons=[1])
     assert result["time_basis"] == "historical_replay"
+    assert result["scope"] == "development" and result["data_kind"] == "synthetic"
+    assert result["pricing"] == "price_only"
     assert result["reports"][0]["rows"][0]["reason"] == "no_visible_observation"
-    with pytest.raises(PermissionError, match="reviewed bands"):
+    error, reason = (PermissionError, "reviewed bands") if accounting else (ValueError, "accounting basis")
+    with pytest.raises(error, match=reason):
         app.execute(root, "three", workspace=tmp_path)
+
+
+@pytest.mark.parametrize("sample", ["decision"], indirect=True)
+def test_external_historical_study_retains_reviewed_terms(tmp_path, sample):
+    import json
+    from datetime import date
+
+    from rebuild_fixture import STOCK_ACCOUNT
+
+    from prajna.data.daily_lake import DailyLake
+    from prajna.data.stock_terms import publish
+
+    root = tmp_path.parent / (tmp_path.name + "-external")
+    symbols = sample["symbols"]
+    days = tuple(map(date.fromisoformat, sample["warmup"] + sample["development"]))
+    lake = DailyLake(tmp_path / "PrajnaData", lambda *_: True)
+    with lake.writer():
+        terms = publish(lake, symbols, days, {s: "b"*64 for s in symbols}, [], lake.scope,
+                        limits={(s, d): (9, 11) for s in symbols for d in days}, evidence="e"*64)
+    path = control(tmp_path, data_kind="synthetic", stock_terms=terms["id"],
+                   evidence="e"*64, snapshot=terms["snapshot"])
+    declaration = json.loads(path.read_text())
+    del declaration["study"]
+    path.write_text(json.dumps(declaration))
+    study = app._owner(root).with_name("three.json")
+    study.write_text(json.dumps(dict(pricing="standard", time_basis="historical_replay", period=1,
+                                     account=STOCK_ACCOUNT)))
+    study.chmod(0o600)
+    result = app.execute(root, "three", workspace=tmp_path)
+    assert result["complete"] and result["pricing"] == "standard"
+    assert app.execute(root, "three", workspace=tmp_path, show=True) == result
+    assert app.execute(root, "three", workspace=tmp_path, audit=True)["verified_sessions"] == len(days)
 
 
 def test_installed_comparison_reopens_exact_scopes_without_market(tmp_path, installed_cli_environment, monkeypatch):
@@ -133,17 +168,19 @@ def test_installed_comparison_reopens_exact_scopes_without_market(tmp_path, inst
     from datetime import date, timedelta
     from time import monotonic
 
+    from test_rebuild_etf_window import shard_for, typed_window
+
     from prajna import etf_window
+    from prajna.contracts.schema import canonical_json, digest
     from prajna.data.daily_lake import PriceLake
     from prajna.features import definition, expression, reports
-    from test_rebuild_etf_window import shard_for, typed_window
 
     cmd, env = installed_cli_environment
     workspace, root = tmp_path / "prices", tmp_path / "reports"
     workspace.mkdir()
     days = [str(d) for i in range(43) if (d := date(2024, 11, 22) + timedelta(days=i)).weekday() < 5]
     window = typed_window(workspace, days)
-    spec = dict(window, study=dict(pricing="standard", time_basis="historical_replay"))
+    spec = dict(window, study=dict(pricing="income_trial", time_basis="historical_replay"))
     window.path.write_text(json.dumps(spec))
     monkeypatch.setenv("PRAJNA_DATA_DIR", env["PRAJNA_DATA_DIR"])
     specs = [definition("momentum", n, etf=True) for n in (10, 20)]
@@ -160,6 +197,7 @@ def test_installed_comparison_reopens_exact_scopes_without_market(tmp_path, inst
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)
 
+    assert "reviewed dividends" in call("run", "--strategy", "unavailable", ok=False)
     horizons = ["--horizons", "1", "5"]
     narrow = ["--symbols", "510500", "--start", days[-1]]
     whole = call("compare", "--definitions", json.dumps([*specs, custom]), *horizons)
@@ -169,6 +207,9 @@ def test_installed_comparison_reopens_exact_scopes_without_market(tmp_path, inst
     assert whole["warmup"] == days[:-2] and whole["development"] == days[-2:]
     assert small["development"] == days[-1:] and small["symbols"] == ["510500"]
     assert whole["build"] == small["build"] and whole["time_basis"] == "historical_replay"
+    assert whole["pricing"] == small["pricing"] == "price_only"
+    assert whole["scope"] == small["scope"] == "development"
+    assert whole["data_kind"] == small["data_kind"] == "synthetic"
     assert all(r["rows"] and all(row["reason"] == "no_visible_observation" for row in r["rows"]) for r in whole["reports"])
     assert all(r["horizons"][1]["immature"] == 4 for r in whole["reports"])
     assert len(whole["reports"]) == 3 and len(small["reports"]) == 2
@@ -185,6 +226,29 @@ def test_installed_comparison_reopens_exact_scopes_without_market(tmp_path, inst
 
     before = counts()
     assert before[1] == before[-1] == 0
+    from contextlib import closing
+
+    with closing(app._open(root)) as db:
+        rows = db.execute("SELECT scope,factor,body,seal FROM main.factor_reports").fetchall()
+        for scope_key, factor, body, seal in rows:
+            artifact = json.loads(body)
+            assert artifact["scope"] == "development" and artifact["data_kind"] == "synthetic"
+            assert artifact["pricing"] == "price_only" and artifact["requested_horizons"] == [1, 5]
+            related = whole if artifact["symbols"] == whole["symbols"] else small
+            report = next(r for r in related["reports"] if r["id"] == factor)
+            assert artifact == dict({k: v for k, v in related.items() if k != "reports"},
+                                    requested_horizons=[1, 5], report=report)
+            assert seal == digest([scope_key, factor, body])
+        scope_key, _, body, seal = next(r for r in rows if r[1] == fid and json.loads(r[2])["symbols"] == whole["symbols"])
+        # Even a correctly re-sealed envelope is rejected if its explicit scope no longer matches current authority.
+        altered = canonical_json(dict(json.loads(body), data_kind="real"))
+        with db:
+            db.execute("UPDATE main.factor_reports SET body=?,seal=? WHERE scope=? AND factor=?",
+                       (altered, digest([scope_key, fid, altered]), scope_key, fid))
+        assert "Changed saved comparison" in call("show", *opts, ok=False)
+        with db:
+            db.execute("UPDATE main.factor_reports SET body=?,seal=? WHERE scope=? AND factor=?",
+                       (body, seal, scope_key, fid))
     for obj in objects:
         obj.rename(obj.with_suffix(".offline"))
     for related, scope in ((small, narrow), (whole, [])):
