@@ -44,9 +44,9 @@ def review(s, days, *notices):
     return dict(symbol=s, days=days, evidence=("c" if s == S else "d")*64, notices=list(notices))
 
 
-def plan(folder, name, prices, days, reviews, base=None):
-    declaration = dict(name=name, etf=True, active=True, deliveries=[p for p in prices if set(p["days"]) <= set(days)],
-                       admission=dict(symbols=[S, Z], warmup=days[:1], development=days[1:],
+def plan(folder, name, prices, days, reviews, base=None, *, symbols=(S, Z)):
+    declaration = dict(name=name, etf=True, active=True, deliveries=[p for p in prices if p["symbol"] in symbols and set(p["days"]) <= set(days)],
+                       admission=dict(symbols=list(symbols), warmup=days[:1], development=days[1:],
                                       approved=AT, data_kind="synthetic"),
                        terms=dict(reviews=reviews, **({"base": base} if base else {})))
     path = folder / (name+".json")
@@ -403,3 +403,45 @@ def test_native_table_requires_real_receipt_and_scope(tmp_path):
     with pytest.raises(PermissionError, match="Outside reviewed"):
         prepare(tmp_path, "late", etf=True)
     assert not any((inbox.parent/"price-windows"/(n + ".json")).exists() for n in ("unknown", "late"))
+
+
+def test_uncertain_revision_holds_dependent_pool_not_independent_review_or_raw(tmp_path):
+    inbox, prices = setup(tmp_path)
+    first = listed_table(inbox)
+    other = dict(listed_table(inbox, "Z001", **{"基金主代码": Z}), availability_evidence="e"*64)
+    plan(inbox, "combined-original", prices, D, [review(S, D, first), review(Z, D, other)])
+    old = prepare(tmp_path, "combined-original", etf=True)
+    # Independent Z authorization and its own full reviewed baseline, not a fallback invented from a failed plan.
+    plan(inbox, "z-original", prices, D, [review(Z, D, other)], symbols=(Z,))
+    z_old = prepare(tmp_path, "z-original", etf=True)
+    bad = listed_table(inbox, "S003", correction=True, **{"除息日（场内）": D[4]})
+    good = dict(listed_table(inbox, "Z002", correction=True, **{"基金主代码": Z, "原实施公告编号": "Z001"}),
+                availability_evidence="f"*64)
+    plan(inbox, "combined-corrected", prices, D, [review(S, [D[6]], bad), review(Z, [D[6]], good)],
+         "combined-original")
+    with pytest.raises(ValueError, match="Unlinked or changed entitlement dates"):
+        prepare(tmp_path, "combined-corrected", etf=True)
+    assert not (inbox.parent/"price-windows/combined-corrected.json").exists()
+    # Authorization cannot silently shrink the original combined entitlement base.
+    plan(inbox, "wrong-base", prices, D, [review(Z, [D[6]], good)], "combined-original", symbols=(Z,))
+    with pytest.raises(PermissionError, match="Incompatible named ETF disclosure base"):
+        prepare(tmp_path, "wrong-base", etf=True)
+    plan(inbox, "z-corrected", prices, D, [review(Z, [D[6]], good)], "z-original", symbols=(Z,))
+    z_new = prepare(tmp_path, "z-corrected", etf=True)
+    assert etf_window.reviewed_symbols(tmp_path, z_new) == {Z}
+    assert [f["amount"] for f in read(tmp_path, z_new, D[6], Z)] == [2, 3]
+    assert [f["amount"] for f in read(tmp_path, z_old, D[2], Z)] == [2]
+    assert [f["amount"] for f in read(tmp_path, old, D[2], S)] == [2]
+    assert [f["amount"] for f in read(tmp_path, old, D[2], Z)] == [2]
+    # The owner explicitly authorizes a separate raw-price plan. No dividend assumptions are fabricated.
+    plan(inbox, "raw-original", prices, D, [], symbols=(S, Z))
+    path = inbox / "raw-original.json"
+    owner = json.loads(path.read_text())
+    del owner["terms"]
+    path.write_text(json.dumps(owner))
+    raw = prepare(tmp_path, "raw-original", etf=True)
+    assert not raw.get("stock_terms")
+    price_view = etf_window.read_window(tmp_path, raw, before_read=lambda _: True, days=D[5:])
+    assert len(price_view["observations"]) == len((S, Z))*3*len(D[5:])
+    assert {o["field"] for o in price_view["observations"]} == {"etf_open", "etf_close", "suspended"}
+    assert not price_view["gaps"]
