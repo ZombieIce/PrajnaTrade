@@ -145,7 +145,11 @@ def read_terms(root, window, symbols, days, *, check, forward=False, **options):
     _select_terms(root, window, symbols, days)
     lake = _ReadOnlyLake(root / "PrajnaData", lambda *_: False)
     with offline(lake, root, window) as current:
-        return read(lake, window, symbols, days, check=lambda: current() or check(), forward=forward, **options)
+        def verify():
+            current()
+            return check()
+
+        return read(lake, window, symbols, days, check=verify, forward=forward, **options)
 
 
 @contextmanager
