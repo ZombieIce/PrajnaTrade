@@ -69,7 +69,7 @@ def test_offline_comparison_page_and_named_favorite(tmp_path, installed_cli_envi
     from prajna.data.daily_lake import PriceLake
     from prajna.data.daily_parquet import file_digest
     from prajna.data.price_columns import PRICE_FIELDS, PRICE_SCHEMA, decode, encode
-    from prajna.features import definition, expression
+    from prajna.features import comparison, definition
 
     cmd, env = installed_cli_environment
     workspace, root = tmp_path / "prices", tmp_path / "reports"
@@ -158,5 +158,5 @@ def test_offline_comparison_page_and_named_favorite(tmp_path, installed_cli_envi
     assert counts() == unchanged
     with monkeypatch.context() as guard:
         guard.setattr(etf_window, "read_window", lambda *a, **kw: pytest.fail("market reread"))
-        guard.setattr(expression, "_calculate", lambda *a, **kw: pytest.fail("factor recomputed"))
+        guard.setattr(comparison, "_calculate", lambda *a, **kw: pytest.fail("factor recomputed"))
         assert app.execute(root, "other", etf_workspace=workspace, compare=True, show=True, horizons=[1, 5]) == whole
