@@ -12,24 +12,25 @@ from prajna.app import _identity_code, execute
 from .update import check_pair, run_each
 
 
-def snapshot(root, names, *, paired=False, quote=None, workspace=None, etf_workspace=None):
+def snapshot(root, names, *, paired=False, quote=None, workspace=None, etf_workspace=None, estimates=True):
     names = tuple(names)
-    if not names or len(set(names)) != len(names) or (paired and len(names) != 2):
+    if not names or len(set(names)) != len(names) or (paired and len(names) % 2):
         raise ValueError("Expected distinct accounts")
     source = workspace or etf_workspace
     if source and (quote or (workspace and etf_workspace)):
         raise ValueError("Expected independent named Shadow windows")
-    if paired:
-        check_pair(root, *names, workspace=workspace, etf_workspace=etf_workspace)
-    results = run_each(names, lambda name: execute(
-        root, name, mode="shadow", show=True, workspace=workspace, etf_workspace=etf_workspace,
-        pair=names if paired and source else None), paired)
-    unavailable = [name for name, report in results.items() if report["status"] == "unavailable"]
-    reports = [report for name, report in results.items() if name not in unavailable]
-    rows, observed = [], {}
+    options = dict(workspace=workspace, etf_workspace=etf_workspace)
+    references = dict(zip(names[::2], names[1::2], strict=True)) if paired else {}
+    observed = {}
     as_of = datetime.now(UTC)
-    for report in reports[:1] if paired else reports:
-        other = reports[1] if paired else report
+
+    def read(name):
+        pair = (name, references[name]) if paired else None
+        if pair:
+            check_pair(root, *pair, **options)
+        reports = [execute(root, account, mode="shadow", show=True, pair=pair if source else None, **options)
+                   for account in (pair or (name,))]
+        report, other = reports[0], reports[-1]
         curve, trades, fills = [], [], []
         for row, reference in zip(report["rows"], other["rows"], strict=False):
             if (row["day"], row["phase"]) != (reference["day"], reference["phase"]):
@@ -43,11 +44,16 @@ def snapshot(root, names, *, paired=False, quote=None, workspace=None, etf_works
             curve.append(dict(date=row["day"], tracking=float(state["nav"]), backtest=float(compared["nav"]),
                               cash=state["cash"], positions=state["positions"], pending=state["pending"],
                               missed=state.get("no_decision", False)))
-        rows.append(dict(name=report["name"], strategy=report["strategy"], initial=float(report["account"]["cash"]),
-                         curve=curve, trades=trades, waiting=not curve or report["phases"] != other["phases"]
-                         or report["phases"] % 2 != 0))
-        if (quote or source) and report["rows"] and report["rows"][-1]["phase"] == "open":
+        item = dict(name=report["name"], strategy=report["strategy"], initial=float(report["account"]["cash"]),
+                    curve=curve, trades=trades, waiting=not curve or report["phases"] != other["phases"]
+                    or report["phases"] % 2 != 0)
+        if paired:
+            item["comparison"] = references[name]
+        if estimates and (quote or source):
+            item["data_kind"] = report.get("data_kind")
+        if estimates and (quote or source) and report["rows"] and report["rows"][-1]["phase"] == "open":
             latest = report["rows"][-1]
+            item["estimate_day"] = latest["day"]
             book = latest["state"]
             if source:
                 from .feed import marks
@@ -56,8 +62,9 @@ def snapshot(root, names, *, paired=False, quote=None, workspace=None, etf_works
                     codes = [_identity_code(s) for s in book["positions"]]
                     latest_marks = marks(source, report["name"], bool(etf_workspace), codes, latest["day"], as_of, observed)
                 except (KeyError, OSError, ValueError, RuntimeError, TypeError):
-                    continue
+                    return item
             estimate = Decimal(book["cash"]) + sum(Decimal(c["amount"]) for c in book["receivables"])
+            marks_used = []
             for symbol, quantity in book["positions"].items():
                 code = _identity_code(symbol)
                 if not source and code not in observed:
@@ -68,10 +75,39 @@ def snapshot(root, names, *, paired=False, quote=None, workspace=None, etf_works
                 mark = latest_marks[code] if source else observed[code]
                 if not mark or mark[0].date().isoformat() != latest["day"]:
                     break
+                marks_used.append(mark[0])
                 estimate += Decimal(mark[1]) * quantity / 10000
             else:
-                rows[-1]["estimate"] = str(estimate)
-    return dict(rows=rows, unavailable=unavailable, comparison=names[1] if paired else "基准", paired=paired)
+                item["estimate"] = str(estimate)
+                item["oldest_mark"] = min(marks_used).isoformat() if marks_used else None
+        return item
+
+    results = run_each(references if paired else names, read, False)
+    unavailable = [n for n, r in results.items() if r.get("status") == "unavailable"]
+    rows = [r for n, r in results.items() if n not in unavailable]
+    return dict(rows=rows, unavailable=unavailable, comparison=names[1] if paired and len(names) == 2
+                else "同期回测" if paired else "基准", paired=paired)
+
+
+def valuation(root, names, *, paired=False, workspace=None, etf_workspace=None):
+    """Explicit observation of already approved local marks, never a settlement."""
+    if (workspace is None) == (etf_workspace is None):
+        raise ValueError("Expected one named Shadow workspace")
+    names = tuple(names)
+    view = snapshot(root, names, paired=paired, workspace=workspace, etf_workspace=etf_workspace)
+    rows = {item["name"]: item for item in view["rows"]}
+    results = []
+    for name in (names[::2] if paired else names):
+        if name not in rows:
+            results.append(dict(name=name, status="unavailable"))
+            continue
+        item = rows[name]
+        status = ("estimated" if "estimate" in item else
+                  "awaiting_approved_marks" if "estimate_day" in item else "not_open")
+        results.append(dict(name=name, status=status, data_kind=item["data_kind"],
+                            day=item.get("estimate_day"), amount=item.get("estimate"),
+                            oldest_mark=item.get("oldest_mark")))
+    return dict(operation="local_minute_estimate", settlement=False, rows=results)
 
 
 def render(model):
@@ -95,7 +131,7 @@ def open_board(root, names, *, paired=False, port=0, open_browser=False, workspa
                 return self.send_error(404)
             try:
                 body = render(snapshot(root, names, paired=paired, workspace=workspace,
-                                       etf_workspace=etf_workspace)).encode()
+                                       etf_workspace=etf_workspace, estimates=False)).encode()
             except (OSError, ValueError, sqlite3.Error):
                 return self.send_error(403)
             self.send_response(200)

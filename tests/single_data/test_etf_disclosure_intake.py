@@ -1,0 +1,220 @@
+"""Ordinary Data reads approved offline issuer notices once, not each named study."""
+import json
+from datetime import datetime
+from hashlib import sha256
+
+import pytest
+
+from prajna import etf_window
+from prajna.data.maintenance import maintain, prepare
+
+S, Z = "510300", "510500"
+D = ["2025-01-" + d for d in ("02", "03", "06", "07", "08", "09", "10")]
+AT = "2025-01-15T17:00:00+08:00"
+
+
+def setup(root):
+    inbox = root / ".prajna" / "intake"
+    inbox.mkdir(mode=0o700, parents=True)
+    inbox.parent.chmod(0o700)
+    prices = []
+    for s in (S, Z):
+        for group in (D[:3], D[3:]):
+            p = inbox / f"{s}-{group[0]}.json"
+            p.write_text(json.dumps({"code": 0, "data": {"sh"+s: {"day": [
+                [d, "10", "10", "10", "10", "12"] for d in group]}}}))
+            meta = dict(symbol=s, days=group, received=AT, approved=AT)
+            prices.extend([dict(meta, kind="tencent", path=p.name, sha256=sha256(p.read_bytes()).hexdigest()),
+                           dict(meta, kind="status", suspended=[False]*len(group), evidence="c"*64)])
+    return inbox, prices
+
+
+def notice(folder, name, **overrides):
+    row = dict(symbol=S, source_role="issuer_announcement", source="synthetic-issuer",
+               security_class="listed_etf", currency="CNY", event_id="a", implementation_reference="a-ref",
+               stage="implementation", date=D[1], available_at=D[1]+"T12:00:00+08:00", collected_at=AT,
+               availability_evidence="a"*64, record_date=D[2], ex_date=D[3], pay_date=D[5],
+               amount_unit="per_10_shares", amount=2)
+    path = folder / (name+".json")
+    path.write_text(json.dumps(dict(row, **overrides)))
+    return dict(path=path.name, sha256=sha256(path.read_bytes()).hexdigest())
+
+
+def review(s, days, *notices):
+    return dict(symbol=s, days=days, evidence=("c" if s == S else "d")*64, notices=list(notices))
+
+
+def plan(folder, name, prices, days, reviews, base=None):
+    declaration = dict(name=name, etf=True, active=True, deliveries=[p for p in prices if set(p["days"]) <= set(days)],
+                       admission=dict(symbols=[S, Z], warmup=days[:1], development=days[1:],
+                                      approved=AT, data_kind="synthetic"),
+                       terms=dict(reviews=reviews, **({"base": base} if base else {})))
+    path = folder / (name+".json")
+    path.touch(mode=0o600)
+    path.write_text(json.dumps(declaration))
+
+
+def read(root, w, day, s=S):
+    return etf_window.read_terms(root, w, [s], [day], as_of=datetime.fromisoformat(day+"T16:00:00+08:00"),
+                                 limits=False, check=lambda: True)[1]
+
+
+def test_first_increment_correction_withdrawal_restart_and_old_view(tmp_path):
+    inbox, prices = setup(tmp_path)
+    original = notice(inbox, "original")
+    plan(inbox, "first", prices, D[:3], [review(S, D[:3], original, original), review(Z, D[:3])])
+    first = prepare(tmp_path, "first", etf=True)
+    assert [f["amount"] for f in read(tmp_path, first, D[2])] == [2]
+    assert read(tmp_path, first, D[2], Z) == []
+    (inbox / original["path"]).unlink()
+    assert maintain(tmp_path, "first", etf=True, action="update") == first["snapshot"]
+    plan(inbox, "extended", prices, D, [review(s, D[3:]) for s in (S, Z)], "first")
+    extended = prepare(tmp_path, "extended", etf=True)
+    assert [f["amount"] for f in read(tmp_path, extended, D[5])] == [2]
+    correction = notice(inbox, "revision", stage="correction", amount=3, date=D[6],
+                        available_at=D[6]+"T12:00:00+08:00", availability_evidence="b"*64)
+    plan(inbox, "amended", prices, D, [review(S, [D[6]], correction)], "extended")
+    amended = prepare(tmp_path, "amended", etf=True)
+    assert read(tmp_path, extended, D[6]) == []
+    assert [f["amount"] for f in read(tmp_path, amended, D[6])] == [2, 3]
+    assert [f["amount"] for f in read(tmp_path, amended, D[5])] == [2]
+    assert amended["stock_terms"] != extended["stock_terms"]
+    cancel = notice(inbox, "withdrawal-notice", stage="cancellation", amount=0, date=D[6],
+                    available_at=D[6]+"T14:00:00+08:00", availability_evidence="f"*64)
+    plan(inbox, "withdrawn", prices, D, [review(S, [D[6]], cancel)], "amended")
+    cancelled = prepare(tmp_path, "withdrawn", etf=True)
+    with pytest.raises(ValueError, match="Cancelled"):
+        read(tmp_path, cancelled, D[6])
+    assert [f["amount"] for f in read(tmp_path, amended, D[6])] == [2, 3]
+
+
+def test_unreviewed_conflicting_changed_or_interrupted_inputs_never_publish(tmp_path, monkeypatch):
+    """A failed attempt may leave unreferenced immutable content, never a named term index."""
+    from prajna.data import stock_terms
+    from prajna.data.daily_lake import DailyLake
+
+    inbox, prices = setup(tmp_path)
+    original = notice(inbox, "original")
+    state = lambda name: (tmp_path / ".prajna/price-windows" / (name+".json")).exists()
+    plan(inbox, "unknown", prices, D, [review(S, D, original)])
+    with pytest.raises(ValueError, match="Missing reviewed"):
+        prepare(tmp_path, "unknown", etf=True)
+    assert not state("unknown")
+    path = inbox / original["path"]
+    raw = path.read_bytes()
+    path.write_bytes(raw+b" ")
+    complete = [review(S, D, original), review(Z, D)]
+    plan(inbox, "attempt", prices, D, complete)
+    with pytest.raises(ValueError, match="Changed issuer notice source"):
+        prepare(tmp_path, "attempt", etf=True)
+    assert not state("attempt")
+    path.write_bytes(raw)
+    conflict = notice(inbox, "other", amount=4)
+    plan(inbox, "conflict", prices, D, [review(S, D, original, conflict), review(Z, D)])
+    with pytest.raises(ValueError, match="Ambiguous"):
+        prepare(tmp_path, "conflict", etf=True)
+    assert not state("conflict")
+    store = stock_terms.store_term
+    def stop(*args):
+        store(*args)
+        raise OSError("interrupted before terms publication")
+    monkeypatch.setattr(stock_terms, "store_term", stop)
+    with pytest.raises(OSError, match="interrupted"):
+        prepare(tmp_path, "attempt", etf=True)
+    assert not state("attempt")
+    with DailyLake(tmp_path / "PrajnaData", lambda *_: False).connect() as c:
+        assert "stock_terms" not in {r[0] for r in c.execute("show tables").fetchall()}
+    monkeypatch.setattr(stock_terms, "store_term", store)
+    recovered = prepare(tmp_path, "attempt", etf=True)
+    assert [r["amount"] for r in read(tmp_path, recovered, D[2])] == [2]
+    assert prepare(tmp_path, "attempt", etf=True)["stock_terms"] == recovered["stock_terms"]
+
+
+def test_spanning_revision_only_reads_changed_member_and_never_backdates(tmp_path, monkeypatch):
+    from prajna.clock import cutoff
+    from prajna.data import stock_terms
+    from prajna.data.daily_lake import DailyLake
+    from prajna.engine import entitlements
+
+    inbox, prices = setup(tmp_path)
+    one, two = notice(inbox, "first-notice"), notice(inbox, "other-notice", symbol=Z, availability_evidence="e"*64)
+    plan(inbox, "first", prices, D, [review(S, D, one), review(Z, D, two)])
+    first = prepare(tmp_path, "first", etf=True)
+    lake = DailyLake(tmp_path / "PrajnaData", lambda *_: True)
+    def index(w):
+        with lake.connect() as c:
+            return json.loads(c.execute("select metadata from stock_terms where id=?", [w["stock_terms"]]).fetchone()[0])
+    old = index(first)
+    keep, = [h for h, v in old["entries"].items() if v[0] == Z]
+    late = notice(inbox, "late", date=D[2], available_at=D[2]+"T20:00:00+08:00",
+                  event_id="late", implementation_reference="late-ref", availability_evidence="c"*64)
+    plan(inbox, "supplement", prices, D, [review(S, [D[2]], late)], "first")
+    actual = stock_terms.read_local_packet_at
+    opened = []
+    def count(fd, name, kind):
+        opened.append(name)
+        return actual(fd, name, kind)
+    monkeypatch.setattr(stock_terms, "read_local_packet_at", count)
+    new = prepare(tmp_path, "supplement", etf=True)
+    assert keep+".json" not in opened
+    current = index(new)
+    assert current["coverage"][Z] == old["coverage"][Z]
+    assert current["entries"][keep] == old["entries"][keep]
+    assert [r["event_id"] for r in read(tmp_path, new, D[2])] == ["a"]
+    facts = read(tmp_path, new, D[3])
+    with pytest.raises(ValueError, match="Late implementation"):
+        entitlements(facts, cutoff(D[3], "close"))
+    assert [r["event_id"] for r in read(tmp_path, first, D[3])] == ["a"]
+
+
+def test_malformed_empty_notices_never_prove_zero(tmp_path):
+    inbox, prices = setup(tmp_path)
+    for malformed in ({}, "", None, False):
+        wrong = dict(review(S, D), notices=malformed)
+        plan(inbox, "unknown", prices, D, [wrong, review(Z, D)])
+        with pytest.raises(ValueError, match="explicit notice list"):
+            prepare(tmp_path, "unknown", etf=True)
+        assert not (tmp_path / ".prajna/price-windows/unknown.json").exists()
+
+
+def test_historical_intake_never_overrides_strict_terms(tmp_path):
+    from datetime import UTC, date
+    from prajna.data import stock_terms
+    from prajna.data.daily_lake import DailyLake
+
+    inbox, prices = setup(tmp_path)
+    original = notice(inbox, "original")
+    plan(inbox, "first", prices, D, [review(S, D, original), review(Z, D)])
+    first = prepare(tmp_path, "first", etf=True)
+    lake = DailyLake(tmp_path / "PrajnaData", lambda *_: True)
+    fact = json.loads((inbox / original["path"]).read_text())
+    dates = list(map(date.fromisoformat, D))
+    with lake.writer():
+        receipt = stock_terms.publish(lake, [S, Z], dates, {S:"d"*64, Z:"e"*64}, [fact], lake.scope)
+    strict = dict(first, stock_terms=receipt["id"], snapshot=receipt["snapshot"])
+    correction = notice(inbox, "revision", stage="correction", amount=3, date=D[-1],
+                        available_at=D[-1]+"T12:00:00+08:00", availability_evidence="b"*64)
+    plan(inbox, "supplement", prices, D, [review(S, [D[-1]], correction)], "first")
+    new = prepare(tmp_path, "supplement", etf=True)
+
+    def forward(w):
+        return stock_terms.read(lake, w, [S], D, as_of=datetime.now(UTC), forward=True,
+                                check=lambda: True, limits=False)[1]
+
+    assert forward(strict) == [fact]
+    with pytest.raises(PermissionError, match="Historical"):
+        forward(new)
+    with lake.writer():
+        stock_terms.publish(lake, [S, Z], dates, {S:"d"*64, Z:"e"*64},
+                            [fact, json.loads((inbox / correction["path"]).read_text())], lake.scope)
+    with pytest.raises(PermissionError, match="Newer issuer evidence"):
+        forward(strict)
+
+
+def test_future_record_date_not_reviewed_zero(tmp_path):
+    inbox, prices = setup(tmp_path)
+    original = notice(inbox, "future-notice", record_date=D[3], ex_date=D[4], pay_date=D[5])
+    plan(inbox, "future", prices, D[:3], [review(S, D[:3], original), review(Z, D[:3])])
+    with pytest.raises(ValueError, match="Future issuer record date"):
+        prepare(tmp_path, "future", etf=True)
+    assert not (tmp_path / ".prajna/price-windows" / "future.json").exists()

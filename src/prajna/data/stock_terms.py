@@ -5,6 +5,7 @@ import math
 import os
 import stat
 from datetime import UTC, date, datetime
+from hashlib import sha256
 from zoneinfo import ZoneInfo
 
 from prajna.contracts.schema import canonical_json, digest
@@ -62,17 +63,20 @@ def require_receipt(public, received, approved, decision):
 
 def review_key(symbol, days, proof, facts):
     """Bind the reviewed evidence to the exact sessions and full notice set, including zero."""
-    return digest(
-        [
-            symbol,
-            list(map(str, days)),
-            term_digest(proof),
-            sorted({digest(row) for row in facts if row["symbol"] == symbol}),
-        ]
-    )
+    return _review(symbol, days, proof, {digest(row) for row in facts if row["symbol"] == symbol})
+
+
+def _review(symbol, days, proof, ids):
+    return digest([symbol, list(map(str, days)), term_digest(proof), sorted(ids)])
 
 
 def publish(lake, symbols, days, coverage, facts, permit, *, limits=None, evidence=None, authority=None):
+    return _publish_review(lake, symbols, days, coverage, facts, permit, limits=limits, evidence=evidence,
+                          authority=authority)
+
+
+def _publish_review(lake, symbols, days, coverage, facts, permit, *, limits=None, evidence=None, authority=None,
+                   retained=None, intake=None, unchanged=None):
     """Caller holds the single Data writer. Publish immutable objects and their index together."""
     facts = tuple(facts)
     if not days or tuple(days) != tuple(sorted(set(days))) or not symbols:
@@ -81,7 +85,12 @@ def publish(lake, symbols, days, coverage, facts, permit, *, limits=None, eviden
         coverage = {}
     elif coverage is None or set(coverage) != set(symbols):
         raise ValueError("Missing issuer coverage")
-    attested = {s: review_key(s, days, h, facts) for s, h in coverage.items()}
+    retained = retained or {}
+    attested = {s: _review(s, days, h, {digest(r) for r in facts if r["symbol"] == s}
+                           | {k for k, v in retained.items() if v[0] == s}) for s, h in coverage.items()}
+
+    if unchanged:
+        attested.update(unchanged)
 
     def verify():
         if limits is not None:
@@ -91,6 +100,9 @@ def publish(lake, symbols, days, coverage, facts, permit, *, limits=None, eviden
         for s, h in attested.items():
             if permit("cash-coverage", s, h) is not True:
                 raise PermissionError("Issuer review unavailable")
+        for symbol, *_, evidence_id, _size in retained.values():
+            if permit("issuer_announcement", symbol, evidence_id) is not True:
+                raise PermissionError("Notice access revoked")
         for row in facts:
             if (
                 permit(
@@ -101,10 +113,10 @@ def publish(lake, symbols, days, coverage, facts, permit, *, limits=None, eviden
                 raise PermissionError("Notice access revoked")
 
     verify()
-    entries = {}
+    entries = dict(retained)
     events = {}
     latest = {}
-    originals = set()
+    originals = {fields[-2] for fields in retained.values()}
     now = datetime.now(UTC)
     for row in sorted(facts, key=lambda r: (datetime.fromisoformat(r["available_at"]), digest(r))):
         s = row["symbol"]
@@ -112,6 +124,8 @@ def publish(lake, symbols, days, coverage, facts, permit, *, limits=None, eviden
         public = datetime.fromisoformat(row["available_at"])
         actual = datetime.fromisoformat(row["collected_at"])
         amount = row["amount"]
+        if intake and rec > days[-1]:
+            raise ValueError("Future issuer record date is outside the reviewed entitlement window")
         if (
             s not in coverage
             or row["stage"] not in ("implementation", "correction", "cancellation")
@@ -129,7 +143,7 @@ def publish(lake, symbols, days, coverage, facts, permit, *, limits=None, eviden
             or not math.isfinite(amount)
             or (amount != 0 if row["stage"] == "cancellation" else amount <= 0)
             or rec not in days
-            or ex not in days
+            or ex not in days and not (intake and ex > days[-1])
             or not rec < ex <= pay
             or public.utcoffset() is None
             or actual.utcoffset() is None
@@ -188,6 +202,8 @@ def publish(lake, symbols, days, coverage, facts, permit, *, limits=None, eviden
         sessions=list(map(str, days)),
         evidence=term_digest(evidence) if bands else None,
     )
+    if intake is not None:
+        info["intake"] = intake
     if authority is not None:
         if (authority["mode"] not in ("shadow", "validation") or not authority["name"]
                 or datetime.fromisoformat(authority["approved"]) > now
@@ -239,6 +255,113 @@ def _store_limits(lake, pairs):
     return [h, len(data), *index]
 
 
+def publish_etf_reviews(lake, control, terms, symbols, dates, approved, permit):
+    """One historical ETF intake; callers cannot supply raw retained entries."""
+    from prajna import etf_window
+
+    if terms.keys() - {"reviews", "base"}:
+        raise ValueError("Do not mix offline disclosure reviews with other term declarations")
+    days = list(map(str, dates))
+    source = None
+    base = None
+    if prior := terms.get("base"):
+        source = etf_window.load_window(control.path.parents[2], prior)
+        if (source["symbols"] != symbols or source.get("data_kind", "real") != control["admission"]["data_kind"]
+                or not source.get("stock_terms") or prior == control["name"]
+                or datetime.fromisoformat(source["approved"]) > approved):
+            raise PermissionError("Incompatible named ETF disclosure base")
+        base = term_digest(source["stock_terms"])
+    request = digest([control["admission"]["data_kind"], symbols, days, approved.isoformat(), terms, base])
+
+    def live(*args):
+        if source is not None:
+            source.check()
+        if permit(*args) is not True:
+            raise PermissionError("Unavailable ETF disclosure authority")
+        return True
+
+    live()
+    old = None
+    with lake.connect() as c:
+        if "stock_terms" in {r[0] for r in c.execute("show tables").fetchall()}:
+            hits = c.execute("select id,metadata from stock_terms where json_extract_string(metadata,'$.intake')=?",
+                             [request]).fetchall()
+            if hits:
+                key, raw = hits[0]
+                if checked_index(key, raw)["intake"] != request:
+                    raise ValueError("Changed offline disclosure index")
+                live()
+                return key
+            if base:
+                v = source["snapshot"]
+                frozen = c.execute(f"select metadata from stock_terms at (version => {v}) where id=?", [base]).fetchone()
+                if frozen:
+                    old = checked_index(base, frozen[0])
+    if base and (not old or "authority" in old or set(old["coverage"]) != set(symbols)
+                 or old["sessions"] != source["warmup"] + source["development"]
+                 or old["sessions"] != days[:len(old["sessions"])]):
+        raise PermissionError("Missing or incompatible base disclosure version")
+    live()
+    dates_by_symbol = {s: set(old["sessions"] if old else []) for s in symbols}
+    proofs = {s: [] for s in symbols}
+    requests = {}
+    for review in terms["reviews"]:
+        s, span = review["symbol"], review["days"]
+        if (s not in proofs or not span or span[0] not in days
+                or span != days[days.index(span[0]):days.index(span[0])+len(span)]):
+            raise PermissionError("Outside disclosure review coverage")
+        if not isinstance(review.get("notices"), list):
+            raise ValueError("Expected an explicit notice list (empty means reviewed zero)")
+        dates_by_symbol[s].update(span)
+        proofs[s].append(digest([span, term_digest(review["evidence"]), review["notices"]]))
+        for item in review["notices"]:
+            key = s, term_digest(item["sha256"])
+            value = item["path"], span[0], span[-1]
+            if key in requests and requests[key] != value:
+                raise ValueError("Conflicting notice declaration")
+            requests[key] = value
+    if any(covered != set(days) for covered in dates_by_symbol.values()):
+        raise ValueError("Missing reviewed ETF disclosure coverage")
+    facts = {}
+    if requests:
+        fd = open_existing_directory(control.path.parent)
+        try:
+            for (s, sha), (path, start, end) in requests.items():
+                live()
+                raw = read_local_packet_at(fd, path, "issuer notice")
+                if sha256(raw).hexdigest() != sha:
+                    raise ValueError("Changed issuer notice source")
+                row = json.loads(raw)
+                public, collected = (datetime.fromisoformat(row[k]) for k in ("available_at", "collected_at"))
+                if (row["symbol"] != s or not start <= row["date"] <= end or not public <= collected <= approved):
+                    raise PermissionError("Outside reviewed issuer receipt")
+                facts[digest(row)] = row
+        finally:
+            os.close(fd)
+    changed = {r["symbol"] for r in facts.values()}
+    retained = {}
+    if old and old["entries"]:
+        fd = open_existing_directory(folder_path(lake))
+        try:
+            for h, fields in old["entries"].items():
+                if fields[2] <= days[-1] and fields[2] not in dates_by_symbol[fields[0]]:
+                    raise ValueError("Announced ex-date is missing from the extended calendar")
+                if fields[0] not in changed:
+                    retained[h] = fields
+                elif h not in facts:
+                    live()
+                    raw = read_local_packet_at(fd, term_digest(h)+".json", "issuer notice")
+                    if len(raw) != fields[-1] or sha256(raw).hexdigest() != h:
+                        raise ValueError("Changed prior issuer notice")
+                    facts[h] = json.loads(raw)
+        finally:
+            os.close(fd)
+    coverage = {s: digest([old["coverage"][s] if old else None, sorted(set(proofs[s]))]) for s in symbols}
+    unchanged = {s: old["coverage"][s] for s in symbols if old and old["sessions"] == days and not proofs[s]}
+    return _publish_review(lake, symbols, dates, coverage, facts.values(), live,
+                                       retained=retained, intake=request, unchanged=unchanged)["id"]
+
+
 def _index(lake, window, forward, as_of, symbols, notices):
     v = window["snapshot"]
     if type(v) is not int or v < 1:
@@ -251,6 +374,8 @@ def _index(lake, window, forward, as_of, symbols, notices):
         if not row or forward and row[1] > as_of:
             raise PermissionError("Unavailable published terms")
         info = checked_index(key, row[0])
+        if forward and "intake" in info:
+            raise PermissionError("Historical ETF disclosure reviews cannot serve forward decisions")
         if forward and notices:
             # A superseded snapshot can be inspected historically. It cannot
             # provide an older cash amount in a current forward decision.
@@ -258,7 +383,8 @@ def _index(lake, window, forward, as_of, symbols, notices):
             for (h,) in c.execute(
                 """
                 select e.key from stock_terms t, json_each(t.metadata, '$.entries') e
-                where (e.value->>0) in (select unnest(?))
+                where json_extract_string(t.metadata,'$.intake') is null
+                and (e.value->>0) in (select unnest(?))
                 and (e.value->>4)::timestamptz <= ?
                 and (e.value->>1) between ? and ?
             """,
@@ -267,6 +393,14 @@ def _index(lake, window, forward, as_of, symbols, notices):
                 if h not in known:
                     raise PermissionError("Newer issuer evidence requires a current snapshot")
         return info, row[1]
+
+
+def reviewed_symbols(lake, window):
+    """Return only the reviewed members in the pinned historical terms index."""
+    info, _ = _index(lake, window, False, None, window["symbols"], False)
+    if info["sessions"] != window["warmup"] + window["development"]:
+        raise ValueError("Mismatched term sessions")
+    return set(info["coverage"])
 
 
 def read(

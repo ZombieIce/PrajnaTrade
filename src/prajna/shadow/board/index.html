@@ -21,6 +21,7 @@
   <section class="panel listing">
     <div class="tools">
       <span class="spacer"></span><label id="find"><input type="search" id="query" autocomplete="off" placeholder="搜索策略" aria-label="搜索策略"></label>
+      <select id="status" aria-label="结算状态"><option value="all">全部状态</option><option value="settled">已结算</option><option value="waiting">等待结算</option><option value="unavailable">暂不可用</option></select>
       <select id="sort" aria-label="排序方式"><option value="default">默认排序</option><option value="today">今日收益从高到低</option><option value="gap">偏差绝对值从大到小</option></select>
     </div>
     <div class="scroll"><table id="overview">

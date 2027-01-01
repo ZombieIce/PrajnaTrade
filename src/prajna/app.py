@@ -467,13 +467,16 @@ def after_close(root, names, day, *, paired=False, **options):
 
 
 def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None, horizons=(), factor_id=None, replay=False,
-            research=False, compare=False, definitions=None, mode="discovery", stop_after_open=None, show=False,
+            research=False, compare=False, definitions=None, mode="discovery", stop_after_open=None, show=False, preview=False,
             start=None, end=None, symbols=None, period=None, strategy=None,
             advance=None, expected_head=None, audit=False, workspace=None, etf_workspace=None, parameters=None, environment_lock=None):
     if compare and (parameters is not None or environment_lock is not None
                     or (workspace is None and etf_workspace is None) or mode != "discovery"
                     or factor_id or research or strategy or show or audit or advance or stop_after_open):
         raise ValueError("Factor comparison requires a Development window")
+    if preview and (not etf_workspace or mode != "discovery" or any((show, audit, compare, advance, research,
+                                                                      start_shadow, pair, factor_id, stop_after_open))):
+        raise ValueError("Preview requires a named ETF Discovery study")
     if pair is not None and (mode != "shadow" or name not in pair or len(pair) != 2):
         raise PermissionError("Unexpected tracking pair")
     if not compare and (definitions is not None or horizons):
@@ -514,7 +517,7 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
             raise PermissionError("Frozen study required")
 
         if etf:
-            from .portfolio import frozen_package
+            from .portfolio import frozen_package, require_study_range
 
             workspace = etf_workspace
 
@@ -523,7 +526,7 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
             raise PermissionError("Independent Development output required")
 
         def source_window(label):
-            return _named_window(workspace, label, mode=mode, etf=etf, read_only=show)
+            return _named_window(workspace, label, mode=mode, etf=etf, read_only=show or preview)
 
         window = source_window(name)
 
@@ -576,13 +579,37 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
                       or study.get("time_basis") != "historical_replay" or "opening_capacity" in study):
             raise PermissionError("Income trial requires a historical ETF Discovery")
         if standard or trial:
-            if not window.get("stock_terms") or (standard and not window.get("evidence")):
+            if not preview and (not window.get("stock_terms") or (standard and not window.get("evidence"))):
                 raise PermissionError("Regular stock accounting requires reviewed bands and dividends"
                                       if standard else "Income trial requires reviewed dividends")
             if not {"lot", "min_commission", "sell_tax_rate", "fee_rate", "cash"} <= study["account"].keys():
                 raise ValueError("Regular account costs are incomplete")
         elif study["pricing"] != "raw" or "opening_capacity" in study:
             raise ValueError("Unknown or incomplete accounting basis")
+        if preview:
+            from .etf_window import reviewed_symbols
+            from .selection import narrow
+
+            calendar = window["warmup"] + window["development"]
+            pool = window["symbols"] if symbols is None else sorted(symbols)
+            if not set(pool) <= set(window["symbols"]):
+                raise PermissionError("Outside ETF pool")
+            package, params, lookback = frozen_package(workspace, pool, strategy, parameters, environment_lock)
+            package.verified_library()
+            warm = study.get("period", max(lookback, 1)) if period is None else period
+            if type(warm) is not int or warm < lookback:
+                raise ValueError("Insufficient declared ETF history")
+            chosen = narrow(dict(modes=[mode], period=len(window["warmup"]), calendar=calendar,
+                                 symbols=window["symbols"]), start=start, end=end, symbols=pool, period=warm)
+            days = chosen["calendar"]
+            require_study_range(package, days, warm)
+            covered = reviewed_symbols(workspace, window) if standard or trial else set()
+            window.check()
+            return dict(name=name, scope=window["scope"], data_kind=window.get("data_kind", "real"),
+                        pricing=study["pricing"], version=window["snapshot"], strategy=strategy,
+                        parameters=params, symbols=pool, warmup=days[:warm], development=days[warm:],
+                        coverage={s: ("reviewed" if s in covered else "unknown") for s in pool}
+                        if standard or trial else None, price_limits_simulated=standard)
         if not show and not root.exists():
             root.mkdir(mode=0o700)
             _initialize(root)
@@ -743,10 +770,7 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
         days = grant["calendar"]
         total = 2 * (len(days) - period)
         if etf and (not show or check_phase) and not compare:
-            bounds = package.manifest.data_requirements[0].history_range
-            if total < 4 or (bounds != "auto" and (
-                    days[0] < bounds.start or days[-1] > bounds.end)):
-                raise ValueError("Outside frozen ETF history")
+            require_study_range(package, days, period)
         limit = 0 if start_shadow else total
         if stop_after_open is not None or advance:
             requested, phase = advance or (stop_after_open, "open")
@@ -1164,7 +1188,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, required=True)
     maintenance = ("update", "month", "backup", "restore", "minutes")
-    parser.add_argument("operation", choices=("run", "show", "advance", "audit", "board", "compare",
+    parser.add_argument("operation", choices=("run", "show", "preview", "advance", "audit", "board", "compare",
                                                "start-shadow", "after-close", *maintenance))
     parser.add_argument("name")
     parser.add_argument("--environment-lock")
@@ -1182,12 +1206,12 @@ def main():
     parser.add_argument("--horizons", type=int, nargs="+", default=[])
     parser.add_argument("--factor-id")
     parser.add_argument("--as-of", type=datetime.fromisoformat)
+    parser.add_argument("--estimate", action="store_true", help="Read one local Shadow board valuation and exit")
     parser.add_argument("--day")
     parser.add_argument("--phase", choices=("open", "close"))
     parser.add_argument("--expected-head")
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--paired-with", metavar="REFERENCE")
-    group.add_argument("--also", nargs="+", help="Independent Shadow accounts")
+    parser.add_argument("--paired-with", metavar="REFERENCE")
+    parser.add_argument("--also", nargs="+", help="Additional Shadow accounts (track/reference pairs on a paired board)")
     args = parser.parse_args()
     if (args.operation == "minutes") != (args.as_of is not None):
         parser.error("Use --as-of with minutes only")
@@ -1202,12 +1226,16 @@ def main():
             or args.operation == "after-close" and (not args.day or args.phase)
             or args.operation not in ("advance", "after-close") and (args.day or args.phase)):
         parser.error("Use --day and --phase together for advance only")
-    names = [args.name, args.paired_with] if args.paired_with else [args.name, *(args.also or [])]
+    if args.paired_with and args.also and (args.operation != "board" or len(args.also) % 2):
+        parser.error("Additional track/reference pairs apply only to a paired board")
+    names = [args.name] + ([args.paired_with] if args.paired_with else []) + (args.also or [])
     if len(names) != len(set(names)):
         parser.error("Expected distinct Shadow accounts")
     inputs = dict(workspace=args.stock_workspace.absolute() if args.stock_workspace else None,
                   etf_workspace=args.etf_workspace.absolute() if args.etf_workspace else None)
     inputs = {k: v for k, v in inputs.items() if v is not None}
+    if args.estimate and (args.operation != "board" or args.mode != "shadow" or len(inputs) != 1):
+        parser.error("Estimate requires one named Shadow board workspace")
     try:
         if args.operation in maintenance:
             if len(inputs) != 1 or len(names) != 1 or any(v is not None for v in (
@@ -1237,6 +1265,11 @@ def main():
                 result = after_close(args.root.absolute(), names, args.day, paired=bool(args.paired_with), **inputs)
                 print(canonical_json(result))
                 return
+            if args.estimate:
+                from .shadow.dashboard import valuation
+
+                print(canonical_json(valuation(args.root.absolute(), names, paired=bool(args.paired_with), **inputs)))
+                return
             from .shadow.dashboard import open_board
 
             return open_board(args.root.absolute(), names, paired=bool(args.paired_with), **inputs)
@@ -1259,6 +1292,7 @@ def main():
             print(canonical_json(result))
             return
         result = execute(args.root.absolute(), args.name, mode=args.mode, show=args.operation == "show",
+                         preview=args.operation == "preview",
                          compare=args.operation == "compare", definitions=args.definitions,
                          stop_after_open=args.stop_after_open, start=args.start, end=args.end,
                          symbols=args.symbols, period=args.period, strategy=args.strategy, parameters=args.parameters,

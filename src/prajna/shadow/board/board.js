@@ -1,7 +1,7 @@
 "use strict";
 (()=>{
 const $=s=>document.querySelector(s), all=s=>Array.from(document.querySelectorAll(s));
-const app=JSON.parse($("#records").textContent), rows=app.rows;
+const app=JSON.parse($("#records").textContent), rows=[...app.rows,...(app.unavailable??[]).map(name=>({name,strategy:"",curve:[],unavailable:true}))];
 if(app.unavailable?.length){
  $("#failures").hidden=false;
  $("#failures").textContent="暂不可用 · "+app.unavailable.join("、");
@@ -56,13 +56,13 @@ for(const r of rows){
 }
 function detail(r){
  const target=$("#detail");
- if(!r||!r.point){target.innerHTML="";return}
+ if(!r||!r.point){target.textContent=r?.unavailable?"账户暂不可用":r?"暂无共同结算日，待对比":"";return}
  const p=r.point;
  const holdings=Object.entries(p.positions).map(([s,n])=>'<tr><td>'+esc(s)+'</td><td>'+esc(n)+'</td></tr>').join("");
  const trades=r.trades.slice().reverse().map(t=>'<tr>'+[t.date,t.symbol,t.quantity,t.price,t.fee].map(v=>'<td>'+esc(v)+'</td>').join("")+'</tr>').join("");
  target.innerHTML='<div class="grid"><article class="panel chart"><h2>'+esc(r.name)+' · 累计收益率</h2>'+
  '<div class="legend"><div><small><i class="line"></i>跟踪</small><b>'+pct(r.last.tracking)+'</b></div>'+
- '<div><small><i class="line alt"></i>'+label+' · '+esc(app.comparison)+'</small><b>'+pct(r.last.backtest)+'</b></div></div>'+
+ '<div><small><i class="line alt"></i>'+label+' · '+esc(r.comparison??app.comparison)+'</small><b>'+pct(r.last.backtest)+'</b></div></div>'+
  '<div id="plot" class="plot"></div></article><article class="panel weights"><h2>收盘持仓</h2>'+
  '<div class="legend"><div><small>净值（元）</small><b>'+fmt(p.tracking)+'</b></div><div><small>现金（元）</small><b>'+fmt(Number(p.cash))+'</b></div></div>'+
  '<table><thead><tr><th>证券</th><th>份额</th></tr></thead><tbody>'+(holdings||'<tr><td colspan="2">空仓</td></tr>')+'</tbody></table>'+
@@ -73,14 +73,16 @@ function detail(r){
 }
 function refresh(){
  const key=$("#sort").value, search=$("#query").value.toLowerCase().trim();
- const list=rows.filter(r=>r.name.toLowerCase().includes(search));
+ const status=$("#status").value;
+ const list=rows.filter(r=>(r.name+" "+r.strategy).toLowerCase().includes(search) &&
+   (status==="all" || (r.unavailable?"unavailable":r.waiting?"waiting":"settled")===status));
  const score=r=>Number.isFinite(r[key])?(key==="gap"?Math.abs(r[key]):r[key]):-Infinity;
  if(key!=="default")list.sort((a,b)=>score(b)-score(a));
  if(!list.includes(selected))selected=list[0];
  $("#rows").innerHTML=list.map((r,i)=>{
    const p=r.point;
    return '<tr data-id="'+i+'" class="'+(selected===r?'selected':'')+'"><td><button class="name">'+esc(r.name)+'</button><br><small>'+esc(r.strategy)+(r.estimate?' · 分钟估值 '+esc(r.estimate):'')+'</small></td>'+
-     '<td><span class="badge '+(r.waiting?'warn':'')+'">'+(r.waiting?"等待结算":"已结算")+'</span></td><td>'+fmt(p?.tracking/r.initial,4)+'</td>'+
+     '<td><span class="badge '+(r.unavailable||r.waiting?'warn':'')+'">'+(r.unavailable?"暂不可用":!p?"待对比":r.waiting?"等待结算":"已结算")+'</span></td><td>'+fmt(p?.tracking/r.initial,4)+'</td>'+
      '<td class="'+hue(r.today)+'">'+pct(r.today)+'</td><td>'+pct(r.last?.tracking)+'</td><td>'+pct(r.last?.backtest)+'</td><td>'+signed(r.gap,3)+'</td>'+
      '<td>'+(!p?"—":p.missed?"未决策":"已完成")+'</td><td>'+esc(p?.date||"—")+'</td></tr>'
  }).join("")||'<tr><td colspan="9">没有匹配的账户</td></tr>';
@@ -89,7 +91,7 @@ function refresh(){
 }
 $("#compare").textContent=label;
 $("#refresh").onclick=()=>location.reload();
-$("#query").oninput=$("#sort").onchange=refresh;
+$("#query").oninput=$("#sort").onchange=$("#status").onchange=refresh;
 window.addEventListener("resize",()=>{if(selected?.point)draw(selected)});
 refresh();
 })();
