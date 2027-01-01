@@ -168,7 +168,20 @@ def _publish_review(lake, symbols, days, coverage, facts, permit, *, limits=None
                 raise ValueError("Conflicting implementation")
             events[identity] = terms
         elif events.get(identity) != terms:
-            raise ValueError("Unlinked or changed entitlement dates")
+            prior = events.get(identity)
+            fields = ("record_date", "ex_date", "pay_date", "implementation_reference")
+            detail = (
+                "missing=prior implementation"
+                if prior is None
+                else "mismatched=" + ", ".join(
+                    name for name, before, after in zip(fields, prior, terms, strict=True)
+                    if before != after
+                )
+            )
+            raise ValueError(
+                f"Unlinked or changed entitlement dates: symbol={s!r}, "
+                f"event_id={row['event_id']!r}, {detail}"
+            )
         raw = canonical_json(row).encode()
         stored, _ = store_term(lake, raw, ".json", lambda _: None)
         if h != stored:
