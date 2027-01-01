@@ -124,8 +124,6 @@ def _publish_review(lake, symbols, days, coverage, facts, permit, *, limits=None
         public = datetime.fromisoformat(row["available_at"])
         actual = datetime.fromisoformat(row["collected_at"])
         amount = row["amount"]
-        if intake and rec > days[-1]:
-            raise ValueError("Future issuer record date is outside the reviewed entitlement window")
         if (
             s not in coverage
             or row["stage"] not in ("implementation", "correction", "cancellation")
@@ -142,7 +140,7 @@ def _publish_review(lake, symbols, days, coverage, facts, permit, *, limits=None
             or type(amount) not in (int, float)
             or not math.isfinite(amount)
             or (amount != 0 if row["stage"] == "cancellation" else amount <= 0)
-            or rec not in days
+            or rec not in days and not (intake and rec > days[-1])
             or ex not in days and not (intake and ex > days[-1])
             or not rec < ex <= pay
             or public.utcoffset() is None
@@ -344,8 +342,9 @@ def publish_etf_reviews(lake, control, terms, symbols, dates, approved, permit):
         fd = open_existing_directory(folder_path(lake))
         try:
             for h, fields in old["entries"].items():
-                if fields[2] <= days[-1] and fields[2] not in dates_by_symbol[fields[0]]:
-                    raise ValueError("Announced ex-date is missing from the extended calendar")
+                for field, label in ((1, "record date"), (2, "ex-date")):
+                    if fields[field] <= days[-1] and fields[field] not in dates_by_symbol[fields[0]]:
+                        raise ValueError(f"Announced {label} is missing from the extended calendar")
                 if fields[0] not in changed:
                     retained[h] = fields
                 elif h not in facts:
