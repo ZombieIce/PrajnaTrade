@@ -405,7 +405,10 @@ def test_native_table_requires_real_receipt_and_scope(tmp_path):
     assert not any((inbox.parent/"price-windows"/(n + ".json")).exists() for n in ("unknown", "late"))
 
 
-def test_uncertain_revision_holds_dependent_pool_not_independent_review_or_raw(tmp_path):
+def test_uncertain_revision_holds_dependent_pool_not_independent_review_or_raw(tmp_path, monkeypatch):
+    from prajna.data import stock_terms
+    from prajna.data.daily_lake import DailyLake
+
     inbox, prices = setup(tmp_path)
     first = listed_table(inbox)
     other = dict(listed_table(inbox, "Z001", **{"基金主代码": Z}), availability_evidence="e"*64)
@@ -419,8 +422,10 @@ def test_uncertain_revision_holds_dependent_pool_not_independent_review_or_raw(t
                 availability_evidence="f"*64)
     plan(inbox, "combined-corrected", prices, D, [review(S, [D[6]], bad), review(Z, [D[6]], good)],
          "combined-original")
-    with pytest.raises(ValueError, match="Unlinked or changed entitlement dates"):
+    with pytest.raises(ValueError, match="Unlinked or changed entitlement dates") as blocked:
         prepare(tmp_path, "combined-corrected", etf=True)
+    assert str(blocked.value) == (f"Unlinked or changed entitlement dates: symbol={S!r}, "
+                                  f"event_id={S + ':IN001'!r}, mismatched=ex_date")
     assert not (inbox.parent/"price-windows/combined-corrected.json").exists()
     # Authorization cannot silently shrink the original combined entitlement base.
     plan(inbox, "wrong-base", prices, D, [review(Z, [D[6]], good)], "combined-original", symbols=(Z,))
@@ -431,6 +436,19 @@ def test_uncertain_revision_holds_dependent_pool_not_independent_review_or_raw(t
     assert etf_window.reviewed_symbols(tmp_path, z_new) == {Z}
     assert [f["amount"] for f in read(tmp_path, z_new, D[6], Z)] == [2, 3]
     assert [f["amount"] for f in read(tmp_path, z_old, D[2], Z)] == [2]
+    objects = stock_terms.folder_path(DailyLake(tmp_path/"PrajnaData", lambda *_: True))
+    previous_objects = set(objects.iterdir())
+    (inbox/good["path"]).unlink()
+    read_packet = stock_terms.read_local_packet_at
+    reads = []
+
+    def observed(*args):
+        reads.append(args[1])
+        return read_packet(*args)
+
+    monkeypatch.setattr(stock_terms, "read_local_packet_at", observed)
+    assert maintain(tmp_path, "z-corrected", etf=True, action="update") == z_new["snapshot"]
+    assert not reads and set(objects.iterdir()) == previous_objects
     assert [f["amount"] for f in read(tmp_path, old, D[2], S)] == [2]
     assert [f["amount"] for f in read(tmp_path, old, D[2], Z)] == [2]
     # The owner explicitly authorizes a separate raw-price plan. No dividend assumptions are fabricated.
