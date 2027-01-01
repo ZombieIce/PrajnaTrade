@@ -162,6 +162,7 @@ def test_external_historical_study_retains_reviewed_terms(tmp_path, sample):
     assert app.execute(root, "three", workspace=tmp_path, audit=True)["verified_sessions"] == len(days)
 
 
+@pytest.mark.isolation
 def test_installed_comparison_reopens_exact_scopes_without_market(tmp_path, installed_cli_environment, monkeypatch):
     import json
     import subprocess
