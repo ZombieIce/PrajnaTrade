@@ -976,7 +976,10 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
                 callback = stack.enter_context(RestrictedRunner().replay(
                     package, params, expected_identity=package.identity(params), observed_sparse_bars=True))
 
+        history_terms = None
+
         def economics(index, phase):
+            nonlocal history_terms
             if (stock or etf) and (standard or trial):
                 opening_phase = phase == "open"
                 if trial and opening_phase:
@@ -995,6 +998,12 @@ def _execute(root, name, check_phase=False, /, *, start_shadow=False, pair=None,
                     required.append("opening_capacity")
                 if not all(_registered(db, mode, s, day, required) for s in pool):
                     raise PermissionError("Missing usage for stock economics")
+                if stock and mode == "discovery" and grant["time_basis"] == "historical_replay":
+                    from .stock_window import historical_terms
+
+                    if history_terms is None:
+                        history_terms = stack.enter_context(historical_terms(workspace, window))
+                    read_terms = history_terms
                 bands, facts = read_terms(workspace, window, pool, [day], as_of=instant, check=current,
                                           forward=grant["time_basis"] == "point_in_time",
                                           limits=opening_phase, notices=not opening_phase)
