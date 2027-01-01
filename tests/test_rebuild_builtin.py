@@ -109,3 +109,105 @@ def test_favorites_append_by_definition_not_display_name(tmp_path, sample):
         app.execute(root, "three", definitions=[definition("momentum", period)], **opts)
     reports = app.execute(root, "three", **opts)["reports"]
     assert [r["definition"]["parameters"]["days"] for r in reports] == [1, 2]
+
+
+@pytest.mark.parametrize("sample", ["decision"], indirect=True)
+def test_compare_requires_prices_not_a_trading_account(tmp_path, sample, monkeypatch):
+    from prajna import engine
+
+    control(tmp_path, data_kind="synthetic", study=dict(period=1, pricing="standard",
+                                                       time_basis="historical_replay"))
+    root = tmp_path.parent / (tmp_path.name + "-reports")
+    with monkeypatch.context() as scope:
+        scope.setattr(engine, "initial", lambda **kw: pytest.fail("Trading-only setup"))
+        result = app.execute(root, "three", workspace=tmp_path, compare=True, horizons=[1])
+    assert result["time_basis"] == "historical_replay"
+    assert result["reports"][0]["rows"][0]["reason"] == "no_visible_observation"
+    with pytest.raises(PermissionError, match="reviewed bands"):
+        app.execute(root, "three", workspace=tmp_path)
+
+
+def test_installed_comparison_reopens_exact_scopes_without_market(tmp_path, installed_cli_environment, monkeypatch):
+    import json
+    import subprocess
+    from datetime import date, timedelta
+    from time import monotonic
+
+    from prajna import etf_window
+    from prajna.data.daily_lake import PriceLake
+    from prajna.features import definition, expression, reports
+    from test_rebuild_etf_window import shard_for, typed_window
+
+    cmd, env = installed_cli_environment
+    workspace, root = tmp_path / "prices", tmp_path / "reports"
+    workspace.mkdir()
+    days = [str(d) for i in range(43) if (d := date(2024, 11, 22) + timedelta(days=i)).weekday() < 5]
+    window = typed_window(workspace, days)
+    spec = dict(window, study=dict(pricing="standard", time_basis="historical_replay"))
+    window.path.write_text(json.dumps(spec))
+    monkeypatch.setenv("PRAJNA_DATA_DIR", env["PRAJNA_DATA_DIR"])
+    specs = [definition("momentum", n, etf=True) for n in (10, 20)]
+    custom = dict(name="custom", formula="etf_close - rolling_mean(etf_close, days)", parameters={"days": 3})
+
+    def call(op, *args, ok=True):
+        command = [cmd, "--root", root, op, "other", "--etf-workspace", workspace, *args]
+        started = monotonic()
+        result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+        print(op, *args, "seconds", round(monotonic()-started, 3), "rc", result.returncode)
+        if not ok:
+            assert result.returncode, result.stdout
+            return result.stderr
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    horizons = ["--horizons", "1", "5"]
+    narrow = ["--symbols", "510500", "--start", days[-1]]
+    whole = call("compare", "--definitions", json.dumps([*specs, custom]), *horizons)
+    small = call("compare", "--definitions", json.dumps(specs), *horizons, *narrow)
+    fid = whole["reports"][1]["id"]
+    assert whole["reports"][0]["id"] != fid == small["reports"][1]["id"]
+    assert whole["warmup"] == days[:-2] and whole["development"] == days[-2:]
+    assert small["development"] == days[-1:] and small["symbols"] == ["510500"]
+    assert whole["build"] == small["build"] and whole["time_basis"] == "historical_replay"
+    assert all(r["rows"] and all(row["reason"] == "no_visible_observation" for row in r["rows"]) for r in whole["reports"])
+    assert all(r["horizons"][1]["immature"] == 4 for r in whole["reports"])
+    assert len(whole["reports"]) == 3 and len(small["reports"]) == 2
+    opts = ["--comparison", "--factor-id", fid, *horizons]
+    sources = PriceLake(workspace/"PrajnaData", lambda *_: True)
+    objects = [sources.object_path(sha) for sha in window["objects"]]
+
+    def counts():
+        from contextlib import closing
+
+        with closing(app._open(root)) as db:
+            return [db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+                    for table in ("main.runs", "main.phases", "main.factor_reports", "owner.usage", "owner.requests")]
+
+    before = counts()
+    assert before[1] == before[-1] == 0
+    for obj in objects:
+        obj.rename(obj.with_suffix(".offline"))
+    for related, scope in ((small, narrow), (whole, [])):
+        reopened = call("show", *opts, *scope)
+        assert reopened == dict(related, reports=[related["reports"][1]])
+    assert "No saved comparison" in call("show", "--comparison", "--horizons", "7", ok=False)
+    assert counts() == before
+    for obj in objects:
+        obj.with_suffix(".offline").rename(obj)
+    with monkeypatch.context() as patch:
+        patch.setattr(etf_window, "read_window", lambda *a, **kw: pytest.fail("reopened market"))
+        patch.setattr(expression, "_calculate", lambda *a, **kw: pytest.fail("recomputed factor"))
+        assert app.execute(root, "other", etf_workspace=workspace, show=True, compare=True,
+                           factor_id=fid, horizons=[1, 5]) == dict(whole, reports=[whole["reports"][1]])
+        patch.setattr(reports, "code_build", lambda: "other-build")
+        with pytest.raises(ValueError, match="No saved comparison"):
+            app.execute(root, "other", etf_workspace=workspace, show=True, compare=True,
+                        factor_id=fid, horizons=[1, 5])
+    new_version = sources.publish(*shard_for(workspace, days, "510800", False))
+    assert new_version != whole["version"]
+    window.path.write_text(json.dumps(dict(spec, snapshot=new_version)))
+    assert "No saved comparison" in call("show", *opts, ok=False)
+    fresh = call("compare", "--definitions", json.dumps([specs[1]]), *horizons)
+    assert fresh["version"] == new_version and len(fresh["reports"]) == 1 and fresh["reports"][0]["id"] == fid
+    window.path.write_text(json.dumps(dict(spec, active=False)))
+    assert "Inactive" in call("show", *opts, ok=False)

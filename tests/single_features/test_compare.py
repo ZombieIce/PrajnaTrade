@@ -58,8 +58,8 @@ def test_mature_horizons_never_change_signal(etf):
 
     report, = compare([spec], DAYS, panels(3), start=DAYS[1], horizons=[1, 2])
     first, immature = report["horizons"]
-    assert first == dict(sessions=1, count=1, mean_return=pytest.approx(.05), mean_product=pytest.approx(.0015))
-    assert immature == dict(sessions=2, count=0, mean_return=None, mean_product=None)
+    assert first == dict(sessions=1, count=1, immature=1, unavailable=0, mean_return=pytest.approx(.05), mean_product=pytest.approx(.0015))
+    assert immature == dict(sessions=2, count=0, immature=2, unavailable=0, mean_return=None, mean_product=None)
     prices[-1] = 1
     assert fixed_scores(spec, DAYS[:2], panels(2)) == pytest.approx({"A": .03})
     stamps[-1] = DAYS[-1]+"T15:32:00+08:00"
@@ -124,3 +124,23 @@ def test_horizon_statistics_cannot_be_bound_into_a_decision(summary):
                   parameters={**spec["parameters"], summary: report["horizons"][0][summary]})
     with pytest.raises(ValueError, match="factor parameters"):
         fixed_scores(fitted, DAYS[:2], {"A": panel([100, 103])})
+
+
+def test_same_expression_ten_twenty_and_reason_counts():
+    from datetime import date, timedelta
+
+    days = [str(date(2025, 1, 1) + timedelta(days=i)) for i in range(23)]
+    prices = [100+i for i in range(23)]
+    visibility = [day+"T15:30:00+08:00" for day in days]
+    defs = [definition("momentum", n) for n in (10, 20)]
+    data = {"A": dict(fields={"close": prices}, available_at={"close": visibility})}
+    ten, twenty = compare(defs, days, data, start=days[0], horizons=[1])
+    assert ten["rows"][19]["value"] == pytest.approx(119/109 - 1)
+    assert twenty["rows"][19]["reason"] == "warmup"
+    assert twenty["rows"][20]["value"] == pytest.approx(120/100 - 1)
+    prices[21] = None
+    visibility[22] = days[22]+"T16:00:00+08:00"
+    _, damaged = compare(defs, days, data, start=days[20], horizons=[1])
+    assert [r["reason"] for r in damaged["rows"]] == [None, "missing_input:close", "no_visible_observation"]
+    assert damaged["horizons"][0] == dict(sessions=1, count=0, immature=1, unavailable=2,
+                                          mean_return=None, mean_product=None)
