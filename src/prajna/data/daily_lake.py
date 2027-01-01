@@ -692,7 +692,7 @@ class DailyLake:
             ["symbol", "origin"]
         )
 
-    def _selection(self, plan, fields, as_of, version, *, connection=None):
+    def select_coverage(self, plan, fields, as_of, version, *, connection=None):
         """All requested keys must be eligible at the same snapshot before reading any price."""
         if (
             not fields
@@ -753,7 +753,7 @@ class DailyLake:
         ), rows
 
     def inspect(self, plan, fields, *, as_of, version=None):
-        state, _ = self._selection(plan, fields, as_of, version)
+        state, _ = self.select_coverage(plan, fields, as_of, version)
         return state
 
     def read_pool(
@@ -769,7 +769,7 @@ class DailyLake:
         stock_clocks=None,
         include_evidence=True,
     ):
-        state, rows = self._selection(plan, fields, as_of, version)
+        state, rows = self.select_coverage(plan, fields, as_of, version)
         if state.missing:
             if stock_origins is not None:
                 code = next(iter(state.missing))
