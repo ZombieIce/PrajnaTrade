@@ -157,9 +157,13 @@ def historical_terms(root, window):
     """One fixed historical Discovery command. Cache metadata, never facts or permissions."""
     from prajna.data.stock_terms import historical_reader
 
-    if (window.mode != "discovery" or window.get("study", {}).get("time_basis") != "historical_replay"
-            or window.path.parent != root / ".prajna/stock-windows"):
-        raise PermissionError("Expected a fixed historical stock Discovery window")
+    folder = window.path.parent
+    study = window.get("study", {})
+    etf_trial = (folder == root / ".prajna/price-windows" and study.get("pricing") == "income_trial"
+                 and window.get("source") in ("archive-etf-price", "tencent-etf-1d"))
+    if (window.mode != "discovery" or study.get("time_basis") != "historical_replay"
+            or (folder != root / ".prajna/stock-windows" and not etf_trial)):
+        raise PermissionError("Expected a fixed historical Discovery window")
     window.check()
     lake = _ReadOnlyLake(root / "PrajnaData", lambda *_: False)
     with offline(lake, root, window) as current:
