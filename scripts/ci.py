@@ -585,6 +585,8 @@ def main(lane):
             check_docs(decision["base"], pages)
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print(f"mode={mode}", file=output)
+            if mode == "full" or "tests/single_data/test_etf_disclosure_intake.py" in decision["selected"]:
+                print("pdf=true", file=output)
             if mode == "quick" and any("/skills/" in p for p in decision["changes"]):
                 print("skills=true", file=output)
         print(json.dumps(decision, sort_keys=True))
