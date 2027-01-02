@@ -1,7 +1,11 @@
 # ADR conflict index / 冲突索引
 
+[ADR 0007](0007-v3-unified-strategy.md) defines the accepted v3 strategy
+contract for Step 1 synthetic testing. It supersedes the asset split in
+0004 for v3 only. The installed workflows and release gates stay in force.
+
 See [scope and transition](../architecture/v2-overview.md#scope-and-transition)
-for the current package. This index describes earlier releases. A fixed 70/30 cut
+for the current package. The table below covers earlier releases. A fixed 70/30 cut
 applies to the cycles that require it. Personal ETF research can select its
 boundary. Earlier decisions retain their original scope.
 

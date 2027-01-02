@@ -15,6 +15,13 @@ and [workspace guide](docs/workspace-setup.md) for scope and examples.
 | Intent | A strategy's requested target. Engine applies execution rules and records fills separately. |
 | Account | Cash, positions and obligations carried between sessions. Recovery preserves completed events and outstanding claims. |
 
+## [V3 contract](docs/adr/0007-v3-unified-strategy.md)
+
+- **Active batch** groups unfinished legs of one accepted target across openings.
+  A replacement ends that batch. A day without a scheduled decision preserves it.
+- **Decision head** identifies the latest decision record for an account.
+  The next opening checks it alongside the immutable economic close.
+
 ## Earlier releases
 
 Consult the [original glossary](https://github.com/ZombieIce/PrajnaTrade/blob/86de436d340a5fa01d1a86ab5e7bce239a87b88c/GLOSSARY.md) for V1 and V2 terms,

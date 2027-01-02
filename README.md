@@ -6,6 +6,8 @@ PrajnaTrade runs local stock and ETF research. Compare factors, simulate a strat
 
 Since [#478](https://github.com/ZombieIce/PrajnaTrade/pull/478), main ships one Python package, `prajna`, with one command, `prajna-discovery`. **Already using a previous release?** Keep its installation for historical reports, unsettled items and scheduled jobs. Merging code does not upgrade a workspace or transfer accounts.
 
+[ADR 0007](docs/adr/0007-v3-unified-strategy.md) covers future strategy contracts. The commands below remain current.
+
 ## Check the environment
 
 Use Python 3.12 and uv in a fresh, separate checkout to install the locked dependencies and check the command.

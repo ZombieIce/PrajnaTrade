@@ -6,6 +6,8 @@ PrajnaTrade 用于在本机研究股票和 ETF。你可以在已获准的历史�
 
 [#478](https://github.com/ZombieIce/PrajnaTrade/pull/478) 合入后，主线只交付 Python 包 `prajna`，命令为 `prajna-discovery`。**正在使用旧安装？** 继续用原环境查看历史报告、处理未结事项和运行定时任务。合入代码不会升级工作区，新包不直接接管旧账。
 
+[ADR 0007](docs/adr/0007-v3-unified-strategy.md) 记录 v3 策略设计。当前使用方式仍以下文为准。
+
 ## 先确认环境
 
 在独立的新检出目录中，用 Python 3.12 和 uv 安装锁定依赖并检查命令。

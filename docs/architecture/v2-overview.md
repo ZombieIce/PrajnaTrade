@@ -4,6 +4,10 @@ The single-package repository implements Data, Factor, Engine and App under [`pr
 
 ## Scope and transition
 
+- **v3 design.** [ADR 0007](../adr/0007-v3-unified-strategy.md) defines a
+  shared decision protocol for stocks, ETFs and mixed pools. Step 1 tests
+  the contract. The four-module implementation below remains current.
+
 - **Installed workflows.** Check the [capability guide](../CAPABILITIES.md) and
   the installed version. [#430](https://github.com/ZombieIce/PrajnaTrade/issues/430)
   covers maintenance and recovery of existing ETF storage only. Existing grants, fixed cycles, reports

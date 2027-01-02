@@ -6,6 +6,8 @@ Use this section for the `prajna` package shipped by [#478](https://github.com/Z
 For a pinned V2 installation, keep its original environment and use the
 [archived setup instructions](https://github.com/ZombieIce/PrajnaTrade/blob/86de436d340a5fa01d1a86ab5e7bce239a87b88c/docs/workspace-setup.md#v2-workspace-setup-172) only with that release.
 
+[ADR 0007](adr/0007-v3-unified-strategy.md) requires no workspace migration or new setup for Step 1.
+
 ## Before the first run
 
 1. Install in a separate checkout using the [quick start](../README.md#check-the-environment).
