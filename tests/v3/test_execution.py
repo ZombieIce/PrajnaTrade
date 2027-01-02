@@ -218,18 +218,21 @@ def test_last_close_signal_does_not_invent_a_next_open(tmp_path, tmp_path_factor
     assert final["target"] == {symbol: "1"}
 
 
-def test_same_day_sale_requires_the_instruments_own_sellability_rule():
-    # Two synthetic fills on the same date: the stock has a one-session lock,
-    # while the test ETF's agreed terms allow same-session sales.
-    stock, etf = "000001.XSHE", "511260.XSHG"
+def test_legacy_same_day_sale_locks_both_stock_and_etf_until_next_open():
+    # The current FIFO entry takes no instrument terms. Record only the observed
+    # lock. A dated T+0 override requires the D6 rule input and remains unverified.
+    symbols = ("000001.XSHE", "511260.XSHG")
     lots = {}
-    for symbol in (stock, etf):
+    for symbol in symbols:
         settle_lots(lots, OPEN, symbol, 100)
-    with pytest.raises(ValueError, match="sellable"):
-        settle_lots(lots, OPEN, stock, -100)
-    # The legacy reducer has no InstrumentSpec input and enforces T+1 for both symbols.
-    settle_lots(lots, OPEN, etf, -100)
-    assert lots == {stock: [[OPEN, 100]]}
+    before = deepcopy(lots)
+    for symbol in symbols:
+        with pytest.raises(ValueError, match="sellable"):
+            settle_lots(lots, OPEN, symbol, -100)
+        assert lots == before
+    for symbol in symbols:
+        settle_lots(lots, NEXT, symbol, -100)
+    assert lots == {}
 
 
 @pytest.mark.parametrize("invalid", ["none", "empty", "all-zero", "cash-sentinel", "outside", "nan", "allocation-error"])
