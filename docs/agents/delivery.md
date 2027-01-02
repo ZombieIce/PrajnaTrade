@@ -28,7 +28,7 @@ override generic templates**, including `implement-spec`, PR helpers and
 
 ## Execution ownership
 
-Follow [#350](https://github.com/ZombieIce/PrajnaTrade/issues/350#当前分工与防重复派工规则)
+Follow the current rules at the top of [#350](https://github.com/ZombieIce/PrajnaTrade/issues/350)
 even after closure. Determine ownership by the actual change.
 
 - **Project lead (总工)** maintains Specs, issues, project standards, task
@@ -42,7 +42,8 @@ even after closure. Determine ownership by the actual change.
   follows this path even if it also updates documentation. The lead sets
   scope and adjudicates engineering evidence without taking over implementation.
 - **User-designated specialists** can deliver independently within the
-  assigned scope. Check existing owners before starting and avoid duplicate work.
+  assigned scope. This includes a [direct Cloud assignment](../../AGENTS.md#start-or-resume-engineering).
+  Dot dispatch receipts apply only to work delegated through Dot.
 
 The user decides business changes, human acceptance, Ready, merge and release.
 An ownership change alone grants none of those permissions. Keep existing

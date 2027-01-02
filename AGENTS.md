@@ -4,7 +4,11 @@ Read the [current queue](https://github.com/ZombieIce/PrajnaTrade/issues/218)
 and the owning issue before claiming work. Follow the
 [Cloud and Mac handoff](docs/agents/issue-tracker.md) for ownership, test scope
 and what may leave the Mac. A clean Cloud checkout needs no private task sheet.
-Use a short branch targeting `main` for authorized changes.
+When the user directly assigns this Cloud session to implement an issue, it
+owns that scope and can develop and run synthetic tests without a local Dot
+acknowledgment. Check for overlapping work first. Open a Draft PR targeting
+`main` when the assignment covers repository writes. A status inquiry grants
+no such authority. Independent review, CI and release permissions still apply.
 
 ## Start with shipped capabilities
 
