@@ -1,17 +1,65 @@
-# Issue tracker: GitHub
+# Cloud and Mac handoff
 
-GitHub Issues are the source of truth for specs and tickets in this repository. Use the `gh` CLI for issue operations.
+## Pick up work from GitHub
 
-## Conventions
+Read [#218](https://github.com/ZombieIce/PrajnaTrade/issues/218) for order,
+[#414](https://github.com/ZombieIce/PrajnaTrade/issues/414) for business rules,
+[#350](https://github.com/ZombieIce/PrajnaTrade/issues/350) for delivery and
+the [capability guide](../CAPABILITIES.md) for shipped behavior. Check current
+main, the owning issue, dependencies and open PRs. Ask for a decision only
+where scope or authority remains unclear.
 
-- Create an issue with `gh issue create --title "..." --body "..."`.
-- Read an issue with `gh issue view <number> --json number,title,body,labels,comments`.
-- List issues with `gh issue list` and the appropriate `--state` and `--label` filters.
-- Apply or remove labels with `gh issue edit <number> --add-label "..."` or `--remove-label "..."`.
-- Use native issue dependency relationships when available; otherwise state blockers in the issue body.
+Use the owning issue body for current state. Before starting, check the owner,
+permitted actions and conflicting edits. Distinguish proposed work from an
+accepted assignment. Preserve history, acceptance criteria and native
+dependencies. A label, an old comment or a previous approval cannot assign
+the next task. Link a PR with `Refs`. Only create an issue for a distinct,
+authorized need. Do not mirror the queue in another tracker.
 
-## Pull requests as a triage surface
+## One handoff on the owning issue
 
-**PRs as a request surface: no.**
+Apply the [eight checks](delivery.md#assignment-checklist) at each assignment,
+handoff, resumption and acceptance. Reuse the same issue record and update
+only what changed.
 
-When an engineering skill says to publish to the issue tracker, create a GitHub issue. Infer the repository from `git remote -v`.
+- **Scope and owner** — user outcome, current owner and work location, exact
+  base, reusable evidence, affected files, permitted actions and stopping point.
+- **Result** — PR or commit, tested revision, checks and failures, timing where
+  relevant. Distinguish hosted checks, installed build, real acceptance and activation.
+- **Next** — remaining gap, responsible person, trigger and pass condition.
+  For **个人研究**, state any change in steps or waiting, ingestion versus run
+  work and what remains unverified.
+
+## Where to run
+
+**Cloud.** Use the selected PrajnaTrade checkout for public research, planning,
+code, documentation, reviews and synthetic tests. The project lead handles
+documentation and Dot coordinates product work under [delivery rules](delivery.md).
+Use the existing [delivery instructions](../../.agents/skills/prajna-deliver/SKILL.md)
+directly when automatic discovery is unavailable. Keep setup in the named
+environment. From the checkout, verify the base and run affected tests, for example:
+
+```sh
+git rev-parse HEAD
+git status --short
+.venv/bin/ruff check .
+.venv/bin/python -B -m pytest -q -n auto tests/single_engine/test_visibility.py
+```
+
+Use disposable synthetic stores. Match tests to the actual change. For documents
+check changed links and whitespace. [CI](ci.md) handles the applicable installation,
+ML4T and native macOS checks. A Linux run cannot certify native isolation.
+
+**Mac.** The existing operator handles authorized market intake, private strategies,
+real backtests, protected Validation, installation, rollback and live Shadow work.
+Keep private records, paths, credentials, strategies, positions and raw logs local.
+Never sync the parent research workspace. Return only a sanitized conclusion,
+tested revision, scope, discrepancy and next action. If the cloud cannot access a
+local input, continue with a synthetic case and leave the real check to its owner.
+Do not duplicate a collection or a schedule.
+
+**Release.** Verify the reviewed commit and CI against the actual target. Record
+the merged revision and regression separately. Ready, merge, release and activation
+each need explicit coverage in the user's authorization. A deployment decision
+does not follow from passing CI. Active research keeps its original entry points
+and rollback until an authorized change.
