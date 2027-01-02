@@ -28,7 +28,7 @@ override generic templates**, including `implement-spec`, PR helpers and
 
 ## Execution ownership
 
-Follow [#350](https://github.com/ZombieIce/PrajnaTrade/issues/350#当前分工与防重复派工规则)
+Follow the current rules at the top of [#350](https://github.com/ZombieIce/PrajnaTrade/issues/350)
 even after closure. Determine ownership by the actual change.
 
 - **Project lead (总工)** maintains Specs, issues, project standards, task
@@ -42,16 +42,17 @@ even after closure. Determine ownership by the actual change.
   follows this path even if it also updates documentation. The lead sets
   scope and adjudicates engineering evidence without taking over implementation.
 - **User-designated specialists** can deliver independently within the
-  assigned scope. Check existing owners before starting and avoid duplicate work.
+  assigned scope. This includes a [direct Cloud assignment](../../AGENTS.md#start-or-resume-engineering).
+  Dot dispatch receipts apply only to work delegated through Dot.
 
 The user decides business changes, human acceptance, Ready, merge and release.
 An ownership change alone grants none of those permissions. Keep existing
 review and CI requirements. Authors cannot supply their own independent review.
 
-- **Four-module development lead** owns App, Validation, Shadow, integration
-  and scheduling. Three parallel contributors handle Data, Factor and Engine.
-  [Current acceptance](review-acceptance.md#four-module-review) covers the
-  isolated candidate. Live accounts and schedules keep their existing owners.
+Follow the [Cloud and Mac handoff](issue-tracker.md). Dot coordinates App and
+integration. Record one writer per affected interface. The original operator
+retains live accounts and schedules. [Four-module review](review-acceptance.md#four-module-review)
+covers the isolated candidate.
 
 ## Assignment checklist
 
@@ -111,9 +112,9 @@ user steps, ingestion versus run work, checks performed and remaining gaps.
 Keep [#413](https://github.com/ZombieIce/PrajnaTrade/pull/413) closed for
 traceability. Use #393 and #394 for factor scope and #465 for the shipped work.
 
-Use only the temporary `refactor/minimal` branch for authorized rebuild PRs.
-Keep retired work and unrelated PRs out of the assignment. Do not infer any permission to download, retain, validate,
-trade or publish from the technical plan.
+The temporary rebuild ended with [#478](https://github.com/ZombieIce/PrajnaTrade/pull/478).
+Target `main` for regular PRs. Do not resume retired branches or unrelated drafts.
+The technical plan grants no permission to download, retain, validate, trade or publish.
 
 Use the current issue bodies. Earlier plans, comments, test names and archived
 checklists cannot assign work or confer authority. See the

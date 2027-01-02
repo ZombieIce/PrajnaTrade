@@ -4,7 +4,7 @@
 
 ## Before pushing
 
-Start a fresh feature checkout from the current target. Run the changed entry points and their consumers, the selector tests, `ruff check .` and `git diff --check`. Preserve main-only fixes and migrate useful affected assertions. A new head, base drift, or workflow change requires checking what actually ran. Do not push directly to either target.
+Start a fresh feature checkout from the current target. Run the changed entry points and their consumers, the selector tests, `ruff check .` and `git diff --check`. Preserve main-only fixes and migrate useful affected assertions. A new head, base drift, or workflow change requires checking what actually ran. Use a PR targeting `main`. The selector retains the historical `refactor/minimal` route for the completed rebuild (#478).
 
 ## PR checks
 
@@ -12,13 +12,12 @@ PR routing uses the target branch. Validate the expected base, head and ordered 
 
 | Event | Coverage |
 |---|---|
-| Manual full run, all-jobs rerun, or `ci:full` label | Full, including native macOS; this overrides Draft and short-branch routing. |
-| Ordinary PR or push targeting `refactor/minimal` | For mapped work only: Ruff and the four-module probes plus changed tests and affected consumers. Not a release gate. |
+| Manual full run, all-jobs rerun, or `ci:full` label | Full coverage including native macOS, overriding the default route. |
 | Verified docs-only edits | Check changed pages, whitespace, local links, incoming links to deleted pages and the affected Skill metadata. Scope by actual diff; mixed product changes are engineering. |
 | Other Draft | Reviewed feedback checks only. |
 | Ready product PR targeting `main`, or product push to `main` | Full gate on the actual merge or landed tree, independent of previous results. |
 
-Opening, synchronizing, reopening, marking Ready, labelling and retargeting can change the tested event and tree. Keep `ci:full` on this cross-module delivery. Verify the checks after Ready and after landing. Never manufacture a passing result by combining jobs from different attempts, by changing protections, or by treating cancellation as success.
+Opening, synchronizing, reopening, marking Ready, labelling and retargeting can change the tested event and tree. Use `ci:full` when a full run is required on a Draft. Verify the checks after Ready and after landing. Never manufacture a passing result by combining jobs from different attempts, by changing protections, or by treating cancellation as success.
 
 ## Full coverage and cancellation
 
