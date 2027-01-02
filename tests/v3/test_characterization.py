@@ -1,12 +1,22 @@
 """P0. Freeze v2 economics before assessing ADR 0007 on the same base."""
 import json
 import sys
+from datetime import date, datetime
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
-from test_rebuild_stock_window import control, sample as sample
+from rebuild_fixture import STOCK_ACCOUNT
+from single_data.test_single_stock_cash import FACT
+from test_rebuild_stock_window import control
+from test_rebuild_stock_window import sample as sample
 
 from prajna import app, engine, stock_window
 from prajna.contracts import TargetAllocationIntent
+from prajna.contracts.schema import canonical_json
+from prajna.data.daily_lake import DailyLake, Shard
+from prajna.data.daily_parquet import SCHEMA, file_digest
+from prajna.data.stock_terms import publish
 from prajna.decision import decide, settled
 from prajna.market.pit import observed_signal_clock, observed_signal_cutoff
 from prajna.portfolio import Portfolio
@@ -127,3 +137,58 @@ def test_legacy_half_weight_is_fraction_of_equity_and_budget_selects_fee_cap(bud
     state = engine.step(state, "2025-01-06", "open", {"A": 10})
     assert state["positions"] == {"A": quantity}
     assert state.get("remaining", {}) == remaining
+
+
+TRACE_DAYS = ["2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07", "2025-01-08", "2025-01-09"]
+STOCK = "000001.XSHE"
+
+
+def named_run(root, work, days, *, late_price=False, late_event=False):
+    """Publish actual synthetic objects plus reviewed terms and run the named study."""
+    work.mkdir(mode=0o700)
+    lake = DailyLake.create(work / "PrajnaData", lambda *_: True)
+    dates = tuple(map(date.fromisoformat, days))
+    stamp = datetime.fromisoformat(max(TRACE_DAYS[-1], days[-1]) + "T16:00:00+08:00")
+    rows = []
+    for i, day in enumerate(dates):
+        close = 100000 + i * 10
+        if late_price and str(day) > TRACE_DAYS[3]:
+            close -= 200
+        rows.append(dict(symbol=STOCK, session=day, open_e4=100000, close_e4=close,
+                         high_e4=max(close, 100000), low_e4=min(close, 100000),
+                         volume=100, amount_e4=10000000))
+    path = work / "synthetic.parquet"
+    pq.write_table(pa.Table.from_pylist(rows, schema=SCHEMA), path, row_group_size=1,
+                   compression="NONE", write_statistics=False)
+    source = "quark-stock-1d"
+    part = Shard(source, "sample", STOCK, dates, path.stat().st_size, file_digest(path),
+                 stamp, stamp, stamp, file_digest(path))
+    lake.publish(part, path)
+    facts = []
+    if late_event:
+        facts.append(dict(FACT, symbol=STOCK, date=TRACE_DAYS[4], available_at=TRACE_DAYS[4] + "T12:00:00+08:00",
+                          collected_at=stamp.isoformat(), record_date=TRACE_DAYS[4], ex_date=TRACE_DAYS[5],
+                          pay_date=TRACE_DAYS[5], payment_phase="open"))
+    with lake.writer():
+        terms = publish(lake, [STOCK], dates, {STOCK: "b"*64}, facts, lake.scope,
+                        limits={(STOCK, d): (9, 11) for d in dates}, evidence="e"*64)
+    control(work, name="three", data_kind="synthetic", scope="development", active=True,
+            approved=stamp.isoformat(), expires=None, symbols=[STOCK], source=source,
+            fields=["open_e4", "close_e4", "volume"], warmup=days[:1], development=days[1:],
+            sources={"2025": dict(origin=part.origin, received=stamp.isoformat(), approved=stamp.isoformat())},
+            objects=[part.sha256], snapshot=terms["snapshot"], stock_terms=terms["id"], evidence="e"*64,
+            study=dict(period=1, pricing="standard", time_basis="historical_replay", account=STOCK_ACCOUNT))
+    report = app.execute(root, "three", workspace=work)
+    return report, (part.sha256, terms["id"])
+
+
+def normalized_days(result, through):
+    """Keep all economic books, decision outputs and receipts. Omit only envelope identity."""
+    grouped = {}
+    for row in result["rows"]:
+        if row["day"] > through:
+            continue
+        # The named stock path stores receipts (fills/orders) inside each economic book.
+        assert {"day", "phase", "scores", "target", "state", "benchmark"} <= row.keys()
+        grouped.setdefault(row["day"], []).append(row)
+    return {day: canonical_json(phases).encode() for day, phases in grouped.items()}

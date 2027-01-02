@@ -7,7 +7,8 @@ from copy import deepcopy
 from decimal import Decimal as D
 
 import pytest
-from test_rebuild_stock_window import control, sample as sample
+from test_rebuild_stock_window import control
+from test_rebuild_stock_window import sample as sample
 
 from prajna import app, contracts
 from prajna.engine import initial, step
@@ -215,3 +216,40 @@ def test_last_close_signal_does_not_invent_a_next_open(tmp_path, tmp_path_factor
     assert (final["day"], final["phase"], final["state"]["fills"]) == (sample["development"][-1], "close", [])
     assert final["scores"] == {symbol: pytest.approx(100006 / 100003 - 1)}
     assert final["target"] == {symbol: "1"}
+
+
+def test_same_day_sale_requires_the_instruments_own_sellability_rule():
+    # Two synthetic fills on the same date: the stock has a one-session lock,
+    # while the test ETF's agreed terms allow same-session sales.
+    stock, etf = "000001.XSHE", "511260.XSHG"
+    lots = {}
+    for symbol in (stock, etf):
+        settle_lots(lots, OPEN, symbol, 100)
+    with pytest.raises(ValueError, match="sellable"):
+        settle_lots(lots, OPEN, stock, -100)
+    # The legacy reducer has no InstrumentSpec input and enforces T+1 for both symbols.
+    settle_lots(lots, OPEN, etf, -100)
+    assert lots == {stock: [[OPEN, 100]]}
+
+
+@pytest.mark.parametrize("invalid", ["none", "empty", "all-zero", "cash-sentinel", "outside", "nan", "allocation-error"])
+def test_invalid_callback_cannot_be_recorded_as_hold_or_liquidation(invalid):
+    from test_rebuild_portfolio import DAYS, panel
+
+    from prajna.decision import decide
+    from prajna.market.pit import observed_signal_clock, observed_signal_cutoff
+
+    def callback(context, state, *, history):
+        if invalid == "none":
+            return None, state
+        if invalid == "allocation-error":
+            return contracts.TargetAllocationIntent(), {"allocation_error": "insufficient_history"}
+        weights = {"empty": {}, "all-zero": {"A": 0}, "cash-sentinel": {"CASH": 1},
+                   "outside": {"outside": 1}, "nan": {"A": float("nan")}}
+        return contracts.TargetAllocationIntent(weights=weights[invalid]), state
+
+    book = step(initial(lot=100), DAYS[1], "close", {})
+    unchanged = deepcopy(book)
+    with pytest.raises(ValueError):
+        decide(panel(), 0, observed_signal_cutoff(DAYS[1], observed_signal_clock()), 1, book, callback)
+    assert book == unchanged

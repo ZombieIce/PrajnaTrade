@@ -4,80 +4,25 @@ from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
 
-import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 from rebuild_fixture import STOCK_ACCOUNT
 from single_data.test_single_daily_lake import sample as daily_shard
-from single_data.test_single_stock_cash import FACT
 from single_data.test_single_tdx_daily import A, B, build_tdx_zip, packet
-from test_rebuild_stock_window import control
+from test_characterization import TRACE_DAYS, named_run, normalized_days
 
 from prajna import app
 from prajna.clock import cutoff
 from prajna.contracts.schema import canonical_json
-from prajna.data.daily_lake import DailyLake, Shard
-from prajna.data.daily_parquet import SCHEMA, file_digest
+from prajna.data.daily_lake import DailyLake
+from prajna.data.daily_parquet import file_digest
 from prajna.data.etf_events import validated_events
 from prajna.data.market_daily import Listing, trading_days
-from prajna.data.stock_terms import publish
 from prajna.engine import initial, step
 from prajna.portfolio import Portfolio
 
-DAYS = ["2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07", "2025-01-08", "2025-01-09"]
+DAYS = TRACE_DAYS
 STOCK = "000001.XSHE"
 T = DAYS[3]
-
-
-def named_run(root, work, days, *, late_price=False, late_event=False):
-    """Publish actual synthetic objects plus reviewed terms and run the named study."""
-    work.mkdir(mode=0o700)
-    lake = DailyLake.create(work / "PrajnaData", lambda *_: True)
-    dates = tuple(map(date.fromisoformat, days))
-    stamp = datetime.fromisoformat(max(DAYS[-1], days[-1]) + "T16:00:00+08:00")
-    rows = []
-    for i, day in enumerate(dates):
-        close = 100000 + i * 10
-        if late_price and str(day) > T:
-            close -= 200
-        rows.append(dict(symbol=STOCK, session=day, open_e4=100000, close_e4=close,
-                         high_e4=max(close, 100000), low_e4=min(close, 100000),
-                         volume=100, amount_e4=10000000))
-    path = work / "synthetic.parquet"
-    pq.write_table(pa.Table.from_pylist(rows, schema=SCHEMA), path, row_group_size=1,
-                   compression="NONE", write_statistics=False)
-    source = "quark-stock-1d"
-    part = Shard(source, "sample", STOCK, dates, path.stat().st_size, file_digest(path),
-                 stamp, stamp, stamp, file_digest(path))
-    lake.publish(part, path)
-    facts = []
-    if late_event:
-        facts.append(dict(FACT, symbol=STOCK, date=DAYS[4], available_at=DAYS[4] + "T12:00:00+08:00",
-                          collected_at=stamp.isoformat(), record_date=DAYS[4], ex_date=DAYS[5],
-                          pay_date=DAYS[5], payment_phase="open"))
-    with lake.writer():
-        terms = publish(lake, [STOCK], dates, {STOCK: "b"*64}, facts, lake.scope,
-                        limits={(STOCK, d): (9, 11) for d in dates}, evidence="e"*64)
-    control(work, name="three", data_kind="synthetic", scope="development", active=True,
-            approved=stamp.isoformat(), expires=None, symbols=[STOCK], source=source,
-            fields=["open_e4", "close_e4", "volume"], warmup=days[:1], development=days[1:],
-            sources={"2025": dict(origin=part.origin, received=stamp.isoformat(), approved=stamp.isoformat())},
-            objects=[part.sha256], snapshot=terms["snapshot"], stock_terms=terms["id"], evidence="e"*64,
-            study=dict(period=1, pricing="standard", time_basis="historical_replay", account=STOCK_ACCOUNT))
-    report = app.execute(root, "three", workspace=work)
-    return report, (part.sha256, terms["id"])
-
-
-def normalized_days(result, through):
-    """Keep all economic books, decision outputs and receipts. Omit only envelope identity."""
-    grouped = {}
-    for row in result["rows"]:
-        if row["day"] > through:
-            continue
-        # The named stock path stores receipts (fills/orders) inside each economic book.
-        assert {"day", "phase", "scores", "target", "state", "benchmark"} <= row.keys()
-        grouped.setdefault(row["day"], []).append(row)
-    return {day: canonical_json(phases).encode() for day, phases in grouped.items()}
 
 
 @pytest.fixture(scope="module")
@@ -239,8 +184,9 @@ def test_late_revision_changes_subsequent_view_only(tmp_path):
         110000, 105000]
 
 
-def test_daily_prefix_with_changed_suffix_market_membership(tmp_path, monkeypatch, tmp_path_factory):
-    """Perturb a dated market packet, leaving the named B-only research scope fixed."""
+@pytest.mark.parametrize("admitted", [[B], sorted([A, B])], ids=["unchanged-subset", "new-admitted-member"])
+def test_daily_prefix_with_changed_suffix_market_membership(tmp_path, monkeypatch, tmp_path_factory, admitted):
+    """Change a dated synthetic membership packet; both studies keep the same signed admission."""
     monkeypatch.setenv("PRAJNA_DATA_DIR", str(tmp_path_factory.mktemp("owner")))
 
     def run(work, add_member):
@@ -249,8 +195,10 @@ def test_daily_prefix_with_changed_suffix_market_membership(tmp_path, monkeypatc
             directory.mkdir(mode=0o700)
         deliveries = []
         for i, day in enumerate(DAYS):
-            present = add_member and day > T
+            present = (add_member and day > T) or (len(admitted) > 1 and day == DAYS[-1])
             rows = packet(price=9 + i / 4)
+            if present:
+                next(r for r in rows["sh"] if r["code"] == A[:6])["close"] = 10.9
             if not present:
                 rows["sh"] = [r for r in rows["sh"] if r["code"] != A[:6]]
             path = inbox / (day + ".zip")
@@ -260,7 +208,7 @@ def test_daily_prefix_with_changed_suffix_market_membership(tmp_path, monkeypatc
                 DAYS[i-1] if i else "2024-12-31"), sha256=file_digest(path), stocks=[A, B] if present else [B],
                 evidence="e"*64, received=stamp, approved=stamp))
         plan = dict(active=True, name="three", etf=False, universe=[A, B], deliveries=deliveries, admission=dict(
-            symbols=[B], data_kind="synthetic", study=dict(account=STOCK_ACCOUNT, period=1, pricing="raw",
+            symbols=admitted, data_kind="synthetic", study=dict(account=STOCK_ACCOUNT, period=1, pricing="raw",
                                                           time_basis="point_in_time"),
             approved=stamp, warmup=DAYS[:1], development=DAYS[1:]))
         path = inbox / "three.json"
@@ -277,3 +225,6 @@ def test_daily_prefix_with_changed_suffix_market_membership(tmp_path, monkeypatc
     assert list(original_days) == list(revised_days) == DAYS[1:4]
     for day in original_days:
         assert revised_days[day] == original_days[day], day
+
+    if len(admitted) > 1:
+        assert normalized_days(original, DAYS[-1]) != normalized_days(changed, DAYS[-1])

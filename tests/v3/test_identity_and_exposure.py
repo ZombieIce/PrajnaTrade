@@ -7,7 +7,8 @@ from datetime import date, timedelta
 import pytest
 from rebuild_fixture import STOCK_ACCOUNT
 from test_rebuild_etf_window import typed_window
-from test_rebuild_stock_window import control, sample as sample
+from test_rebuild_stock_window import control
+from test_rebuild_stock_window import sample as sample
 
 from prajna import app, etf_window
 from prajna.contracts import MonthlyEqualWeightBenchmark
@@ -58,7 +59,7 @@ def test_exposure_durable_after_account_transaction_failure_and_new_workspace(tm
 
 
 @pytest.mark.parametrize("prior,validation,expected", [
-    pytest.param(grant(DAYS[:70]), grant(DAYS[50:], period=20), "unverified", id="pure-precut-warmup"),
+    pytest.param(grant(DAYS[:70]), grant(DAYS[50:], period=20), "revalidation", id="no-frozen-proof"),
     pytest.param(grant([DAYS[70]]), grant(DAYS[70:]), "revalidation", id="day-71"),
     pytest.param(grant([DAYS[70]], (A, B)), grant(DAYS[70:], (B,)), "revalidation", id="shared-member"),
     pytest.param(grant([DAYS[70]]), grant(DAYS[70:], version=2), "revalidation", id="revised-snapshot"),
@@ -69,6 +70,27 @@ def test_owner_reads_intersect_on_fields_symbols_and_dates(tmp_path, prior, vali
     assert reserve(tmp_path, "holdout", "validation", validation) == expected
     with closing(app._open(tmp_path)) as db:
         assert app._registered(db, "validation", validation["symbols"][0], validation["calendar"][0], ["close_e4"])
+
+
+def test_owner_can_verify_the_pure_warmup_against_the_frozen_cut(tmp_path):
+    # The owner freezes a fixed, non-fitting momentum recipe and its complete development calendar.
+    # Validation uses the final 20 preceding closes, then scores and can trade only on days 71–100.
+    common = dict(kind="synthetic", expires="2099-01-01T00:00:00+00:00", strategy="momentum",
+                  origin=digest(["invented daily", DAYS]), modes=["discovery", "validation"])
+    development = dict(grant(DAYS[:70], period=20), **common)
+    validation = dict(grant(DAYS[50:], period=20), **common)
+    app.provision(tmp_path, "development", development)
+    app.provision(tmp_path, "holdout", validation)
+    with closing(app._open(tmp_path)) as db:
+        saved_dev = app._grant(db, "development", "discovery")
+        saved_validation = app._grant(db, "holdout", "validation")
+        score_days = saved_validation["calendar"][saved_validation["period"]:]
+        assert score_days == DAYS[70:] and saved_dev["calendar"][-1] < score_days[0]
+        assert {day for _, day, mask in app._scope(saved_validation) if mask == 2} == set(DAYS[50:70])
+        assert saved_dev["strategy"] == saved_validation["strategy"] == "momentum"
+        assert db.execute("SELECT COUNT(*) FROM main.phases").fetchone() == (0,)
+    reserve(tmp_path, "development", "discovery", saved_dev)
+    assert reserve(tmp_path, "holdout", "validation", saved_validation) == "unverified"
 
 
 @pytest.mark.parametrize("sample", ["decision"], indirect=True)
@@ -194,7 +216,8 @@ def test_comparison_cold_read_needs_no_build_or_market(tmp_path_factory, tmp_pat
 
 
 def test_changed_snapshot_or_length_recomputes_from_day_one_and_has_separate_identity(tmp_path, monkeypatch):
-    from test_visibility import DAYS as SESSIONS, named_run
+    from test_characterization import TRACE_DAYS as SESSIONS
+    from test_characterization import named_run
 
     starts = []
     books = app.books
@@ -218,7 +241,7 @@ def test_changed_snapshot_or_length_recomputes_from_day_one_and_has_separate_ide
 
 
 def test_ten_daily_ledgers_survive_restart_after_fifth_close(tmp_path, monkeypatch):
-    from test_visibility import named_run, normalized_days
+    from test_characterization import named_run, normalized_days
 
     # This is an admitted synthetic v2 stock study. Re-enter through App with new SQLite connections.
     days = [str(d) for i in range(17) if (d := date(2025, 1, 2) + timedelta(days=i)).weekday() < 5][:11]
@@ -278,15 +301,14 @@ def test_registry_delivers_detached_causal_inputs_and_refuses_future(named_etf):
 @pytest.mark.parametrize("seq", [1, 3], ids=["duplicate", "gap"])
 def test_out_of_sequence_worker_frame_terminates_batch(named_etf, seq):
     from prajna.contracts import DecisionContext
-    from prajna.registry.runner import _replay_context
+    from prajna.registry.runner import inject_history
 
     workspace, window = named_etf
     package, params, _ = frozen_package(workspace, window["symbols"], "allocation")
     context = DecisionContext(signal_date=DAYS[1], cash=100, equity=100, shares={}, month_session=1,
                               week_start=True, rebalance_anchor_date=None, previous_order_attempted=None,
                               last_filled_target=None, last_monthly_filled_target=None, prior_close_weights=None)
-    frame = _replay_context(package, context, {"bars": [{"session": DAYS[0], "rows": []}]},
-                            observed_sparse_bars=False)
+    frame = inject_history(package, context, {"bars": [{"session": DAYS[0], "rows": []}]}).to_json()
     runner = RestrictedRunner()
     with runner._replay_channel(package, {"parameters": params}) as channel:
         assert channel.exchange({"operation": "load"})["status"] == "ok"
@@ -313,3 +335,56 @@ def test_default_and_explicit_default_share_spec_and_exposure(tmp_path, named_et
     with closing(sqlite3.connect(app._owner(root))) as owner:
         assert owner.execute("SELECT * FROM usage ORDER BY mode,symbol,day").fetchall() == usage
     assert default.get("spec_id") and default["spec_id"] == explicit["spec_id"] != changed["spec_id"]
+
+
+@pytest.mark.isolation
+def test_top_three_and_five_reuse_fixed_scores_but_open_distinct_accounts(tmp_path, monkeypatch):
+    import test_rebuild_basic438 as fixture
+
+    from prajna import factor
+    from prajna.features import definition
+
+    workspace, root = tmp_path / "prices", tmp_path / "accounts"
+    symbols = ["510300", "510500", "511260", "512100", "513300", "518880"]
+    calendar = [str(d) for i in range(35) if (d := date(2024, 3, 1) + timedelta(days=i)).weekday() < 5][:23]
+    encode = fixture.encode
+
+    def timely(row):
+        stamp = row["session"] + "T15:01:00+08:00"
+        return encode(dict(row, system=dict(received_at=stamp, queryable_observed_by=stamp)))
+
+    monkeypatch.setattr(fixture, "encode", timely)
+    recipe = """from prajna.contracts import TargetAllocationIntent
+def decide(context, state, params):
+    scores = context.calendar_cursors['observed_inputs']['factor']['values']
+    selected = sorted(scores, key=lambda s: (-scores[s], s))[:params['top']]
+    return TargetAllocationIntent(weights={s: 1 / len(selected) for s in selected}), state
+"""
+    fixture.prepare(workspace, symbols, calendar, recipe, params={"top": dict(type="integer", enum=[3, 5])})
+    manifest = workspace / "PrajnaStrategies/basic/manifest.yaml"
+    manifest.write_text(json.dumps(dict(json.loads(manifest.read_text()), warmup_sessions=20,
+                                        history_requirements={"bars": 20})))
+    control_file = workspace / ".prajna/price-windows/basic_window.json"
+    window = json.loads(control_file.read_text())
+    spec = definition("momentum", 20, etf=True)
+    window.update(warmup=calendar[:20], development=calendar[20:],
+                  study=dict(window["study"], factor=spec, factor_id=digest(spec)))
+    control_file.write_text(json.dumps(window))
+    computed = []
+    score = factor.fixed_scores
+
+    def count(definition, sessions, panels):
+        computed.append((sessions[-1], tuple(sorted(panels))))
+        return score(definition, sessions, panels)
+
+    monkeypatch.setattr(factor, "fixed_scores", count)
+    def run(top):
+        return app.execute(root, "basic_window", etf_workspace=workspace, parameters={"top": top},
+                           strategy="basic", factor_id=digest(spec))
+
+    three = run(3)
+    first = tuple(computed)
+    assert first and sorted(three["rows"][2]["state"]["positions"]) == symbols[:3]
+    five = run(5)
+    assert sorted(five["rows"][2]["state"]["positions"]) == symbols[:5]
+    assert three["head"] != five["head"] and tuple(computed) == first

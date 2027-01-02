@@ -37,13 +37,19 @@ def _show(root):
     return app.execute(root, "track", mode="shadow", show=True)
 
 
-def _has_status(value, status):
-    """Allow the public decision receipt in the row or alongside the economic rows."""
-    if isinstance(value, dict):
-        return any(_has_status(item, status) for item in value.values())
-    if isinstance(value, list):
-        return any(_has_status(item, status) for item in value)
-    return value == status
+def _decision_status(report, day):
+    close = next(row for row in report["rows"] if (row["day"], row["phase"]) == (day, "close"))
+    decision = close.get("decision") or {}
+    return decision.get("status")
+
+
+def _close_record(root, day):
+    """Read the committed economic phase, independently of the current run tip."""
+    with closing(app._open(root)) as db:
+        return db.execute(
+            "SELECT body,head FROM main.phases WHERE name='track' AND mode='shadow' "
+            "AND json_extract(body,'$.day')=? AND json_extract(body,'$.phase')='close'", (day,)
+        ).fetchone()
 
 
 def test_late_first_settlement_has_terminal_receipt_and_can_advance(tmp_path, shadow, monkeypatch):
@@ -56,7 +62,7 @@ def test_late_first_settlement_has_terminal_receipt_and_can_advance(tmp_path, sh
     opened = _phase(tmp_path, days[1], "open")
     assert opened["rows"][0]["state"]["fills"] == []
     assert closed["rows"][0]["state"]["nav"] == opened["rows"][0]["state"]["nav"]
-    assert _has_status(closed, "skipped_late"), "Missing terminal late decision evidence"
+    assert _decision_status(closed, days[0]) == "skipped_late", "Missing terminal late decision evidence"
 
 
 class InterruptedDecision(BaseException):
@@ -96,8 +102,7 @@ def test_ontime_unresolved_close_blocks_next_open_after_midnight(tmp_path, shado
     assert before["rows"][-1]["phase"] == after["rows"][-1]["phase"] == "close"
     assert before["rows"][-1]["state"]["nav"] == after["rows"][-1]["state"]["nav"]
     status = "failed" if error is RuntimeError else "pending"
-    assert _has_status(before, status) and _has_status(after, status)
-    assert not _has_status(after, "skipped_late")
+    assert _decision_status(before, days[0]) == _decision_status(after, days[0]) == status
 
 
 def test_ontime_retry_uses_first_close_without_another_economic_read(tmp_path, shadow, monkeypatch):
@@ -113,6 +118,40 @@ def test_ontime_retry_uses_first_close_without_another_economic_read(tmp_path, s
         _phase(tmp_path, days[0], "close")
     assert frozen["rows"][-1]["phase"] == "close"
     assert _show(tmp_path)["rows"][-1]["state"] == frozen["rows"][-1]["state"]
+
+
+def test_retry_keeps_first_close_body_and_head_after_strategy_failure(tmp_path, shadow, monkeypatch):
+    days, clock = shadow
+    _phase(tmp_path, days[0], "open")
+    monkeypatch.setattr(worker, "decide", _interrupt(RuntimeError))
+    with pytest.raises(RuntimeError, match="Synthetic interruption"):
+        _phase(tmp_path, days[0], "close")
+    first = _close_record(tmp_path, days[0])
+    clock[0] = datetime.fromisoformat(days[0] + "T23:59:59+08:00")
+    with pytest.raises(RuntimeError, match="Synthetic interruption"):
+        _phase(tmp_path, days[0], "close")
+    assert first is not None, "On-time decision failure left no persisted CLOSE body or economic head"
+    assert _close_record(tmp_path, days[0]) == first
+
+
+def test_ordinary_advance_cannot_substitute_for_audited_manual_expiry(tmp_path, shadow, monkeypatch):
+    """D5 negative control. The ADR names the terminal outcome, not an operator command."""
+    days, clock = shadow
+    _phase(tmp_path, days[0], "open")
+    with monkeypatch.context() as fault:
+        fault.setattr(worker, "decide", _interrupt(RuntimeError))
+        with pytest.raises(RuntimeError, match="Synthetic interruption"):
+            _phase(tmp_path, days[0], "close")
+    clock[0] = datetime.fromisoformat(days[1] + "T15:31:00+08:00")
+    try:
+        app.after_close(tmp_path, ["track"], days[0])
+        advance(tmp_path, ["track"], days[1], "open")
+    except (PermissionError, ValueError, RuntimeError):
+        pass
+    report = _show(tmp_path)
+    # No explicit operator disposition was supplied. No ordinary retry may release the account.
+    assert all(row["day"] == days[0] for row in report["rows"]), "OPEN released without explicit expiry"
+    assert _decision_status(report, days[0]) == "failed"
 
 
 def test_one_sided_close_and_dashboard_cannot_advance_the_pair(tmp_path, shadow):
@@ -228,3 +267,14 @@ def test_reference_completes_missing_side_without_replaying_tracking_close(tmp_p
     next_open = advance(tmp_path, names, days[1], "open", paired=True)
     assert next_open["track"]["rows"][0]["state"]["fills"] == []
     assert next_open["demo"]["rows"][0]["state"]["fills"]
+
+
+def test_fill_reducer_entry_for_same_key_replay_and_conflict_rollback():
+    """Entry discovery only. No signature or storage layout for apply_fills is specified."""
+    from prajna import execution
+
+    entries = [getattr(module, "apply_fills", None) for module in (engine, execution)]
+    assert any(callable(entry) for entry in entries), (
+        "No apply_fills entry in Engine or execution for a duplicate receipt and a conflicting payload; "
+        "no transaction was exercised"
+    )

@@ -8,7 +8,8 @@ import pyarrow.parquet as pq
 import pytest
 from rebuild_fixture import STOCK_ACCOUNT
 from test_rebuild_basic438 import prepare
-from test_rebuild_stock_window import control, sample as sample
+from test_rebuild_stock_window import control
+from test_rebuild_stock_window import sample as sample
 
 from prajna import app, engine
 from prajna.data.daily_lake import DailyLake, Shard
@@ -216,17 +217,42 @@ def test_named_etf_package_runs_and_rereads(packages, name, top, expected, tmp_p
     assert sorted(result["rows"][2]["state"]["positions"]) == list(expected)
 
 
-@pytest.mark.parametrize("pool", [STOCK, MIXED], ids=["stock", "mixed"])
+def declare_pool(package_root, prototype, requirements, benchmark):
+    """Use the same synthetic source bytes, with grants matching the requested members."""
+    from prajna.registry.packages import load_package
+
+    path = package_root / "basic"
+    path.mkdir(parents=True)
+    manifest = json.loads((prototype / "manifest.yaml").read_text())
+    template, = manifest["data_requirements"]
+    manifest.update(market=requirements[0][0], benchmark=benchmark, data_requirements=[
+        dict(template, market=market, universe=list(symbols)) for market, symbols in requirements])
+    (path / "manifest.yaml").write_text(json.dumps(manifest))
+    (path / "decision.py").write_bytes((prototype / "decision.py").read_bytes())
+    return load_package(path)
+
+
 @pytest.mark.parametrize("top", [3, 5])
-def test_same_named_package_on_stock_and_mixed_pools(packages, stock_market, pool, top, tmp_path, tmp_path_factory, monkeypatch):
+def test_same_recipe_on_admitted_stock_pool(packages, stock_market, top, tmp_path, tmp_path_factory, monkeypatch):
     isolate_owner(tmp_path_factory, monkeypatch)
-    # Use the same named package, 20-day window and effective params. Current v2
-    # rejects a parameterized stock run and the two-workspace mixed route before
-    # reading a named stock declaration. Deeper cross-pool execution remains unverified.
-    monkeypatch.setenv("PRAJNA_STRATEGIES_DIR", str(packages / "PrajnaStrategies"))
-    options = dict(workspace=stock_market, strategy="basic", symbols=list(pool), period=20,
-                   parameters={"top": top})
-    if pool == MIXED:
-        options["etf_workspace"] = packages
-    result = app.execute(tmp_path / f"top-{top}", "basic_window", **options)
-    assert set(result["rows"][1]["target"]) == set(sorted(pool)[:top])
+    package_root = tmp_path / "packages"
+    loaded = declare_pool(package_root, packages / "PrajnaStrategies/basic",
+                          [("cn_a_share_main_board", STOCK)], STOCK[0])
+    assert set(loaded.manifest.data_requirements[0].universe) == set(STOCK)
+    monkeypatch.setenv("PRAJNA_STRATEGIES_DIR", str(package_root))
+    result = app.execute(tmp_path / "report", "basic_window", workspace=stock_market,
+                         strategy="basic", symbols=list(STOCK), period=20, parameters={"top": top})
+    assert set(result["rows"][1]["target"]) == set(sorted(STOCK)[:top])
+
+
+@pytest.mark.parametrize("top", [3, 5])
+def test_mixed_recipe_admission_preserves_both_market_requirements(packages, stock_market, top, tmp_path):
+    # Both synthetic windows exist and grant the selected symbols. Admission of the same source
+    # is the first missing boundary. A subsequent mixed run needs a unified named-window entry.
+    stock = json.loads((stock_market / ".prajna/stock-windows/basic_window.json").read_text())
+    etf = json.loads((packages / ".prajna/price-windows/basic_window.json").read_text())
+    assert set(STOCK[:3]) <= set(stock["symbols"]) and set(ETF[:3]) <= set(etf["symbols"])
+    loaded = declare_pool(tmp_path / "packages", packages / "PrajnaStrategies/basic",
+                          [("cn_a_share_main_board", STOCK[:3]), ("cn_etf", ETF[:3])], STOCK[0])
+    assert {s for req in loaded.manifest.data_requirements for s in req.universe} == set(MIXED)
+    assert loaded.normalized_parameters({"top": top})["top"] == top
