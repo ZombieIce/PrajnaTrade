@@ -23,6 +23,8 @@
 
 **个人研究**　数据在入库时清洗、核对和版本化。覆盖内按名运行，换窗、缩池和改参复用已有数据。计算只读所需范围和预热，仍核当前权限、版本、时点与留出边界。历史股票研究单次命令复用只读条款目录，按日重核；年度同版缺片按标的限读合并原件读取，覆盖后不复读。受信记录与账户独立，恢复账户不能重置用样。数据湖备份不含账户和受信记录。活跃 WAL 库用 SQLite 在线备份，勿单拷主文件。详见[工作区准备](workspace-setup.md#single-package-workspace)。
 
+[#488 的合成契约测试](https://github.com/ZombieIce/PrajnaTrade/issues/488)固定了股票与 ETF 旧入口的逐日行为。统一策略、混合池与账户恢复的验收范围见[固定版 ADR 0007](https://github.com/ZombieIce/PrajnaTrade/blob/d617bd16f4226581648fe42c4f1fd54b72aadfca/docs/adr/0007-v3-unified-strategy.md)。个人研究仍使用现有具名命令。
+
 ## 历史安装与证据
 
 旧安装继续用匹配版本的程序和资料恢复。查阅[旧包源码](https://github.com/ZombieIce/PrajnaTrade/tree/e2f75325c45cf3e5c5ea6e487fe802cdcffbe344)、[旧版安装](https://github.com/ZombieIce/PrajnaTrade/blob/86de436d340a5fa01d1a86ab5e7bce239a87b88c/docs/workspace-setup.md#v2-workspace-setup-172)、[旧契约](https://github.com/ZombieIce/PrajnaTrade/tree/86de436d340a5fa01d1a86ab5e7bce239a87b88c/docs/contracts)、[旧技能](https://github.com/ZombieIce/PrajnaTrade/tree/86de436d340a5fa01d1a86ab5e7bce239a87b88c/.github/skills)前先核对实际版本。历史命令不适用于新安装。
@@ -39,6 +41,7 @@
 
 | 合入索引 | 对功能清单的影响 |
 |---|---|
+| V3-S1 合成契约测试 | 功能无变化。六个离线测试文件核对旧行为及目标契约差异，结果按候选记录在 #488。 |
 | 云端工程交接 | 功能无变化。核对云端直派、离线交接、Linux 测试与本机验收边界，清理已结束的重构分支指令。 |
 | 交易所 ETF 公告适配与含息事件报告 | 限定真实文本版式与具名审阅事实，历史含息条款单次命令复用；按登记份额、应收及派付核对本地历史三账，报告复读不读行情、公告正文。未验证严格前向、实际成交、到账或生产采集。托管 CI 和合入见本批 PR；代码合入本身不切换现用环境。 |
 | 离线因子图表、收藏与 PDF 公告适配 | 本地合成与独立安装验收；PDF 可选文本层解析，CI 明确预检，无新增默认依赖。真实本人体验、外部采集、扫描件及生产验收未验；托管 CI 和合入见本批 PR，未切换现用环境。 |
