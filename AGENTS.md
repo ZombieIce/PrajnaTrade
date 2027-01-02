@@ -31,6 +31,10 @@ in every batch. Preserve active research and recovery until a separate cutover d
 
 ## Single-package rebuild
 
+For [#488](https://github.com/ZombieIce/PrajnaTrade/issues/488) Step 1, use
+[ADR 0007](docs/adr/0007-v3-unified-strategy.md) for synthetic contract tests.
+Keep the current package intact until a separate implementation decision.
+
 Follow [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414#四模块最小架构)
 and [the retirement checks](docs/agents/review-acceptance.md#four-module-review).
 Keep Data, Factor, Engine and App in one product package, `src/prajna`.
